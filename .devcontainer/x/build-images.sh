@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds x-base -> x-curobo before the devcontainer starts.
+# Builds the x development image before the devcontainer starts.
 # Runs on the HOST via devcontainer initializeCommand.
 # Pass --force to rebuild all images even if they already exist locally.
 set -e
@@ -44,12 +44,12 @@ build_if_needed "x-base${IMAGE_SUFFIX}" \
     -t "x-base${IMAGE_SUFFIX}" \
     "${REPO_ROOT}"
 
-build_if_needed "x-curobo${IMAGE_SUFFIX}" \
+build_if_needed "x${IMAGE_SUFFIX}" \
     --network host \
     -f "${REPO_ROOT}/docker/Dockerfile.curobo" \
     --build-arg DOCKER_NAME_SUFFIX="${IMAGE_SUFFIX}" \
     --build-arg CUROBO_COMMIT_ARG="${CUROBO_COMMIT}" \
-    -t "x-curobo${IMAGE_SUFFIX}" \
+    -t "x${IMAGE_SUFFIX}" \
     "${REPO_ROOT}"
 
 echo "[devcontainer] Images ready."

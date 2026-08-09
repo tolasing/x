@@ -1,10 +1,10 @@
 {
-  "name": "x — cuRobo",
+  "name": "x",
   "dockerComposeFile": [
     "docker-compose.devcontainer.yaml"
   ],
-  "initializeCommand": "bash ${localWorkspaceFolder}/.devcontainer/curobo/build-images.sh",
-  "service": "x-curobo",
+  "initializeCommand": "bash ${localWorkspaceFolder}/.devcontainer/x/build-images.sh",
+  "service": "x",
   "workspaceFolder": "/workspace/x",
   "mounts": [
     "source=${localWorkspaceFolder},target=/workspace/x,type=bind,consistency=cached"

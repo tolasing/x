@@ -50,7 +50,7 @@ python docker/container.py stop base       # or: curobo
 ```
 
 Or open this repo in VS Code and use "Reopen in Container" with either
-`.devcontainer/base` or `.devcontainer/curobo`.
+`.devcontainer/base` or `.devcontainer/x`.
 
 ## Workspace layout
 

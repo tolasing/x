@@ -35,7 +35,7 @@ illustrative, not validated against real hardware.
   `6.0.1` (from `5.1.0`) to pick up Isaac Sim's new Newton physics backend.
   **Verified**: rebuilt side-by-side (not overwriting the working `:latest`
   5.1.0 images) via `docker/container.py build curobo --suffix 601`,
-  producing `x-base-601`/`x-curobo-601`; GPU/torch/CUDA
+  producing `x-base-601`/`x-601`; GPU/torch/CUDA
   confirmed live inside the new container (`NVIDIA RTX PRO 4000 Blackwell`,
   torch `2.11.0+cu128`, real `cuda:0` matmul), and Isaac Sim's own
   `/isaac-sim/VERSION` confirms `6.0.1-rc.7`. Bonus finding: the
@@ -69,7 +69,7 @@ illustrative, not validated against real hardware.
   one on `python.sh`'s sys.path and must be `rm -rf`'d first; and
   `TORCH_CUDA_ARCH_LIST` is now `12.0+PTX` (Blackwell/sm_120, not the
   Ampere `8.0` originally guessed).
-- `.devcontainer/base/` and `.devcontainer/curobo/` — VS Code devcontainer
+- `.devcontainer/base/` and `.devcontainer/x/` — VS Code devcontainer
   configs matching the two Docker profiles. **Verified**: both bring up
   correctly via `docker compose ... up -d` with the repo mounted at
   `/workspace/x` and (for `curobo`) GPU/cuRobo working inside.
