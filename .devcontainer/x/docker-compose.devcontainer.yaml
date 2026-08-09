@@ -6,8 +6,8 @@ services:
     # stripped, matching build-images.sh's IMAGE_SUFFIX -- NOT a bare tag,
     # since that would collide with main's own (differently-pinned) image
     # of the same bare name (docker image tags are global, not per-branch).
-    image: x-601
-    container_name: x-601
+    image: x-base-601
+    container_name: x-base-601
     environment:
       - ISAACSIM_PATH=/isaac-sim
       - OMNI_KIT_ALLOW_ROOT=1

@@ -1,27 +1,25 @@
-# x
+# x — reBot B601 kitchen gamepad path
 
-A simulated factory cell in NVIDIA Isaac Sim: a real factory-floor backdrop
-(vendored from NVIDIA's USD Explorer Sample Assets Pack — not a generic
-warehouse), two reused work-surface desks for holding assembly parts, and a
-Dobot CR5 6-DOF cobot mounted between them.
+The active branch uses Isaac Sim 6.0.1 with Newton physics and the authored
+scene [`assets/kitchen_scene.usd`](assets/kitchen_scene.usd). The embedded
+Seeed reBot B601 is controlled interactively from a USB/Xbox-style gamepad by
+incremental Cartesian commands solved through a damped-least-squares geometric
+Jacobian IK controller. Newton remains responsible for contact and deformation
+physics. XR and cuRobo are separate legacy paths and are not required here.
 
-There is no physical CR5 hardware behind this project — everything targets
-Isaac Sim only. The CR5 is imported from its vendored URDF, cuRobo provides
-collision-aware IK / motion generation, and joint-space waypoints are taught
-in-sim and played back through `motion_gen.plan_single_js()`. See
-[CLAUDE.md](CLAUDE.md) for the full set of project conventions.
+Run inside the Isaac Sim container:
 
-**Status**: both Docker images (`base`, `curobo`) and both devcontainers
-build and run against a live RTX PRO 4000 Blackwell GPU — torch, cuRobo,
-and `scripts/build_scene.py` (factory + work surfaces + robot mount + a
-warmed-up cuRobo `MotionGen`) all verified end-to-end. `build_scene.py`
-currently mounts cuRobo's own bundled Franka Panda instead of the CR5, as a
-temporary stand-in to validate the pipeline (see
-`cr5_mount.robot_override` in `configs/scene/table_layout.yaml`) — the CR5
-config itself (`configs/curobo/cr5.yml`) is only partially verified, and
-the remaining CR5-specific scripts are still a first draft not yet run
-against a live install. See CLAUDE.md's "Needs verification" section for
-the current, specific list.
+```bash
+/isaac-sim/python.sh scripts/rebot_gamepad_teleop.py
+```
+
+The left stick moves X/Y, triggers move Z, the right stick controls pitch/yaw,
+shoulders control roll, A/B close/open both fingers, and Start resets the pose
+target. Use `--headless --no-render` only for a startup/IK check; a gamepad
+requires the normal Kit app window.
+
+The older CR5/cuRobo files remain in the repository as inactive legacy assets;
+they are not imported by this entrypoint.
 
 ## Prerequisites
 
@@ -31,39 +29,29 @@ the current, specific list.
 
 ## Quickstart
 
-Two Docker profiles are available: `base` (plain Isaac Sim) and `curobo`
-(adds cuRobo, pinned to the commit in `docker/.env.curobo`).
+The active devcontainer builds one plain Isaac Sim 6.0.1 image with Newton;
+cuRobo is retained only as an inactive legacy Dockerfile.
 
 ```bash
-# Build + start a container, then attach a shell
-python docker/container.py start base      # or: curobo
-python docker/container.py enter base      # or: curobo
-
-# Inside the container
-python scripts/build_scene.py
-python scripts/import_cr5.py
-python scripts/teach_waypoint.py --name home
-python scripts/playback_waypoints.py
-
-# From the host, when done
-python docker/container.py stop base       # or: curobo
+# Reopen this repo in the `.devcontainer/x` container, then run inside it
+/isaac-sim/python.sh scripts/rebot_gamepad_teleop.py
 ```
 
-Or open this repo in VS Code and use "Reopen in Container" with either
-`.devcontainer/base` or `.devcontainer/x`.
+The legacy `docker/container.py` profiles and CR5/cuRobo scripts remain
+available for historical experiments but are not part of the gamepad path.
+
+Open this repo in VS Code and use "Reopen in Container" with `.devcontainer/x`.
 
 ## Workspace layout
 
 | Path | What it is |
 |---|---|
-| `robots/cr5/` | Vendored CR5 URDF + meshes (MIT, see `robots/cr5/SOURCE.md`) |
-| `assets/factory/` | Vendored factory backdrop (not in git — see `assets/factory/SOURCE.md`) |
-| `docker/` | Container profiles (`base`, `curobo`) and the `container.py` CLI |
-| `.devcontainer/` | VS Code devcontainer configs matching the two Docker profiles |
-| `configs/scene/` | Factory pruning rules, work-surface placement, and robot mount |
-| `configs/curobo/` | cuRobo robot config + collision spheres for the CR5 |
-| `configs/rmpflow/` | Deferred — cuRobo is the primary IK/motion-gen path |
-| `scripts/` | Scene builder, URDF importer, cuRobo setup, waypoint teach/playback |
+| `assets/kitchen_scene.usd` | Authored kitchen environment with the embedded reBot B601 |
+| `scripts/rebot_gamepad_teleop.py` | Newton Cartesian gamepad teleoperation entrypoint |
+| `scripts/gamepad_ik.py` | Pure deadzone, quaternion, and damped-IK math |
+| `docker/` | Plain Isaac Sim image and inactive legacy cuRobo Dockerfile |
+| `.devcontainer/x/` | Primary devcontainer and single plain Isaac Sim image workflow |
+| `robots/cr5/`, `configs/curobo/` | Inactive legacy CR5/cuRobo assets |
 | `data/waypoints/` | Recorded waypoints (joint-space JSON) |
 | `tests/` | Pure-Python checks for configs/waypoints (no Isaac Sim required) |
 

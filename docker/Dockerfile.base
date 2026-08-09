@@ -7,8 +7,8 @@ ENV ISAACSIM_VERSION=${ISAACSIM_VERSION_ARG}
 # Set default RUN shell to bash
 SHELL ["/bin/bash", "-c"]
 
-LABEL description="Base Isaac Sim image for x. No Isaac Lab framework -- \
-this project drives the CR5 with raw Isaac Sim + cuRobo (see Dockerfile.curobo)."
+LABEL description="Plain Isaac Sim image for x. The active path is the reBot B601 \
+kitchen scene with Newton physics and gamepad Cartesian IK."
 
 # Arguments
 ARG ISAACSIM_ROOT_PATH_ARG
@@ -62,7 +62,16 @@ RUN touch /bin/nvidia-smi && \
 # Light Python deps used by this repo's config-loading scripts. Isaac Sim's
 # bundled python.sh already ships numpy/etc.
 RUN --mount=type=cache,target=${DOCKER_USER_HOME}/.cache/pip \
-    ${ISAACSIM_ROOT_PATH}/python.sh -m pip install pyyaml
+    ${ISAACSIM_ROOT_PATH}/python.sh -m pip install packaging pyyaml
+
+# Some Isaac Sim 6.0.1 images contain a broken extscache packaging link.
+# Repair only that explicit package path from Kit's bundled site-packages.
+RUN \
+    if [[ ! -f ${ISAACSIM_ROOT_PATH}/extscache/omni.services.pip_archive-0.18.7+110.1.1.lx64.cp312/pip_prebundle/packaging/__init__.py ]]; then \
+      mkdir -p ${ISAACSIM_ROOT_PATH}/extscache/omni.services.pip_archive-0.18.7+110.1.1.lx64.cp312/pip_prebundle && \
+      cp -a ${ISAACSIM_ROOT_PATH}/kit/python/lib/python3.12/site-packages/packaging \
+        ${ISAACSIM_ROOT_PATH}/extscache/omni.services.pip_archive-0.18.7+110.1.1.lx64.cp312/pip_prebundle/; \
+    fi
 
 # Aliasing python/pip to Isaac Sim's bundled interpreter for convenience
 RUN echo "alias python=${ISAACSIM_ROOT_PATH}/python.sh" >> ${HOME}/.bashrc && \

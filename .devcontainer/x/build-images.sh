@@ -6,7 +6,6 @@ set -e
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 ENV_FILE="${REPO_ROOT}/docker/.env.base"
-CUROBO_ENV_FILE="${REPO_ROOT}/docker/.env.curobo"
 
 FORCE=0
 for arg in "$@"; do [[ "$arg" == "--force" ]] && FORCE=1; done
@@ -22,7 +21,6 @@ build_if_needed() {
 }
 
 source "${ENV_FILE}"
-source "${CUROBO_ENV_FILE}"
 
 # Tagged with the Isaac Sim version pin (dots stripped), not a bare name --
 # docker image tags are global on this machine, NOT git-branch-scoped, and
@@ -44,15 +42,7 @@ build_if_needed "x-base${IMAGE_SUFFIX}" \
     -t "x-base${IMAGE_SUFFIX}" \
     "${REPO_ROOT}"
 
-build_if_needed "x${IMAGE_SUFFIX}" \
-    --network host \
-    -f "${REPO_ROOT}/docker/Dockerfile.curobo" \
-    --build-arg DOCKER_NAME_SUFFIX="${IMAGE_SUFFIX}" \
-    --build-arg CUROBO_COMMIT_ARG="${CUROBO_COMMIT}" \
-    -t "x${IMAGE_SUFFIX}" \
-    "${REPO_ROOT}"
-
-echo "[devcontainer] Images ready."
+echo "[devcontainer] Plain Isaac Sim/Newton image ready: x-base${IMAGE_SUFFIX}."
 
 # X11 forwarding: generate a magic-cookie xauth file the compose file mounts
 # into the container as XAUTHORITY. Best-effort -- don't fail the whole
