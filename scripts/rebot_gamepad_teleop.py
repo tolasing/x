@@ -169,7 +169,12 @@ class GamepadInput:
             raise RuntimeError("Isaac Sim has no app window; run without --headless to use a gamepad")
         self._gamepad = app_window.get_gamepad(0)
         if self._gamepad is None:
-            raise RuntimeError("No gamepad 0 is available to Isaac Sim")
+            input_nodes = sorted(str(path) for path in Path("/dev/input").glob("event*"))
+            if not input_nodes:
+                hint = "the container has no /dev/input nodes; recreate it with the evdev mapping in .devcontainer/x"
+            else:
+                hint = "input nodes exist but Kit did not enumerate a gamepad; verify the host controller is paired"
+            raise RuntimeError(f"No gamepad 0 is available to Isaac Sim ({hint})")
         self._state = {getattr(carb.input.GamepadInput, name): 0.0 for name in self._AXES}
         self._state.update(
             {
