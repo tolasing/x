@@ -17,6 +17,16 @@ kit_cache/
 assets/factory/*
 !assets/factory/SOURCE.md
 
+# Official reBot B601 Isaac Sim asset, fetched on first launch. Keep the
+# provenance/refetch instructions tracked, but not the upstream asset bundle.
+robots/rebot_b601/*
+!robots/rebot_b601/SOURCE.md
+
+# NVIDIA SimReady kitchen bundles downloaded from the public content bucket.
+# Keep the lightweight local assembly and provenance file tracked.
+assets/kitchen/counter_a01/
+assets/kitchen/sink_basin_a01/
+
 # Docker container.py runtime state
 docker/.container.cfg
 docker/.isaac-cobot-docker-history
