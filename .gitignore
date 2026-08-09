@@ -24,7 +24,7 @@ robots/rebot_b601/*
 
 # Docker container.py runtime state
 docker/.container.cfg
-docker/.isaac-cobot-docker-history
+docker/.x-docker-history
 
 # Throwaway diagnostic scripts/logs -- not part of the documented/verified
 # pipeline (see CLAUDE.md's own scratchpad script entries)

@@ -1,15 +1,15 @@
 {
-  "name": "isaac-cobot — cuRobo",
+  "name": "x — cuRobo",
   "dockerComposeFile": [
     "docker-compose.devcontainer.yaml"
   ],
   "initializeCommand": "bash ${localWorkspaceFolder}/.devcontainer/curobo/build-images.sh",
-  "service": "isaac-cobot-curobo",
-  "workspaceFolder": "/workspace/isaac-cobot",
+  "service": "x-curobo",
+  "workspaceFolder": "/workspace/x",
   "mounts": [
-    "source=${localWorkspaceFolder},target=/workspace/isaac-cobot,type=bind,consistency=cached"
+    "source=${localWorkspaceFolder},target=/workspace/x,type=bind,consistency=cached"
   ],
-  "postCreateCommand": "git config --global --add safe.directory /workspace/isaac-cobot",
+  "postCreateCommand": "git config --global --add safe.directory /workspace/x",
   "overrideCommand": false,
   "shutdownAction": "stopCompose",
   "remoteEnv": {

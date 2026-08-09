@@ -24,6 +24,6 @@ import sys
 
 if not sys.executable:
     sys.executable = "/isaac-sim/kit/python/bin/python3"
-    print("[isaac-cobot] patched sys.executable for Newton/MuJoCo/glfw compatibility", flush=True)
+    print("[x] patched sys.executable for Newton/MuJoCo/glfw compatibility", flush=True)
 else:
-    print(f"[isaac-cobot] sys.executable already set ({sys.executable}), no patch needed", flush=True)
+    print(f"[x] sys.executable already set ({sys.executable}), no patch needed", flush=True)

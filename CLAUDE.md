@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Project-specific context for **isaac-cobot**.
+Project-specific context for **x**.
 
 ## What this repo is
 
@@ -35,7 +35,7 @@ illustrative, not validated against real hardware.
   `6.0.1` (from `5.1.0`) to pick up Isaac Sim's new Newton physics backend.
   **Verified**: rebuilt side-by-side (not overwriting the working `:latest`
   5.1.0 images) via `docker/container.py build curobo --suffix 601`,
-  producing `isaac-cobot-base-601`/`isaac-cobot-curobo-601`; GPU/torch/CUDA
+  producing `x-base-601`/`x-curobo-601`; GPU/torch/CUDA
   confirmed live inside the new container (`NVIDIA RTX PRO 4000 Blackwell`,
   torch `2.11.0+cu128`, real `cuda:0` matmul), and Isaac Sim's own
   `/isaac-sim/VERSION` confirms `6.0.1-rc.7`. Bonus finding: the
@@ -51,12 +51,12 @@ illustrative, not validated against real hardware.
   (Newton isn't installed in any Docker image). Not to be confused with
   Isaac Sim 6.0+'s own *bundled* Newton physics backend (a separate
   integration, see `scripts/newton_backend.py` below), which ships inside
-  the `isaac-cobot-*` images themselves and is pinned via
+  the `x-*` images themselves and is pinned via
   `docker/.env.base`'s `ISAACSIM_VERSION` instead.
 - `docker/container.py` — container management CLI (build/start/enter/stop).
 - `docker/utils/` — Isaac Lab BSD-3-Clause container tooling (vendored from
   `tolasing/groot`): `ContainerInterface`, `StateFile`, `x11_utils`. Renamed
-  the hardcoded `isaac-lab-*` image/container naming to `isaac-cobot-*`
+  the hardcoded `isaac-lab-*` image/container naming to `x-*`
   since this project has no Isaac Lab framework at all.
 - `docker/Dockerfile.base`, `docker/Dockerfile.curobo`, `docker/docker-compose.yaml` —
   two-profile Docker setup (`base`, `curobo`), templated from `tolasing/groot`'s
@@ -72,7 +72,7 @@ illustrative, not validated against real hardware.
 - `.devcontainer/base/` and `.devcontainer/curobo/` — VS Code devcontainer
   configs matching the two Docker profiles. **Verified**: both bring up
   correctly via `docker compose ... up -d` with the repo mounted at
-  `/workspace/isaac-cobot` and (for `curobo`) GPU/cuRobo working inside.
+  `/workspace/x` and (for `curobo`) GPU/cuRobo working inside.
   Each compose file sets an explicit top-level `name:` — without it, the
   inferred project name is just the directory's basename (`base`/`curobo`),
   which collided with an unrelated `groot` checkout on this same machine
@@ -100,7 +100,7 @@ illustrative, not validated against real hardware.
 
   **Second bug found and fixed the same session, unrelated to X11**: both
   `build-images.sh`/`docker-compose.devcontainer.yaml` pairs originally
-  built/referenced bare image tags (`isaac-cobot-base`, `isaac-cobot-curobo`)
+  built/referenced bare image tags (`x-base`, `x-curobo`)
   — but Docker image tags are global on this machine, **not git-branch-
   scoped**. Since `newton` pins a different Isaac Sim version than `main`
   (`docker/.env.base`: `6.0.1` vs. `main`'s `5.1.0`) but both branches'
@@ -636,7 +636,7 @@ illustrative, not validated against real hardware.
   see its README for the schema.
 - `README.md`, `pyproject.toml`, `.github/workflows/lint.yml`, `tests/` —
   project meta files. No top-level `LICENSE` yet (decided against for
-  isaac-cobot's own code for now; the vendored CR5 and `docker/utils/`
+  x's own code for now; the vendored CR5 and `docker/utils/`
   licenses are unaffected).
 
 ### Needs verification
@@ -750,7 +750,7 @@ above). Still open:
   `Dockerfile.curobo` is tuned to this. Update it first if building for
   different hardware.
 - Default to the `curobo` devcontainer/profile, not `base`. `curobo` is
-  built `FROM isaac-cobot-base`, so it's a strict superset (scene
+  built `FROM x-base`, so it's a strict superset (scene
   building, URDF import, *and* cuRobo motion-gen). Only reach for `base`
   if deliberately avoiding cuRobo's extra build time/image size (23.5GB vs
   53.9GB) for scene/URDF-only work.

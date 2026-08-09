@@ -1,12 +1,12 @@
-# Adds cuRobo (pinned commit) on top of isaac-cobot-base.
-# build-essential/cmake/git are already present in isaac-cobot-base.
+# Adds cuRobo (pinned commit) on top of x-base.
+# build-essential/cmake/git are already present in x-base.
 #
 # Built and smoke-tested (torch + curobo import, CUDA available, tensors on
 # GPU) against a live RTX PRO 4000 Blackwell. TORCH_CUDA_ARCH_LIST is tuned
 # to that GPU -- adjust if deploying to different hardware.
 
 ARG DOCKER_NAME_SUFFIX=""
-FROM isaac-cobot-base${DOCKER_NAME_SUFFIX} AS curobo
+FROM x-base${DOCKER_NAME_SUFFIX} AS curobo
 
 USER root
 
@@ -72,4 +72,4 @@ RUN --mount=type=cache,target=${DOCKER_USER_HOME}/.cache/pip \
     ${ISAACSIM_ROOT_PATH}/python.sh -m pip install --no-build-isolation \
     "nvidia-curobo @ git+https://github.com/NVlabs/curobo.git@${CUROBO_COMMIT_ARG}"
 
-WORKDIR ${DOCKER_ISAAC_COBOT_PATH}
+WORKDIR ${DOCKER_X_PATH}

@@ -1,6 +1,6 @@
 # Extension fields reused between services.
 # https://docs.docker.com/compose/compose-file/compose-file-v3/#extension-fields
-x-default-isaac-cobot-volumes: &default-isaac-cobot-volumes
+x-default-x-volumes: &default-x-volumes
   # Isaac Sim config/cache dirs -- see
   # https://docs.omniverse.nvidia.com/app_isaacsim/app_isaacsim/install_faq.html#save-isaac-sim-configs-on-local-disk
   - type: volume
@@ -34,17 +34,17 @@ x-default-isaac-cobot-volumes: &default-isaac-cobot-volumes
   # image ahead of it, so a single bind mount is enough.
   - type: bind
     source: ../
-    target: ${DOCKER_ISAAC_COBOT_PATH}
+    target: ${DOCKER_X_PATH}
   # Bash shell history, persisted on the host
   - type: bind
-    source: .isaac-cobot-docker-history
+    source: .x-docker-history
     target: ${DOCKER_USER_HOME}/.bash_history
 
-x-default-isaac-cobot-environment: &default-isaac-cobot-environment
+x-default-x-environment: &default-x-environment
   - ISAACSIM_PATH=${DOCKER_ISAACSIM_ROOT_PATH}
   - OMNI_KIT_ALLOW_ROOT=1
 
-x-default-isaac-cobot-deploy: &default-isaac-cobot-deploy
+x-default-x-deploy: &default-x-deploy
   resources:
     reservations:
       devices:
@@ -54,7 +54,7 @@ x-default-isaac-cobot-deploy: &default-isaac-cobot-deploy
 
 services:
   # Plain Isaac Sim, no cuRobo. Enough for scene-building / URDF import.
-  isaac-cobot-base:
+  x-base:
     profiles: [ "base" ]
     env_file: .env.base
     build:
@@ -64,22 +64,22 @@ services:
         - ISAACSIM_BASE_IMAGE_ARG=${ISAACSIM_BASE_IMAGE}
         - ISAACSIM_VERSION_ARG=${ISAACSIM_VERSION}
         - ISAACSIM_ROOT_PATH_ARG=${DOCKER_ISAACSIM_ROOT_PATH}
-        - DOCKER_ISAAC_COBOT_PATH_ARG=${DOCKER_ISAAC_COBOT_PATH}
+        - DOCKER_X_PATH_ARG=${DOCKER_X_PATH}
         - DOCKER_USER_HOME_ARG=${DOCKER_USER_HOME}
-    image: isaac-cobot-base${DOCKER_NAME_SUFFIX-}
-    container_name: isaac-cobot-base${DOCKER_NAME_SUFFIX-}
-    environment: *default-isaac-cobot-environment
-    volumes: *default-isaac-cobot-volumes
+    image: x-base${DOCKER_NAME_SUFFIX-}
+    container_name: x-base${DOCKER_NAME_SUFFIX-}
+    environment: *default-x-environment
+    volumes: *default-x-volumes
     network_mode: host
     privileged: true
-    deploy: *default-isaac-cobot-deploy
+    deploy: *default-x-deploy
     entrypoint: bash
     stdin_open: true
     tty: true
 
-  # Adds cuRobo (pinned commit) on top of isaac-cobot-base. This is the
+  # Adds cuRobo (pinned commit) on top of x-base. This is the
   # profile used for IK / motion-gen and waypoint teach/playback.
-  isaac-cobot-curobo:
+  x-curobo:
     profiles: [ "curobo" ]
     env_file:
       - .env.base
@@ -90,13 +90,13 @@ services:
       args:
         - DOCKER_NAME_SUFFIX=${DOCKER_NAME_SUFFIX-}
         - CUROBO_COMMIT_ARG=${CUROBO_COMMIT}
-    image: isaac-cobot-curobo${DOCKER_NAME_SUFFIX-}
-    container_name: isaac-cobot-curobo${DOCKER_NAME_SUFFIX-}
-    environment: *default-isaac-cobot-environment
-    volumes: *default-isaac-cobot-volumes
+    image: x-curobo${DOCKER_NAME_SUFFIX-}
+    container_name: x-curobo${DOCKER_NAME_SUFFIX-}
+    environment: *default-x-environment
+    volumes: *default-x-volumes
     network_mode: host
     privileged: true
-    deploy: *default-isaac-cobot-deploy
+    deploy: *default-x-deploy
     entrypoint: bash
     stdin_open: true
     tty: true

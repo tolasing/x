@@ -1,4 +1,4 @@
-# isaac-cobot
+# x
 
 A simulated factory cell in NVIDIA Isaac Sim: a real factory-floor backdrop
 (vendored from NVIDIA's USD Explorer Sample Assets Pack — not a generic

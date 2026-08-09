@@ -4,7 +4,7 @@ see cr5_mount.robot_override) between them, and warms up a matching cuRobo
 MotionGen (best-effort -- skipped if cuRobo isn't installed, e.g. the
 `base` Docker profile).
 
-Verified against a live Isaac Sim 6.0.1 install (isaac-cobot-curobo
+Verified against a live Isaac Sim 6.0.1 install (x-curobo
 container, real GPU), Newton physics backend enabled by default (see
 newton_backend.py). Previously verified against 5.1.0. The factory backdrop
 asset loads asynchronously -- main() pumps a bounded number of frames after

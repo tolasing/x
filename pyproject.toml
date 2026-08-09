@@ -1,5 +1,5 @@
 [project]
-name = "isaac-cobot"
+name = "x"
 version = "0.1.0"
 description = "Isaac Sim factory cell with a Dobot CR5 cobot, driven via cuRobo."
 requires-python = ">=3.11"

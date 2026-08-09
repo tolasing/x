@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds isaac-cobot-base before the devcontainer starts.
+# Builds x-base before the devcontainer starts.
 # Runs on the HOST via devcontainer initializeCommand.
 set -e
 
@@ -17,16 +17,16 @@ source "${ENV_FILE}"
 # with ISAACSIM_VERSION if that's bumped again.
 IMAGE_SUFFIX="-${ISAACSIM_VERSION//./}"
 
-echo "[devcontainer] Building isaac-cobot-base${IMAGE_SUFFIX}..."
+echo "[devcontainer] Building x-base${IMAGE_SUFFIX}..."
 docker build \
     --network host \
     -f "${REPO_ROOT}/docker/Dockerfile.base" \
     --build-arg ISAACSIM_BASE_IMAGE_ARG="${ISAACSIM_BASE_IMAGE}" \
     --build-arg ISAACSIM_VERSION_ARG="${ISAACSIM_VERSION}" \
     --build-arg ISAACSIM_ROOT_PATH_ARG="${DOCKER_ISAACSIM_ROOT_PATH}" \
-    --build-arg DOCKER_ISAAC_COBOT_PATH_ARG="${DOCKER_ISAAC_COBOT_PATH}" \
+    --build-arg DOCKER_X_PATH_ARG="${DOCKER_X_PATH}" \
     --build-arg DOCKER_USER_HOME_ARG="${DOCKER_USER_HOME}" \
-    -t "isaac-cobot-base${IMAGE_SUFFIX}" \
+    -t "x-base${IMAGE_SUFFIX}" \
     "${REPO_ROOT}"
 
 echo "[devcontainer] Image ready."

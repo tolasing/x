@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds isaac-cobot-base -> isaac-cobot-curobo before the devcontainer starts.
+# Builds x-base -> x-curobo before the devcontainer starts.
 # Runs on the HOST via devcontainer initializeCommand.
 # Pass --force to rebuild all images even if they already exist locally.
 set -e
@@ -33,23 +33,23 @@ source "${CUROBO_ENV_FILE}"
 # hypothetical. Keep in sync with ISAACSIM_VERSION if that's bumped again.
 IMAGE_SUFFIX="-${ISAACSIM_VERSION//./}"
 
-build_if_needed "isaac-cobot-base${IMAGE_SUFFIX}" \
+build_if_needed "x-base${IMAGE_SUFFIX}" \
     --network host \
     -f "${REPO_ROOT}/docker/Dockerfile.base" \
     --build-arg ISAACSIM_BASE_IMAGE_ARG="${ISAACSIM_BASE_IMAGE}" \
     --build-arg ISAACSIM_VERSION_ARG="${ISAACSIM_VERSION}" \
     --build-arg ISAACSIM_ROOT_PATH_ARG="${DOCKER_ISAACSIM_ROOT_PATH}" \
-    --build-arg DOCKER_ISAAC_COBOT_PATH_ARG="${DOCKER_ISAAC_COBOT_PATH}" \
+    --build-arg DOCKER_X_PATH_ARG="${DOCKER_X_PATH}" \
     --build-arg DOCKER_USER_HOME_ARG="${DOCKER_USER_HOME}" \
-    -t "isaac-cobot-base${IMAGE_SUFFIX}" \
+    -t "x-base${IMAGE_SUFFIX}" \
     "${REPO_ROOT}"
 
-build_if_needed "isaac-cobot-curobo${IMAGE_SUFFIX}" \
+build_if_needed "x-curobo${IMAGE_SUFFIX}" \
     --network host \
     -f "${REPO_ROOT}/docker/Dockerfile.curobo" \
     --build-arg DOCKER_NAME_SUFFIX="${IMAGE_SUFFIX}" \
     --build-arg CUROBO_COMMIT_ARG="${CUROBO_COMMIT}" \
-    -t "isaac-cobot-curobo${IMAGE_SUFFIX}" \
+    -t "x-curobo${IMAGE_SUFFIX}" \
     "${REPO_ROOT}"
 
 echo "[devcontainer] Images ready."

@@ -7,7 +7,7 @@ ENV ISAACSIM_VERSION=${ISAACSIM_VERSION_ARG}
 # Set default RUN shell to bash
 SHELL ["/bin/bash", "-c"]
 
-LABEL description="Base Isaac Sim image for isaac-cobot. No Isaac Lab framework -- \
+LABEL description="Base Isaac Sim image for x. No Isaac Lab framework -- \
 this project drives the CR5 with raw Isaac Sim + cuRobo (see Dockerfile.curobo)."
 
 # Arguments
@@ -16,8 +16,8 @@ ENV ISAACSIM_ROOT_PATH=${ISAACSIM_ROOT_PATH_ARG}
 # Path where the repo is bind-mounted at runtime (see docker-compose.yaml).
 # Nothing is COPY'd into the image at build time -- there's no separate
 # framework to bake in ahead of the live repo.
-ARG DOCKER_ISAAC_COBOT_PATH_ARG
-ENV DOCKER_ISAAC_COBOT_PATH=${DOCKER_ISAAC_COBOT_PATH_ARG}
+ARG DOCKER_X_PATH_ARG
+ENV DOCKER_X_PATH=${DOCKER_X_PATH_ARG}
 ARG DOCKER_USER_HOME_ARG
 ENV DOCKER_USER_HOME=${DOCKER_USER_HOME_ARG}
 
@@ -74,7 +74,7 @@ RUN echo "alias python=${ISAACSIM_ROOT_PATH}/python.sh" >> ${HOME}/.bashrc && \
     echo "PROMPT_COMMAND='history -a'" >> /root/.bashrc
 
 # Create the mount point for the live repo and mark it git-safe
-RUN mkdir -p ${DOCKER_ISAAC_COBOT_PATH} && \
-    git config --global --add safe.directory ${DOCKER_ISAAC_COBOT_PATH}
+RUN mkdir -p ${DOCKER_X_PATH} && \
+    git config --global --add safe.directory ${DOCKER_X_PATH}
 
-WORKDIR ${DOCKER_ISAAC_COBOT_PATH}
+WORKDIR ${DOCKER_X_PATH}
