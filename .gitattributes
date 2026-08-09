@@ -1,0 +1,2 @@
+assets/kitchen/counter_a01/** filter=lfs diff=lfs merge=lfs -text
+assets/kitchen/sink_basin_a01/** filter=lfs diff=lfs merge=lfs -text
