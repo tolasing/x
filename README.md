@@ -1,11 +1,15 @@
 # x — reBot B601 kitchen gamepad path
 
-The active branch uses Isaac Sim 6.0.1 with Newton physics and the authored
+The active branch uses Isaac Sim 6.0.1 with the PhysX backend by default and the authored
 scene [`assets/kitchen_scene.usd`](assets/kitchen_scene.usd). The embedded
 Seeed reBot B601 is controlled interactively from a USB/Xbox-style gamepad by
 incremental Cartesian commands solved through a damped-least-squares geometric
-Jacobian IK controller. Newton remains responsible for contact and deformation
-physics. XR and cuRobo are separate legacy paths and are not required here.
+Jacobian IK controller. Newton remains available with `--physics-engine newton`
+when its contact model is required. XR and cuRobo are separate legacy paths and
+are not required here. The teleoperation entrypoint restores the B601's missing
+position-drive stiffness/damping at startup so the arm does not collapse under
+gravity, and releasing the sticks holds the current pose. A 0.18 default axis
+deadzone filters controller drift.
 
 Run inside the Isaac Sim container:
 
@@ -13,10 +17,44 @@ Run inside the Isaac Sim container:
 /isaac-sim/python.sh scripts/rebot_gamepad_teleop.py
 ```
 
-The left stick moves X/Y, triggers move Z, the right stick controls pitch/yaw,
-shoulders control roll, A/B close/open both fingers, and Start resets the pose
-target. Use `--headless --no-render` only for a startup/IK check; a gamepad
-requires the normal Kit app window.
+To select Newton explicitly:
+
+```bash
+/isaac-sim/python.sh scripts/rebot_gamepad_teleop.py --physics-engine newton
+```
+
+If the controller is detected but appears idle, add `--debug-input`; it prints
+the gamepad identity, sampled axis values, and the resulting IK target motion:
+
+```bash
+/isaac-sim/python.sh scripts/rebot_gamepad_teleop.py \
+  --debug-input
+```
+
+Run the deterministic keyboard-equivalent motion check headlessly:
+
+```bash
+/isaac-sim/python.sh scripts/rebot_gamepad_teleop.py --headless --no-render \
+  --physics-engine physx --keyboard-test
+```
+
+The controller drives the B601 end-effector pose through geometric Jacobian IK.
+The current command frame is the authored world frame, so it is not camera- or
+gripper-relative:
+
+- left stick up/down: world `+X/-X`
+- left stick right/left: world `+Y/-Y`
+- triggers: world `+Z/-Z`
+- right stick: pitch/yaw
+- shoulders: roll
+- A/B: close/open both fingers
+- Start: reset the Cartesian target
+
+Because the current frame is world-fixed, screen-relative movement can feel
+swapped or reversed when viewed from the camera. Camera-relative and tool-frame
+control are recorded as the next teleoperation improvement. Use
+`--headless --no-render` only for a startup/IK check; a gamepad requires the
+normal Kit app window.
 
 The older CR5/cuRobo files remain in the repository as inactive legacy assets;
 they are not imported by this entrypoint.
@@ -47,7 +85,7 @@ Open this repo in VS Code and use "Reopen in Container" with `.devcontainer/x`.
 | Path | What it is |
 |---|---|
 | `assets/kitchen_scene.usd` | Authored kitchen environment with the embedded reBot B601 |
-| `scripts/rebot_gamepad_teleop.py` | Newton Cartesian gamepad teleoperation entrypoint |
+| `scripts/rebot_gamepad_teleop.py` | PhysX/Newton Cartesian gamepad teleoperation entrypoint |
 | `scripts/gamepad_ik.py` | Pure deadzone, quaternion, and damped-IK math |
 | `docker/` | Plain Isaac Sim image and inactive legacy cuRobo Dockerfile |
 | `.devcontainer/x/` | Primary devcontainer and single plain Isaac Sim image workflow |
