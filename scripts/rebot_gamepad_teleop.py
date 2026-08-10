@@ -5,10 +5,10 @@ twist and solves each incremental command with damped-least-squares Jacobian
 IK. This keeps the operator command smooth near singularities while the
 selected Isaac Sim physics backend owns contact and deformation physics.
 
-Controls (world frame, authored kitchen scene):
+Controls (B601 base frame, independent of the viewport camera):
 
-* left stick: +X/-X and +Y/-Y translation;
-* right/left trigger: +Z/-Z translation;
+* left stick: base-frame +X/-X and +Y/-Y translation;
+* right/left trigger: base-frame +Z/-Z translation;
 * right stick: pitch/yaw;
 * right/left shoulder: roll;
 * A/B: close/open both gripper fingers;
@@ -304,10 +304,10 @@ class GamepadInput:
                 self._last_debug_at = now
                 print(
                     "[rebot_gamepad] input "
-                    f"LX={self._value('LEFT_STICK_LEFT') - self._value('LEFT_STICK_RIGHT'):+.2f} "
+                    f"LX={self._value('LEFT_STICK_RIGHT') - self._value('LEFT_STICK_LEFT'):+.2f} "
                     f"LY={self._value('LEFT_STICK_UP') - self._value('LEFT_STICK_DOWN'):+.2f} "
-                    f"RX={self._value('RIGHT_STICK_LEFT') - self._value('RIGHT_STICK_RIGHT'):+.2f} "
-                    f"RY={self._value('RIGHT_STICK_UP') - self._value('RIGHT_STICK_DOWN'):+.2f} "
+                    f"RX={self._value('RIGHT_STICK_RIGHT') - self._value('RIGHT_STICK_LEFT'):+.2f} "
+                    f"RY={self._value('RIGHT_STICK_DOWN') - self._value('RIGHT_STICK_UP'):+.2f} "
                     f"LT={self._value('LEFT_TRIGGER'):.2f} RT={self._value('RIGHT_TRIGGER'):.2f} "
                     f"A={self._value('A'):.0f} B={self._value('B'):.0f}",
                     flush=True,
@@ -326,7 +326,13 @@ class GeometricJacobian:
     def __init__(self, stage: object, frames: list[JointFrame]) -> None:
         self.frames = frames
         self.body_prims = RigidPrim([frame.body0_path for frame in frames])
+        self.base_prim = RigidPrim(ARTICULATION_ROOT)
         self.ee_prim = RigidPrim(EE_PATH)
+
+    def base_orientation(self) -> np.ndarray:
+        """Return the B601 base orientation in world coordinates (wxyz)."""
+        _, orientations = self.base_prim.get_world_poses()
+        return quat_normalize(np.asarray(orientations.numpy()[0], dtype=np.float64))
 
     def evaluate(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         evaluate_started = time.perf_counter()
@@ -390,6 +396,7 @@ class CartesianGamepadController:
         self._current_position = ee_position.copy()
         self._current_orientation = ee_orientation.copy()
         self._current_jacobian = initial_jacobian
+        self._base_rotation = _quat_to_matrix(jacobian.base_orientation())
         self.origin_position = ee_position.copy()
         self._gripper_target = 0.045
         self._last_sent_gripper_target: float | None = None
@@ -418,6 +425,7 @@ class CartesianGamepadController:
             self._current_position = current_position
             self._current_orientation = current_orientation
             self._current_jacobian = jacobian
+            self._base_rotation = _quat_to_matrix(self.jacobian.base_orientation())
             self._arm_target = np.asarray(self.robot.get_dof_positions().numpy()[0, :6], dtype=np.float64)
         else:
             current_position = self._current_position
@@ -427,7 +435,13 @@ class CartesianGamepadController:
             self._reset_target(current_position, current_orientation)
         self._previous_reset = command.reset_pressed
 
-        twist = command.twist(translation_speed=0.12, rotation_speed=0.8, deadzone=self._deadzone)
+        twist_base = command.twist(translation_speed=0.12, rotation_speed=0.8, deadzone=self._deadzone)
+        # The Jacobian and Cartesian error below are world-frame quantities.
+        # Convert the operator command from the fixed B601 base frame once,
+        # so moving the viewport camera cannot change the control directions.
+        twist = np.concatenate(
+            [self._base_rotation @ twist_base[:3], self._base_rotation @ twist_base[3:]]
+        )
         command_active = bool(np.linalg.norm(twist) > 1e-5)
         if command_active:
             self.target_position += twist[:3] * self.dt
@@ -484,7 +498,8 @@ class CartesianGamepadController:
                 self._last_debug_target = self._arm_target.copy()
                 self._last_debug_measured = measured
                 print(
-                    f"[rebot_gamepad] command active twist={np.array2string(twist, precision=3)} "
+                    f"[rebot_gamepad] command active base_twist={np.array2string(twist_base, precision=3)} "
+                    f"world_twist={np.array2string(twist, precision=3)} "
                     f"arm_target_delta={target_delta:.6f} "
                     f"joint_delta={measured_delta:.6f} target_error={target_error:.6f} "
                     f"arm_target={np.array2string(self._arm_target, precision=3)}",
@@ -633,7 +648,7 @@ def main() -> None:
             for step_index in range(test_steps):
                 if not simulation_app.is_running():
                     raise RuntimeError("Isaac Sim stopped during the headless gamepad IK check")
-                # A deterministic W-key equivalent drives +X for the first
+                # A deterministic W-key equivalent drives base-frame +X for the first
                 # half of the test, then releases it to check settling.
                 test_command = (
                     GamepadCommand(left_up=1.0)

@@ -39,20 +39,20 @@ Run the deterministic keyboard-equivalent motion check headlessly:
 ```
 
 The controller drives the B601 end-effector pose through geometric Jacobian IK.
-The current command frame is the authored world frame, so it is not camera- or
-gripper-relative:
+Gamepad commands are expressed in the fixed B601 base frame and then converted
+to world coordinates for the Jacobian solve. The viewport camera has no effect
+on control directions, and the mapping remains stable if the robot is placed
+with a different world rotation:
 
-- left stick up/down: world `+X/-X`
-- left stick right/left: world `+Y/-Y`
-- triggers: world `+Z/-Z`
+- left stick up/down: base-frame `+X/-X`
+- left stick right/left: base-frame `+Y/-Y`
+- triggers: base-frame `+Z/-Z`
 - right stick: pitch/yaw
 - shoulders: roll
 - A/B: close/open both fingers
 - Start: reset the Cartesian target
 
-Because the current frame is world-fixed, screen-relative movement can feel
-swapped or reversed when viewed from the camera. Camera-relative and tool-frame
-control are recorded as the next teleoperation improvement. Use
+Use
 `--headless --no-render` only for a startup/IK check; a gamepad requires the
 normal Kit app window.
 

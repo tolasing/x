@@ -19,8 +19,8 @@ limits and `maxForce` but omits those drive gains. Releasing the gamepad sticks
 holds the current end-effector pose, and a 0.18 default axis deadzone filters
 controller drift.
 
-The current gamepad mapping is world-fixed rather than camera- or gripper-
-relative: left-stick up/down is world X, left-stick right/left is world Y, and
-the triggers are world Z. Consequently, movement can look swapped or reversed
-from the viewport camera. Camera-relative/tool-frame control remains a planned
-follow-up.
+The current gamepad mapping is fixed to the B601 base rather than the camera or
+gripper: left-stick up/down is base-frame X, left-stick right/left is base-frame
+Y, and the triggers are base-frame Z. The controller rotates this command into
+world coordinates before applying the world-frame Jacobian solve, so moving the
+viewport camera does not change the control directions.

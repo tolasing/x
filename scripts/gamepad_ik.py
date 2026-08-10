@@ -122,7 +122,14 @@ class GamepadCommand:
     reset_pressed: bool = False
 
     def twist(self, *, translation_speed: float, rotation_speed: float, deadzone: float = 0.12) -> np.ndarray:
-        """Return a bounded world-frame Cartesian velocity command."""
+        """Return a bounded Cartesian velocity in the fixed B601-base frame.
+
+        The Isaac Sim entrypoint rotates this command through the robot base
+        orientation before applying it to the world-frame Cartesian target.
+        Keeping the raw command in base coordinates makes the gamepad
+        directions independent of both the viewport camera and the kitchen
+        scene's placement of the robot.
+        """
         def axis(positive: float, negative: float) -> float:
             return apply_deadzone(float(positive) - float(negative), deadzone)
 
