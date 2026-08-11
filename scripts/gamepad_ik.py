@@ -70,6 +70,104 @@ def quat_error_rotvec(target: np.ndarray, current: np.ndarray) -> np.ndarray:
     return error[1:] / vector_norm * angle
 
 
+def quat_to_rotvec(quaternion: np.ndarray) -> np.ndarray:
+    """Convert a normalized wxyz quaternion to its shortest rotation vector."""
+    quaternion = quat_normalize(quaternion)
+    if quaternion[0] < 0.0:
+        quaternion = -quaternion
+    vector_norm = np.linalg.norm(quaternion[1:])
+    if vector_norm <= 1e-12:
+        return np.zeros(3, dtype=np.float64)
+    angle = 2.0 * np.arctan2(vector_norm, np.clip(quaternion[0], -1.0, 1.0))
+    return quaternion[1:] / vector_norm * angle
+
+
+def _skew(vector: np.ndarray) -> np.ndarray:
+    """Return the 3x3 skew matrix for a 3-vector."""
+    x, y, z = np.asarray(vector, dtype=np.float64)
+    return np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]], dtype=np.float64)
+
+
+def local_frame_jacobian(world_jacobian: np.ndarray, current_rotation: np.ndarray) -> np.ndarray:
+    """Express a world geometric Jacobian in the current end-effector frame.
+
+    This is the ``pin.ReferenceFrame.LOCAL`` convention used by
+    ``vectorBH6/reBotArm_control_py``: both the linear and angular rows are
+    rotated by ``R_current.T`` while the joint columns are unchanged.
+    """
+    world_jacobian = np.asarray(world_jacobian, dtype=np.float64)
+    current_rotation = np.asarray(current_rotation, dtype=np.float64)
+    if world_jacobian.ndim != 2 or world_jacobian.shape[0] != 6:
+        raise ValueError(f"Expected Jacobian shape (6, N), got {world_jacobian.shape}")
+    if current_rotation.shape != (3, 3):
+        raise ValueError(f"Expected rotation shape (3, 3), got {current_rotation.shape}")
+    if not np.isfinite(world_jacobian).all() or not np.isfinite(current_rotation).all():
+        raise ValueError("Jacobian and rotation must be finite")
+    rotation_transpose = current_rotation.T
+    return np.vstack((rotation_transpose @ world_jacobian[:3], rotation_transpose @ world_jacobian[3:]))
+
+
+def se3_error_local(
+    current_position: np.ndarray,
+    current_orientation: np.ndarray,
+    target_position: np.ndarray,
+    target_orientation: np.ndarray,
+) -> np.ndarray:
+    """Return ``log6(T_current.inverse() * T_target)`` as ``[rho, phi]``.
+
+    The result matches the LOCAL error used by the linked reBotArm controller.
+    ``rho`` includes the inverse SO(3) left-Jacobian term, which matters when
+    the target orientation is not close to identity.
+    """
+    current_position = np.asarray(current_position, dtype=np.float64)
+    target_position = np.asarray(target_position, dtype=np.float64)
+    if current_position.shape != (3,) or target_position.shape != (3,):
+        raise ValueError("Positions must have shape (3,)")
+    current_orientation = quat_normalize(current_orientation)
+    target_orientation = quat_normalize(target_orientation)
+    current_rotation = _quaternion_to_rotation(current_orientation)
+    relative_orientation = quat_mul(
+        np.array(
+            [
+                current_orientation[0],
+                -current_orientation[1],
+                -current_orientation[2],
+                -current_orientation[3],
+            ],
+            dtype=np.float64,
+        ),
+        target_orientation,
+    )
+    phi = quat_to_rotvec(relative_orientation)
+    theta = float(np.linalg.norm(phi))
+    skew_phi = _skew(phi)
+    skew_phi_sq = skew_phi @ skew_phi
+    if theta < 1e-5:
+        coefficient = 1.0 / 12.0 + theta * theta / 720.0
+    else:
+        half_theta = 0.5 * theta
+        coefficient = (
+            1.0 - half_theta * np.cos(half_theta) / np.sin(half_theta)
+        ) / (theta * theta)
+    inverse_left_jacobian = np.eye(3) - 0.5 * skew_phi + coefficient * skew_phi_sq
+    translation_local = current_rotation.T @ (target_position - current_position)
+    rho = inverse_left_jacobian @ translation_local
+    return np.concatenate((rho, phi))
+
+
+def _quaternion_to_rotation(quaternion: np.ndarray) -> np.ndarray:
+    """Convert a wxyz quaternion to a 3x3 rotation matrix."""
+    w, x, y, z = quat_normalize(quaternion)
+    return np.array(
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
 def damped_least_squares_step(
     jacobian: np.ndarray,
     twist_error: np.ndarray,
@@ -77,6 +175,7 @@ def damped_least_squares_step(
     damping: float = 0.08,
     gain: float = 0.8,
     max_step: float = 0.04,
+    adaptive_damping: bool = False,
 ) -> np.ndarray:
     """Map a Cartesian pose error to a bounded joint step.
 
@@ -96,7 +195,13 @@ def damped_least_squares_step(
     if damping <= 0.0 or gain <= 0.0 or max_step <= 0.0:
         raise ValueError("damping, gain, and max_step must be positive")
 
-    gram = jacobian @ jacobian.T + float(damping) ** 2 * np.eye(6)
+    if adaptive_damping:
+        # Same Levenberg-Marquardt scaling as the linked reBotArm solver:
+        # lambda = damping * max(1, ||error|| * 10).
+        regularization = float(damping) * max(1.0, float(np.linalg.norm(twist_error)) * 10.0)
+    else:
+        regularization = float(damping) ** 2
+    gram = jacobian @ jacobian.T + regularization * np.eye(6)
     dq = jacobian.T @ np.linalg.solve(gram, float(gain) * twist_error)
     return np.clip(dq, -float(max_step), float(max_step))
 

@@ -111,6 +111,13 @@ class KeyboardIKSender:
         self.gripper_motion = 0.0
         self.gripper = 0.0
         self.home_requested = False
+        # Keep motion rates on the sender instance so alternate input
+        # frontends (for example the gamepad sender) can expose them as CLI
+        # parameters without changing the keyboard defaults.
+        self.position_speed_m_s = POSITION_SPEED_M_S
+        self.rotation_speed_rad_s = ROTATION_SPEED_RAD_S
+        self.gripper_speed_ratio_s = GRIPPER_SPEED_RATIO_S
+        self.max_relative_rotation_rad = MAX_RELATIVE_ROTATION_RAD
 
         # A modest iteration budget is enough for the small per-frame target
         # changes and avoids the multi-second solve seen with max_iter=2000.
@@ -227,7 +234,7 @@ class KeyboardIKSender:
         if self.home_requested:
             position_delta = self.home_pos - self.target_pos
             distance = float(np.linalg.norm(position_delta))
-            max_step = POSITION_SPEED_M_S * dt
+            max_step = self.position_speed_m_s * dt
             if distance <= max_step:
                 self.target_pos = self.home_pos.copy()
             elif distance > 0.0:
@@ -238,7 +245,7 @@ class KeyboardIKSender:
             # the current tool frame.
             rotation_delta = pin.log3(self.target_rot.T @ self.home_rot)
             angle = float(np.linalg.norm(rotation_delta))
-            max_angle = ROTATION_SPEED_RAD_S * dt
+            max_angle = self.rotation_speed_rad_s * dt
             if angle <= max_angle:
                 self.rotation_offset.fill(0.0)
                 self.target_rot = self.home_rot.copy()
@@ -249,22 +256,22 @@ class KeyboardIKSender:
             if distance <= max_step and angle <= max_angle:
                 self.home_requested = False
         elif np.any(self.position_motion):
-            self.target_pos += self.position_motion * POSITION_SPEED_M_S * dt
+            self.target_pos += self.position_motion * self.position_speed_m_s * dt
             self.target_pos = np.clip(self.target_pos, WORKSPACE_MIN, WORKSPACE_MAX)
         if np.any(self.rotation_motion):
             # Rotation keys are body/EEF-frame increments.  After pitching,
             # roll therefore turns around the current tool X axis instead of
             # the fixed world X axis (which was perceived as shoulder motion).
-            local_delta = self.rotation_motion * ROTATION_SPEED_RAD_S * dt
+            local_delta = self.rotation_motion * self.rotation_speed_rad_s * dt
             candidate = self.target_rot @ pin.exp3(local_delta)
             candidate_offset = pin.log3(self.home_rot.T @ candidate)
-            if np.linalg.norm(candidate_offset) <= MAX_RELATIVE_ROTATION_RAD:
+            if np.linalg.norm(candidate_offset) <= self.max_relative_rotation_rad:
                 self.target_rot = candidate
                 self.rotation_offset = candidate_offset
         if self.gripper_motion:
             self.gripper = float(
                 np.clip(
-                    self.gripper + self.gripper_motion * GRIPPER_SPEED_RATIO_S * dt,
+                    self.gripper + self.gripper_motion * self.gripper_speed_ratio_s * dt,
                     0.0,
                     1.0,
                 )

@@ -95,6 +95,13 @@ def _parse_args() -> argparse.Namespace:
         help="Send arm drive targets every N physics steps (default: 1).",
     )
     parser.add_argument(
+        "--refresh-every",
+        type=int,
+        default=0,
+        metavar="N",
+        help="Refresh measured pose/Jacobian every N control loops (default: auto: 1 PhysX, 4 Newton).",
+    )
+    parser.add_argument(
         "--deadzone",
         type=float,
         default=0.18,
@@ -127,10 +134,11 @@ import omni.usd  # noqa: E402
 from gamepad_ik import (  # noqa: E402
     GamepadCommand,
     damped_least_squares_step,
-    quat_error_rotvec,
+    local_frame_jacobian,
     quat_from_rotvec,
     quat_mul,
     quat_normalize,
+    se3_error_local,
 )
 from isaacsim.core.api import World  # noqa: E402
 from isaacsim.core.experimental.prims import Articulation, RigidPrim  # noqa: E402
@@ -367,7 +375,13 @@ class GeometricJacobian:
 
 
 class CartesianGamepadController:
-    """Position-target controller driven by a bounded Cartesian DLS step."""
+    """Position-target controller driven by the reBotArm LOCAL-frame DLS IK.
+
+    The linked controller solves ``J_LOCAL * dq = log6(T_current^-1 *
+    T_target)``.  The USD stage still supplies the measured world Jacobian,
+    so this class performs the equivalent body-frame conversion before the
+    DLS step.
+    """
 
     def __init__(
         self,
@@ -375,7 +389,7 @@ class CartesianGamepadController:
         jacobian: GeometricJacobian,
         *,
         dt: float,
-        refresh_every: int = 30,
+        refresh_every: int = 1,
         control_every: int = 4,
         deadzone: float = 0.18,
     ) -> None:
@@ -456,13 +470,24 @@ class CartesianGamepadController:
                 self._arm_target = np.asarray(self.robot.get_dof_positions().numpy()[0, :6], dtype=np.float64)
         self._last_command_active = command_active
 
-        error = np.concatenate(
-            [
-                self.target_position - current_position,
-                quat_error_rotvec(self.target_orientation, current_orientation),
-            ]
+        current_rotation = _quat_to_matrix(current_orientation)
+        local_jacobian = local_frame_jacobian(jacobian, current_rotation)
+        # Match vectorBH6/reBotArm_control_py: LOCAL Jacobian plus
+        # log6(T_current.inverse() * T_target) error, with adaptive damping.
+        error = se3_error_local(
+            current_position,
+            current_orientation,
+            self.target_position,
+            self.target_orientation,
         )
-        delta = damped_least_squares_step(jacobian, error, damping=0.08, gain=0.8, max_step=0.035)
+        delta = damped_least_squares_step(
+            local_jacobian,
+            error,
+            damping=1e-6,
+            gain=0.5,
+            max_step=0.035,
+            adaptive_damping=True,
+        )
         arm_target = np.clip(self._arm_target + delta, self._arm_lower, self._arm_upper)
         self._arm_target = arm_target
         arm_set_elapsed = 0.0
@@ -586,6 +611,8 @@ def main() -> None:
             raise ValueError("--render-every must be at least 1")
         if ARGS.control_every < 1:
             raise ValueError("--control-every must be at least 1")
+        if ARGS.refresh_every < 0:
+            raise ValueError("--refresh-every must be non-negative (0 selects the backend default)")
         if not 0.0 <= ARGS.deadzone < 1.0:
             raise ValueError("--deadzone must be in [0, 1)")
         # Materialize the embedded Seeed payload before opening kitchen_scene.usd
@@ -618,12 +645,17 @@ def main() -> None:
             robot,
             jacobian,
             dt=float(world.get_physics_dt()),
+            refresh_every=(
+                ARGS.refresh_every
+                if ARGS.refresh_every > 0
+                else (4 if ARGS.physics_engine == "newton" else 1)
+            ),
             control_every=ARGS.control_every,
             deadzone=ARGS.deadzone,
         )
         print(
             f"[rebot_gamepad] {ARGS.physics_engine.upper()} kitchen scene ready; "
-            "geometric Jacobian IK active",
+            "reBotArm LOCAL-frame DLS IK active",
             flush=True,
         )
         print(f"[rebot_gamepad] Jacobian shape: {jacobian.evaluate()[2].shape}", flush=True)
