@@ -9,10 +9,31 @@ Quaternions use the wxyz convention used by the B601 IK code.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import shlex
 
 import numpy as np
 
 from gamepad_ik import quat_from_rotvec, quat_mul, quat_normalize, quat_to_rotvec
+
+
+def parse_export_env(contents: str) -> dict[str, str]:
+    """Parse the ``export KEY=value`` format written by Isaac Teleop CloudXR."""
+    result: dict[str, str] = {}
+    for raw_line in str(contents).splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        parsed = shlex.split(value, comments=False, posix=True)
+        result[key] = parsed[0] if parsed else ""
+    return result
 
 
 def quaternion_to_rotation(quaternion: np.ndarray) -> np.ndarray:
