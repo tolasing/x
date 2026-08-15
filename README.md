@@ -111,29 +111,70 @@ Before pressing **Connect**, set **Profile** to `Custom` and choose
 the default AV1 setting can show `Connected` while delivering a black view
 with this runtime. Reconnect after changing the codec.
 
-By default the script opens `assets/kitchen_scene.usd`. For a fast robot-only
-test with no kitchen geometry, pass `--bare`; this references only the official
-B601 asset into a minimal empty physics stage with XR lighting and a camera
-anchor positioned at the asset's authored perspective view. In either mode it validates the
-B601 six-joint arm and waits for a tracked right Quest controller. Move the controller once when
-prompted to calibrate it to the current end-effector pose. The mapping is:
+The canonical VR path uses `--bare`: it references only the official B601
+asset into a minimal PhysX stage with an XR-visible light and no kitchen
+geometry. The bare-stage overlay anchors the upstream floating articulation to
+world so gravity cannot move the whole robot while the clutch is released. At
+startup, keep the headset approximately level and face forward.
+The live headset pose is calibrated into a front-right diagonal view with the
+virtual eyes at `(0.70, 0.70, 0.50)` m, looking at `(0.00, 0.00, 0.25)`.
+Only anchor yaw is applied, so headset roll or pitch can never tilt the XR
+world. Override these points with `--xr-eye-position X Y Z` and
+`--xr-look-at X Y Z`. The old `--xr-anchor-position X Y Z` is retained only as
+a deprecated fixed-anchor override.
 
-- right controller aim pose: end-effector pose;
+The right controller drives the B601 end-effector through in-process
+Franka-style differential IK, solved with a multi-iteration
+Levenberg-Marquardt solver (up to 20 damped-least-squares iterations per
+step against one PhysX Jacobian read) instead of a single DLS step, so large
+or fast rotations converge within a step instead of lagging behind. The VR
+path uses the PhysX articulation Jacobian in B601 root coordinates; it is
+not the forked Pinocchio/UDP joint sender. Translation is always full XYZ.
+Orientation defaults to robot-base yaw only, so wrist roll/pitch cannot
+couple into unwanted arm motion; pass `--full-orientation` to track the
+grip's full roll+pitch+yaw instead (a deliberate opt-in, since yaw-only
+exists specifically to prevent that coupling). The Quest mapping is:
+
+- hold right grip/squeeze: engage EEF motion and rebase without a jump;
+- release right grip: immediately hold the measured arm pose;
+- right controller grip pose: EEF base-frame XYZ plus orientation (yaw only
+  by default, full roll+pitch+yaw with `--full-orientation`);
 - right trigger: proportional gripper close/open;
-- left Y: recalibrate/reset the target;
-- releasing or losing tracking: hold the current arm pose.
+- left Y: rebase/reset the target to the measured EEF;
+- invalid or stale tracking: disengage and hold; reacquisition rebases first.
+
+At clutch engagement, the grip and EEF orientations are calibrated as the
+fixed reference for tracking. In the default yaw-only mode, only the grip's
+aligned yaw about B601 base Z is tracked, extracted from the grip's own
+rotation delta since calibration (not by decomposing absolute grip/EEF
+orientations into Euler angles and subtracting, which leaks roll/pitch into
+the extracted yaw whenever the calibrated EEF pitch is non-zero); calibrated
+EEF roll and pitch remain fixed. There is no manual controller axis
+permutation. `--rotation-scale` scales the tracked rotation (yaw only by
+default, the full rotation angle with `--full-orientation`). A released
+clutch latches one measured joint pose and keeps commanding it; it does not
+continuously follow gravity or tracking drift.
 
 If the log says `OpenXR: Connected` but reports `right_snapshots=0`, close and
 reopen the Quest CloudXR client so it reconnects its controller data stream,
 then rerun the VR entrypoint. The adapter reports these tracking counters at
 calibration timeout.
 
-Translation is applied through the fixed B601 base frame, not the viewport
-camera. Orientation deltas are composed in the calibrated end-effector frame,
-so roll and pitch remain local after other rotations. Position/rotation scales,
-workspace radius, and stale-input timeout are available as command-line flags.
+Translation is applied through fixed B601 base axes, not the viewport or XR
+camera: physical forward is base `+X`, physical left is base `+Y`, and physical
+up is base `+Z` (with the opposite motions producing the negative axes). Raw
+OpenXR displacement is converted to those axes exactly once, and the EEF pose,
+target, PhysX Jacobian, position error, and axis-angle orientation error all
+remain in the robot-root frame. The B601 asset is a floating-base
+articulation, so the solver skips its six free-base Jacobian columns and
+selects the six arm-joint columns. Defaults include a 1.5 mm translation
+deadband, a 0.5° rotation deadband, and grip hysteresis at 0.55 engage / 0.45
+release. These, position/rotation scales,
+workspace radius, camera points, and stale timeout are exposed as command-line
+flags. `--debug-input` prints grip/clutch state, raw and base deltas, base-frame
+target and errors, minimum singular value, and IK error.
 
-Run the scene/Jacobian/IK smoke check without a headset:
+Run the scene/IK hold smoke check without a headset:
 
 ```bash
 /isaac-sim/python.sh scripts/rebot_vr_teleop.py --headless --no-render
@@ -144,6 +185,9 @@ Robot-only headless check:
 ```bash
 /isaac-sim/python.sh scripts/rebot_vr_teleop.py --bare --headless --no-render
 ```
+
+The robot-only check also injects a `+1 cm` base-Z target and fails if either
+the linearized PhysX command or measured EEF movement goes downward.
 
 Robot-only CloudXR test (XR-only):
 

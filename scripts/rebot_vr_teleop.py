@@ -1,10 +1,11 @@
 """Meta Quest/OpenXR teleoperation for the reBot B601.
 
 The installed Isaac Sim ``replicator.teleop`` extension owns the OpenXR
-session and provides controller snapshots.  This entrypoint deliberately
-keeps the B601 control path separate from the gamepad script: the right Quest
-aim pose is mapped through a startup calibration and solved by the same
-camera-independent, EEF-local geometric Jacobian IK used by the gamepad path.
+session and provides controller snapshots. This entrypoint deliberately keeps
+the B601 control path separate from the gamepad script: the right Quest grip
+pose drives base-frame XYZ plus orientation (yaw only by default, or full
+roll+pitch+yaw with ``--full-orientation``) through a multi-iteration
+Levenberg-Marquardt IK solve.
 
 Launch with the XR experience (a headset and CloudXR runtime are required for
 CloudXR live mode)::
@@ -16,7 +17,7 @@ the live path is XR-only by default.
 
 For a scene/IK smoke check without OpenXR hardware::
 
-    /isaac-sim/python.sh scripts/rebot_vr_teleop.py --headless --no-render
+    /isaac-sim/python.sh scripts/rebot_vr_teleop.py --bare --headless --no-render
 
 For a robot-only VR test (no kitchen scene)::
 
@@ -40,7 +41,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SCENE = REPO_ROOT / "assets" / "kitchen_scene.usd"
 ROBOT_ROOT = "/CounterWithSink/reBot_B601_DM"
 ARTICULATION_ROOT = f"{ROBOT_ROOT}/Geometry/base_link"
-EE_PATH = f"{ARTICULATION_ROOT}/link1/link2/link3/link4/link5/link6/gripper_link"
 ARM_DOFS = [f"joint{i}" for i in range(1, 7)]
 GRIPPER_DOFS = ["gripper_joint1", "gripper_joint2"]
 
@@ -70,7 +70,23 @@ def _parse_args() -> argparse.Namespace:
         type=float,
         default=None,
         metavar=("X", "Y", "Z"),
-        help="World position of the Quest camera anchor (bare default: authored B601 perspective view)",
+        help="DEPRECATED: fixed XR anchor position, bypassing live headset camera calibration",
+    )
+    parser.add_argument(
+        "--xr-eye-position",
+        nargs=3,
+        type=float,
+        default=(0.70, 0.70, 0.50),
+        metavar=("X", "Y", "Z"),
+        help="Desired virtual eye position after live headset calibration",
+    )
+    parser.add_argument(
+        "--xr-look-at",
+        nargs=3,
+        type=float,
+        default=(0.00, 0.00, 0.25),
+        metavar=("X", "Y", "Z"),
+        help="World point faced by the yaw-only calibrated XR view",
     )
     parser.add_argument(
         "--desktop",
@@ -104,8 +120,56 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--control-every", type=int, default=1, metavar="N")
     parser.add_argument("--refresh-every", type=int, default=1, metavar="N")
     parser.add_argument("--position-scale", type=float, default=1.0, metavar="SCALE")
-    parser.add_argument("--rotation-scale", type=float, default=1.0, metavar="SCALE")
+    parser.add_argument(
+        "--rotation-scale",
+        type=float,
+        default=1.0,
+        metavar="SCALE",
+        help=(
+            "Scale the tracked wrist rotation (yaw only by default, calibrated "
+            "EEF roll/pitch stay fixed; scales the full rotation angle with "
+            "--full-orientation)"
+        ),
+    )
+    parser.add_argument(
+        "--full-orientation",
+        action="store_true",
+        help=(
+            "Track the grip's full rotation (roll+pitch+yaw) instead of the default "
+            "yaw-only mode. Yaw-only exists to prevent wrist roll/pitch from coupling "
+            "into unwanted arm motion; only enable this if you specifically want full "
+            "3-DOF wrist orientation control"
+        ),
+    )
     parser.add_argument("--workspace-radius", type=float, default=0.45, metavar="M")
+    parser.add_argument(
+        "--grip-engage",
+        type=float,
+        default=0.55,
+        metavar="VALUE",
+        help="Right squeeze value that engages the EEF motion clutch",
+    )
+    parser.add_argument(
+        "--grip-release",
+        type=float,
+        default=0.45,
+        metavar="VALUE",
+        help="Right squeeze value that releases the EEF motion clutch",
+    )
+    parser.add_argument(
+        "--translation-deadband",
+        type=float,
+        default=0.0015,
+        metavar="M",
+        help="Ignore controller translation shorter than this distance from the clutch origin",
+    )
+    parser.add_argument(
+        "--rotation-deadband-deg",
+        type=float,
+        default=0.5,
+        metavar="DEG",
+        help="Ignore tracked wrist rotation changes shorter than this angle",
+    )
     parser.add_argument(
         "--stale-timeout",
         type=float,
@@ -121,6 +185,15 @@ def _parse_args() -> argparse.Namespace:
         help="Wait this long for the right Quest controller at startup",
     )
     parser.add_argument("--debug-input", action="store_true", help="Print VR pose/input status once per second")
+    parser.add_argument(
+        "--wrist-test",
+        action="store_true",
+        help=(
+            "Headless-only: after the usual --bare smoke checks, drive the clutch with a "
+            "scripted synthetic wrist-yaw sequence (no real OpenXR/CloudXR) and print full "
+            "per-step diagnostics, to reproduce/diagnose live-session behavior offline"
+        ),
+    )
     return parser.parse_args()
 
 
@@ -184,120 +257,120 @@ import carb  # noqa: E402
 import omni.kit.app  # noqa: E402
 import omni.usd  # noqa: E402
 from gamepad_ik import (  # noqa: E402
-    damped_least_squares_step,
-    local_frame_jacobian,
-    se3_error_local,
+    levenberg_marquardt_ik_step,
+    quat_error_rotvec,
+    quat_from_rotvec,
     quat_normalize,
 )
 from isaacsim.core.api import World  # noqa: E402
 from isaacsim.core.experimental.prims import Articulation, RigidPrim  # noqa: E402
 from isaacsim.replicator.teleop import CoordinateSystem, TeleopCommand, TeleopManager  # noqa: E402
-from isaacsim.replicator.teleop.coordinate_utils import transform_pose  # noqa: E402
 from launch_rebot_b601 import ensure_robot_asset  # noqa: E402
 from pxr import Gf, Sdf, UsdLux, UsdPhysics  # noqa: E402
 from vr_teleop_math import (  # noqa: E402
     VRCalibration,
+    apply_pose_deadbands,
+    compute_xr_anchor,
+    decoupled_pose_error,
     gripper_from_trigger,
     make_calibration,
+    openxr_pose_to_base,
+    pose_in_root_frame,
     quaternion_to_rotation,
+    root_frame_jacobian,
+    select_valid_grip_pose,
     target_from_controller,
     tracking_is_fresh,
-    xyzw_to_wxyz,
+    update_clutch_state,
 )
 
 
-@dataclass(frozen=True)
-class JointFrame:
-    body0_path: str
-    local_position: np.ndarray
-    local_orientation: np.ndarray
-    axis: np.ndarray
+class PhysXArticulationJacobian:
+    """PhysX EEF Jacobian and pose expressed in the fixed B601 root frame."""
 
-
-def _quat_from_gf(quaternion: Gf.Quatf | Gf.Quatd) -> np.ndarray:
-    return quat_normalize(np.array([quaternion.GetReal(), *quaternion.GetImaginary()], dtype=np.float64))
-
-
-def _axis_from_token(axis: str) -> np.ndarray:
-    vectors = {"X": [1.0, 0.0, 0.0], "Y": [0.0, 1.0, 0.0], "Z": [0.0, 0.0, 1.0]}
-    try:
-        return np.asarray(vectors[str(axis).upper()], dtype=np.float64)
-    except KeyError as exc:
-        raise ValueError(f"Unsupported B601 joint axis: {axis!r}") from exc
-
-
-def _read_joint_frames(stage: object) -> list[JointFrame]:
-    frames: list[JointFrame] = []
-    for name in ARM_DOFS:
-        prim = stage.GetPrimAtPath(f"{ROBOT_ROOT}/Physics/{name}")
-        if not prim or not prim.IsValid():
-            raise RuntimeError(f"Missing authored B601 joint: {ROBOT_ROOT}/Physics/{name}")
-        joint = UsdPhysics.RevoluteJoint(prim)
-        body_targets = joint.GetBody0Rel().GetTargets()
-        if len(body_targets) != 1:
-            raise RuntimeError(f"B601 joint {name} must have one body0 target, got {body_targets}")
-        frames.append(
-            JointFrame(
-                body0_path=str(body_targets[0]),
-                local_position=np.asarray(joint.GetLocalPos0Attr().Get(), dtype=np.float64),
-                local_orientation=_quat_from_gf(joint.GetLocalRot0Attr().Get()),
-                axis=_axis_from_token(str(joint.GetAxisAttr().Get())),
-            )
+    def __init__(self, robot: Articulation) -> None:
+        self.robot = robot
+        link_names = list(robot.link_names)
+        if "gripper_link" not in link_names:
+            raise RuntimeError(f"B601 articulation has no gripper_link: {link_names}")
+        self.ee_link_index = int(robot.get_link_indices("gripper_link").numpy().item())
+        if self.ee_link_index <= 0:
+            raise RuntimeError(f"Invalid gripper_link index: {self.ee_link_index}")
+        self.jacobian_body_index = -1
+        self.arm_column_start = -1
+        self.fixed_base: bool | None = None
+        self.base_prim = RigidPrim(ARTICULATION_ROOT, reset_xform_op_properties=False)
+        self.ee_prim = RigidPrim(
+            robot.link_paths[0][self.ee_link_index],
+            reset_xform_op_properties=False,
         )
-    return frames
+        self.last_min_singular_value = 0.0
 
-
-class GeometricJacobian:
-    """World geometric Jacobian reconstructed from authored B601 joint frames."""
-
-    def __init__(self, frames: list[JointFrame]) -> None:
-        self.frames = frames
-        self.body_prims = RigidPrim([frame.body0_path for frame in frames])
-        self.base_prim = RigidPrim(ARTICULATION_ROOT)
-        self.ee_prim = RigidPrim(EE_PATH)
-
-    @staticmethod
-    def _quat_to_matrix(quaternion: np.ndarray) -> np.ndarray:
-        w, x, y, z = quat_normalize(quaternion)
-        return np.array(
-            [
-                [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
-                [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
-                [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
-            ],
-            dtype=np.float64,
-        )
-
-    def base_orientation(self) -> np.ndarray:
-        _, orientations = self.base_prim.get_world_poses()
-        return quat_normalize(np.asarray(orientations.numpy()[0], dtype=np.float64))
-
-    def evaluate(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        body_positions, body_orientations = self.body_prims.get_world_poses()
+    def evaluate(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        base_positions, base_orientations = self.base_prim.get_world_poses()
         ee_positions, ee_orientations = self.ee_prim.get_world_poses()
-        body_positions = body_positions.numpy()
-        body_orientations = body_orientations.numpy()
-        ee_position = np.asarray(ee_positions.numpy()[0], dtype=np.float64)
-        ee_orientation = quat_normalize(np.asarray(ee_orientations.numpy()[0], dtype=np.float64))
-        jacobian = np.zeros((6, len(self.frames)), dtype=np.float64)
-        for index, frame in enumerate(self.frames):
-            body_rotation = self._quat_to_matrix(body_orientations[index])
-            joint_position = np.asarray(body_positions[index], dtype=np.float64) + body_rotation @ frame.local_position
-            axis_world = body_rotation @ self._quat_to_matrix(frame.local_orientation) @ frame.axis
-            jacobian[:3, index] = np.cross(axis_world, ee_position - joint_position)
-            jacobian[3:, index] = axis_world
-        if not np.isfinite(jacobian).all():
-            raise RuntimeError("B601 geometric Jacobian contains non-finite values")
-        return ee_position, ee_orientation, jacobian
+        base_position_world = np.asarray(base_positions.numpy()[0], dtype=np.float64)
+        base_orientation_world = quat_normalize(np.asarray(base_orientations.numpy()[0], dtype=np.float64))
+        ee_position_world = np.asarray(ee_positions.numpy()[0], dtype=np.float64)
+        ee_orientation_world = quat_normalize(np.asarray(ee_orientations.numpy()[0], dtype=np.float64))
+
+        jacobians = np.asarray(self.robot.get_jacobian_matrices().numpy(), dtype=np.float64)
+        if jacobians.ndim != 4:
+            raise RuntimeError(
+                "Unexpected PhysX articulation Jacobian shape "
+                f"{jacobians.shape} for gripper link index {self.ee_link_index}"
+            )
+        num_dofs = len(self.robot.dof_names)
+        if jacobians.shape[-1] == num_dofs:
+            self.fixed_base = True
+            self.jacobian_body_index = self.ee_link_index - 1
+            self.arm_column_start = 0
+        elif jacobians.shape[-1] == num_dofs + 6:
+            self.fixed_base = False
+            self.jacobian_body_index = self.ee_link_index
+            self.arm_column_start = 6
+        else:
+            raise RuntimeError(
+                f"Cannot classify B601 Jacobian shape {jacobians.shape}; num_dofs={num_dofs}"
+            )
+        if self.jacobian_body_index >= jacobians.shape[1]:
+            raise RuntimeError(
+                f"gripper_link Jacobian row {self.jacobian_body_index} is outside {jacobians.shape}"
+            )
+        arm_column_stop = self.arm_column_start + len(ARM_DOFS)
+        world_jacobian = jacobians[
+            0,
+            self.jacobian_body_index,
+            :,
+            self.arm_column_start : arm_column_stop,
+        ]
+        base_rotation = quaternion_to_rotation(base_orientation_world)
+        jacobian = root_frame_jacobian(world_jacobian, base_rotation)
+        position, orientation = pose_in_root_frame(
+            base_position_world,
+            base_orientation_world,
+            ee_position_world,
+            ee_orientation_world,
+        )
+        if jacobian.shape != (6, len(ARM_DOFS)) or not np.isfinite(jacobian).all():
+            raise RuntimeError(f"Invalid B601 PhysX Jacobian: shape={jacobian.shape}")
+        singular_values = np.linalg.svd(jacobian, compute_uv=False)
+        self.last_min_singular_value = float(singular_values[-1])
+        if not np.isfinite(self.last_min_singular_value):
+            raise RuntimeError("B601 PhysX Jacobian has a non-finite singular value")
+        return position, orientation, jacobian, self.last_min_singular_value
 
 
 @dataclass
 class VRControllerSnapshot:
     """Latest right-controller pose and trigger state from TeleopManager."""
 
+    raw_position: np.ndarray | None = None
+    raw_orientation_xyzw: np.ndarray | None = None
     position: np.ndarray | None = None
     orientation: np.ndarray | None = None
     trigger: float = 0.0
+    squeeze: float = 0.0
     last_valid_time: float | None = None
     reset_pressed: bool = False
     _previous_reset: bool = False
@@ -309,20 +382,12 @@ class VRControllerSnapshot:
     last_tracking_state: str = "waiting for controller snapshot"
 
     @staticmethod
-    def _read_pose(controller: object | None) -> tuple[np.ndarray, np.ndarray] | None:
-        if controller is None:
+    def _read_pose(
+        controller: object | None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        pose_wrapper = select_valid_grip_pose(controller)
+        if pose_wrapper is None:
             return None
-        aim_pose = getattr(controller, "aim_pose", None)
-        pose_wrapper = aim_pose
-        if pose_wrapper is None or not bool(getattr(pose_wrapper, "is_valid", False)):
-            # Some CloudXR/Quest frames publish grip tracking before the aim
-            # pose becomes valid.  Grip is the same tracked controller frame
-            # and is a safe startup fallback; aim remains preferred whenever
-            # available.  Invalid frames are still rejected below.
-            grip_pose = getattr(controller, "grip_pose", None)
-            if grip_pose is None or not bool(getattr(grip_pose, "is_valid", False)):
-                return None
-            pose_wrapper = grip_pose
         pose = getattr(pose_wrapper, "pose", None)
         if pose is None:
             return None
@@ -330,16 +395,13 @@ class VRControllerSnapshot:
         orientation = getattr(pose, "orientation", None)
         if position is None or orientation is None:
             return None
-        raw_position = (float(position.x), float(position.y), float(position.z))
-        raw_orientation = (float(orientation.x), float(orientation.y), float(orientation.z), float(orientation.w))
-        converted_position, converted_orientation = transform_pose(
-            raw_position,
-            raw_orientation,
-            CoordinateSystem.ISAAC_SIM,
+        raw_position = np.array([float(position.x), float(position.y), float(position.z)], dtype=np.float64)
+        raw_orientation = np.array(
+            [float(orientation.x), float(orientation.y), float(orientation.z), float(orientation.w)],
+            dtype=np.float64,
         )
-        if converted_orientation is None:
-            return None
-        return np.asarray(converted_position, dtype=np.float64), xyzw_to_wxyz(converted_orientation)
+        converted_position, converted_orientation = openxr_pose_to_base(raw_position, raw_orientation)
+        return raw_position, raw_orientation, converted_position, converted_orientation
 
     def update(self, left_controller: object | None, right_controller: object | None) -> None:
         now = time.monotonic()
@@ -357,30 +419,75 @@ class VRControllerSnapshot:
             self.last_tracking_state = f"right snapshot aim_valid={aim_valid} grip_valid={grip_valid}"
         right_inputs = getattr(right_controller, "inputs", None)
         left_inputs = getattr(left_controller, "inputs", None)
-        self.trigger = float(np.clip(getattr(right_inputs, "trigger_value", self.trigger), 0.0, 1.0))
+        # Missing input data must fail open: never retain a previously pressed
+        # squeeze value, which could leave motion engaged autonomously.
+        self.trigger = float(np.clip(getattr(right_inputs, "trigger_value", 0.0), 0.0, 1.0))
+        self.squeeze = float(np.clip(getattr(right_inputs, "squeeze_value", 0.0), 0.0, 1.0))
         y_pressed = bool(getattr(left_inputs, "secondary_click", False))
         self.reset_pressed = y_pressed and not self._previous_reset
         self._previous_reset = y_pressed
         pose = self._read_pose(right_controller)
         if pose is None:
+            self.raw_position = None
+            self.raw_orientation_xyzw = None
             self.position = None
             self.orientation = None
             self.pose_source = "none"
             return
-        aim_pose = getattr(right_controller, "aim_pose", None)
-        self.pose_source = "aim" if bool(getattr(aim_pose, "is_valid", False)) else "grip-fallback"
+        self.pose_source = "grip"
         self.last_tracking_state += f" source={self.pose_source}"
-        self.position, self.orientation = pose
+        self.raw_position, self.raw_orientation_xyzw, self.position, self.orientation = pose
         self.last_valid_time = now
 
 
+@dataclass
+class HeadPoseSnapshot:
+    """Latest raw OpenXR headset pose for one-time view calibration."""
+
+    raw_position: np.ndarray | None = None
+    raw_orientation_xyzw: np.ndarray | None = None
+    last_valid_time: float | None = None
+    callback_count: int = 0
+    last_tracking_state: str = "waiting for headset snapshot"
+
+    def update(self, head: object | None) -> None:
+        self.callback_count += 1
+        if head is None or not bool(getattr(head, "is_valid", False)):
+            self.raw_position = None
+            self.raw_orientation_xyzw = None
+            self.last_tracking_state = "headset snapshot invalid"
+            return
+        pose = getattr(head, "pose", None)
+        position = getattr(pose, "position", None)
+        orientation = getattr(pose, "orientation", None)
+        if position is None or orientation is None:
+            self.raw_position = None
+            self.raw_orientation_xyzw = None
+            self.last_tracking_state = "headset pose unavailable"
+            return
+        raw_position = np.array([float(position.x), float(position.y), float(position.z)], dtype=np.float64)
+        raw_orientation = np.array(
+            [float(orientation.x), float(orientation.y), float(orientation.z), float(orientation.w)],
+            dtype=np.float64,
+        )
+        if not np.isfinite(raw_position).all() or not np.isfinite(raw_orientation).all():
+            self.raw_position = None
+            self.raw_orientation_xyzw = None
+            self.last_tracking_state = "headset pose non-finite"
+            return
+        self.raw_position = raw_position
+        self.raw_orientation_xyzw = raw_orientation
+        self.last_valid_time = time.monotonic()
+        self.last_tracking_state = "headset pose valid"
+
+
 class CartesianVRController:
-    """B601 local-frame DLS controller driven by a calibrated VR pose."""
+    """B601 base-frame PhysX DLS controller driven by a calibrated grip pose."""
 
     def __init__(
         self,
         robot: Articulation,
-        jacobian: GeometricJacobian,
+        jacobian: PhysXArticulationJacobian,
         *,
         dt: float,
         refresh_every: int,
@@ -389,6 +496,11 @@ class CartesianVRController:
         rotation_scale: float,
         workspace_radius: float,
         stale_timeout: float,
+        grip_engage: float,
+        grip_release: float,
+        translation_deadband: float,
+        rotation_deadband: float,
+        full_orientation: bool = False,
     ) -> None:
         if robot.dof_names != ARM_DOFS + GRIPPER_DOFS:
             raise RuntimeError(f"Unexpected B601 DOF order: {robot.dof_names}")
@@ -400,101 +512,238 @@ class CartesianVRController:
         self.position_scale = float(position_scale)
         self.rotation_scale = float(rotation_scale)
         self.workspace_radius = float(workspace_radius)
+        self.full_orientation = bool(full_orientation)
         self.stale_timeout = float(stale_timeout)
+        self.grip_engage = float(grip_engage)
+        self.grip_release = float(grip_release)
+        self.translation_deadband = float(translation_deadband)
+        self.rotation_deadband = float(rotation_deadband)
         self.step_count = 0
-        position, orientation, current_jacobian = jacobian.evaluate()
+        position, orientation, current_jacobian, min_singular_value = jacobian.evaluate()
         self.current_position = position.copy()
         self.current_orientation = orientation.copy()
         self.current_jacobian = current_jacobian
+        self.min_singular_value = float(min_singular_value)
         self.target_position = position.copy()
         self.target_orientation = orientation.copy()
         self.origin_position = position.copy()
-        self.base_rotation = quaternion_to_rotation(jacobian.base_orientation())
         lower, upper = robot.get_dof_limits()
         self.arm_lower = np.asarray(lower.numpy()[0, :6], dtype=np.float64)
         self.arm_upper = np.asarray(upper.numpy()[0, :6], dtype=np.float64)
-        self.arm_target = np.asarray(robot.get_dof_positions().numpy()[0, :6], dtype=np.float64)
+        self.measured_arm_position = np.asarray(robot.get_dof_positions().numpy()[0, :6], dtype=np.float64)
+        self.arm_target = self.measured_arm_position.copy()
         self.gripper_target = 0.045
         self.last_sent_gripper: float | None = None
         self.calibration: VRCalibration | None = None
+        self.raw_controller_origin: np.ndarray | None = None
+        self.accepted_controller_position: np.ndarray | None = None
+        self.accepted_controller_orientation: np.ndarray | None = None
+        self.clutch_active = False
+        self.holding_pose = True
+        self.last_raw_delta = np.zeros(3, dtype=np.float64)
+        self.last_base_delta = np.zeros(3, dtype=np.float64)
+        self.last_yaw_delta = 0.0
+        self.last_position_error = np.zeros(3, dtype=np.float64)
+        self.last_orientation_error = np.zeros(3, dtype=np.float64)
+        self.last_joint_delta = np.zeros(6, dtype=np.float64)
+        self.last_error = np.zeros(6, dtype=np.float64)
 
-    def calibrate(self, controller_position: np.ndarray, controller_orientation: np.ndarray) -> VRCalibration:
+    def calibrate(
+        self,
+        controller_position: np.ndarray,
+        controller_orientation: np.ndarray,
+        raw_controller_position: np.ndarray | None = None,
+    ) -> VRCalibration:
+        """Rebase controller motion to the measured EEF without a target jump."""
         self.calibration = make_calibration(
             controller_position,
             controller_orientation,
             self.current_position,
             self.current_orientation,
-            self.base_rotation,
         )
         self.target_position = self.current_position.copy()
         self.target_orientation = self.current_orientation.copy()
+        self.raw_controller_origin = (
+            None if raw_controller_position is None else np.asarray(raw_controller_position, dtype=np.float64).copy()
+        )
+        self.accepted_controller_position = np.asarray(controller_position, dtype=np.float64).copy()
+        self.accepted_controller_orientation = quat_normalize(controller_orientation).copy()
+        self.last_raw_delta.fill(0.0)
+        self.last_base_delta.fill(0.0)
+        self.last_yaw_delta = 0.0
+        self.last_position_error.fill(0.0)
+        self.last_orientation_error.fill(0.0)
+        self.last_joint_delta.fill(0.0)
+        self.last_error.fill(0.0)
         return self.calibration
 
     def _refresh(self) -> None:
-        position, orientation, jacobian = self.jacobian.evaluate()
+        position, orientation, jacobian, min_singular_value = self.jacobian.evaluate()
         self.current_position = position
         self.current_orientation = orientation
         self.current_jacobian = jacobian
-        self.base_rotation = quaternion_to_rotation(self.jacobian.base_orientation())
-        self.arm_target = np.asarray(self.robot.get_dof_positions().numpy()[0, :6], dtype=np.float64)
+        self.min_singular_value = float(min_singular_value)
+        self.measured_arm_position = np.asarray(self.robot.get_dof_positions().numpy()[0, :6], dtype=np.float64)
 
-    def _hold_current_pose(self) -> None:
+    def _capture_hold_pose(self) -> None:
+        """Latch the measured pose once when motion becomes disengaged."""
         self.target_position = self.current_position.copy()
         self.target_orientation = self.current_orientation.copy()
-        self.arm_target = np.asarray(self.robot.get_dof_positions().numpy()[0, :6], dtype=np.float64)
+        self.arm_target = self.measured_arm_position.copy()
+        self.holding_pose = True
         self.robot.set_dof_position_targets(self.arm_target, dof_indices=list(range(6)))
 
-    def step(self, snapshot: VRControllerSnapshot, now: float) -> tuple[np.ndarray, np.ndarray]:
-        self.step_count += 1
-        if self.step_count == 1 or self.step_count % self.refresh_every == 0:
-            self._refresh()
-        if snapshot.reset_pressed and snapshot.position is not None and snapshot.orientation is not None:
-            self.calibrate(snapshot.position, snapshot.orientation)
-        fresh = (
-            self.calibration is not None
-            and snapshot.position is not None
-            and snapshot.orientation is not None
-            and tracking_is_fresh(snapshot.last_valid_time, now, self.stale_timeout)
-        )
-        if not fresh:
-            self._hold_current_pose()
-            return self.arm_target, np.zeros(6, dtype=np.float64)
+    def _send_fixed_hold_pose(self) -> None:
+        """Keep commanding the latched joints without following gravity drift."""
+        self.robot.set_dof_position_targets(self.arm_target, dof_indices=list(range(6)))
 
-        self.target_position, self.target_orientation = target_from_controller(
-            self.calibration,
-            snapshot.position,
-            snapshot.orientation,
-            position_scale=self.position_scale,
-            rotation_scale=self.rotation_scale,
-            workspace_radius=self.workspace_radius,
-        )
-        current_rotation = quaternion_to_rotation(self.current_orientation)
-        local_jacobian = local_frame_jacobian(self.current_jacobian, current_rotation)
-        error = se3_error_local(
-            self.current_position,
-            self.current_orientation,
-            self.target_position,
-            self.target_orientation,
-        )
-        delta = damped_least_squares_step(
-            local_jacobian,
-            error,
-            damping=1e-6,
-            gain=0.5,
-            max_step=0.035,
-            adaptive_damping=True,
-        )
-        self.arm_target = np.clip(self.arm_target + delta, self.arm_lower, self.arm_upper)
-        if self.step_count == 1 or self.step_count % self.control_every == 0:
-            self.robot.set_dof_position_targets(self.arm_target, dof_indices=list(range(6)))
-
-        self.gripper_target = gripper_from_trigger(snapshot.trigger)
+    def _update_gripper(self, trigger: float) -> None:
+        self.gripper_target = gripper_from_trigger(trigger)
         if self.last_sent_gripper is None or abs(self.last_sent_gripper - self.gripper_target) > 1e-6:
             self.robot.set_dof_position_targets(
                 [self.gripper_target, self.gripper_target],
                 dof_indices=[6, 7],
             )
             self.last_sent_gripper = self.gripper_target
+
+    def _disengage_and_hold(self) -> None:
+        was_moving = not self.holding_pose
+        self.clutch_active = False
+        self.calibration = None
+        self.raw_controller_origin = None
+        self.accepted_controller_position = None
+        self.accepted_controller_orientation = None
+        self.last_raw_delta.fill(0.0)
+        self.last_base_delta.fill(0.0)
+        self.last_yaw_delta = 0.0
+        self.last_position_error.fill(0.0)
+        self.last_orientation_error.fill(0.0)
+        self.last_joint_delta.fill(0.0)
+        self.last_error.fill(0.0)
+        if was_moving:
+            self._capture_hold_pose()
+        else:
+            self._send_fixed_hold_pose()
+
+    def step(self, snapshot: VRControllerSnapshot, now: float) -> tuple[np.ndarray, np.ndarray]:
+        self.step_count += 1
+        if self.step_count == 1 or self.step_count % self.refresh_every == 0:
+            self._refresh()
+        tracked = (
+            snapshot.position is not None
+            and snapshot.orientation is not None
+            and tracking_is_fresh(snapshot.last_valid_time, now, self.stale_timeout)
+        )
+        if not tracked:
+            # Loss of even one valid tracking snapshot opens the clutch. A
+            # later valid pose is always rebased before movement resumes.
+            was_active = self.clutch_active
+            self._disengage_and_hold()
+            if was_active:
+                print("[rebot_vr] tracking lost/stale: motion clutch disengaged; holding pose", flush=True)
+            return self.arm_target, np.zeros(6, dtype=np.float64)
+
+        # Trigger input is accepted only alongside a fresh grip pose. A
+        # disconnect must hold both the arm and the last gripper target rather
+        # than interpreting missing controller inputs as trigger=0.
+        self._update_gripper(snapshot.trigger)
+
+        requested_active = update_clutch_state(
+            self.clutch_active,
+            snapshot.squeeze,
+            engage_threshold=self.grip_engage,
+            release_threshold=self.grip_release,
+        )
+        if snapshot.reset_pressed:
+            self.calibrate(
+                snapshot.position,
+                snapshot.orientation,
+                snapshot.raw_position,
+            )
+            print("[rebot_vr] left Y: target rebased to measured EEF", flush=True)
+
+        if requested_active and not self.clutch_active:
+            self.calibrate(
+                snapshot.position,
+                snapshot.orientation,
+                snapshot.raw_position,
+            )
+            self.clutch_active = True
+            self.holding_pose = False
+            print("[rebot_vr] right grip: motion clutch engaged and rebased", flush=True)
+        elif not requested_active and self.clutch_active:
+            self._disengage_and_hold()
+            print("[rebot_vr] right grip: motion clutch released; holding measured pose", flush=True)
+            return self.arm_target, np.zeros(6, dtype=np.float64)
+
+        if (
+            not self.clutch_active
+            or self.calibration is None
+            or self.accepted_controller_position is None
+            or self.accepted_controller_orientation is None
+        ):
+            self._send_fixed_hold_pose()
+            self.last_error.fill(0.0)
+            return self.arm_target, self.last_error.copy()
+
+        self.last_base_delta = snapshot.position - self.calibration.controller_position
+        if snapshot.raw_position is not None and self.raw_controller_origin is not None:
+            self.last_raw_delta = snapshot.raw_position - self.raw_controller_origin
+        else:
+            self.last_raw_delta.fill(0.0)
+
+        self.accepted_controller_position, self.accepted_controller_orientation = apply_pose_deadbands(
+            self.accepted_controller_position,
+            self.accepted_controller_orientation,
+            snapshot.position,
+            snapshot.orientation,
+            translation_deadband=self.translation_deadband,
+            rotation_deadband=self.rotation_deadband,
+        )
+        self.target_position, self.target_orientation, self.last_yaw_delta = target_from_controller(
+            self.calibration,
+            self.accepted_controller_position,
+            self.accepted_controller_orientation,
+            position_scale=self.position_scale,
+            rotation_scale=self.rotation_scale,
+            workspace_radius=self.workspace_radius,
+            rotation_deadband=self.rotation_deadband,
+            full_orientation=self.full_orientation,
+        )
+        error = decoupled_pose_error(
+            self.current_position,
+            self.current_orientation,
+            self.target_position,
+            self.target_orientation,
+        )
+        self.last_position_error = error[:3].copy()
+        self.last_orientation_error = error[3:].copy()
+        self.last_error = error.copy()
+        # Multi-iteration Levenberg-Marquardt (up to 20 damped-least-squares
+        # iterations per call, re-linearizing against a running pose estimate
+        # between iterations) converges much closer to the target within one
+        # call than a single DLS step, which is what a large/fast commanded
+        # rotation needs. The per-iteration Tikhonov damping already handles
+        # near-singular configurations gracefully, so no separate external
+        # singularity-slowdown scalar is needed on top of it.
+        solved_joints = levenberg_marquardt_ik_step(
+            self.current_jacobian,
+            self.current_position,
+            self.current_orientation,
+            self.target_position,
+            self.target_orientation,
+            self.measured_arm_position,
+            self.arm_lower,
+            self.arm_upper,
+            damping=0.01,
+            max_iters=20,
+            convergence_threshold=1e-4,
+        )
+        self.last_joint_delta = (solved_joints - self.measured_arm_position).copy()
+        self.arm_target = solved_joints
+        if self.step_count == 1 or self.step_count % self.control_every == 0:
+            self.robot.set_dof_position_targets(self.arm_target, dof_indices=list(range(6)))
+
         return self.arm_target, error
 
 
@@ -518,6 +767,12 @@ def _open_scene(scene_path: Path, *, bare: bool = False) -> object:
         physics_scene = UsdPhysics.Scene.Define(stage, Sdf.Path("/World/PhysicsScene"))
         physics_scene.CreateGravityDirectionAttr().Set(Gf.Vec3f(0.0, 0.0, -1.0))
         physics_scene.CreateGravityMagnitudeAttr().Set(9.81)
+        # The upstream asset is authored as a floating articulation. A bare
+        # robot has no counter or world joint to support it, so anchor its root
+        # explicitly; otherwise the whole robot falls even while arm joints
+        # correctly hold position and appears as autonomous controller drift.
+        fixed_base = UsdPhysics.FixedJoint.Define(stage, Sdf.Path("/World/B601FixedBaseJoint"))
+        fixed_base.CreateBody1Rel().SetTargets([Sdf.Path(ARTICULATION_ROOT)])
         # The desktop viewport can use its own studio lighting, but the XR
         # compositor renders stage lights. Keep the robot visible in Quest
         # without adding any kitchen geometry.
@@ -565,10 +820,72 @@ def _validate_args() -> None:
         raise ValueError("--position-scale and --rotation-scale must be positive")
     if ARGS.workspace_radius <= 0.0 or ARGS.stale_timeout <= 0.0 or ARGS.calibration_timeout <= 0.0:
         raise ValueError("--workspace-radius, --stale-timeout, and --calibration-timeout must be positive")
+    if not 0.0 <= ARGS.grip_release < ARGS.grip_engage <= 1.0:
+        raise ValueError("Grip thresholds must satisfy 0 <= --grip-release < --grip-engage <= 1")
+    if ARGS.translation_deadband < 0.0 or ARGS.rotation_deadband_deg < 0.0:
+        raise ValueError("--translation-deadband and --rotation-deadband-deg cannot be negative")
+    eye_position = np.asarray(ARGS.xr_eye_position, dtype=np.float64)
+    look_at = np.asarray(ARGS.xr_look_at, dtype=np.float64)
+    if not np.isfinite(eye_position).all() or not np.isfinite(look_at).all():
+        raise ValueError("--xr-eye-position and --xr-look-at must be finite")
+    if np.linalg.norm((look_at - eye_position)[:2]) < 1e-6:
+        raise ValueError("--xr-eye-position and --xr-look-at must differ horizontally")
+    if ARGS.xr_anchor_position is not None and not np.isfinite(ARGS.xr_anchor_position).all():
+        raise ValueError("--xr-anchor-position must be finite")
     if ARGS.no_render and ARGS.cloudxr:
         raise ValueError("--no-render cannot be combined with --cloudxr; live XR must render frames")
     if not ARGS.headless and ARGS.no_render:
         raise ValueError("--no-render is only valid for the headless smoke check; live XR must render frames")
+
+
+def _configure_xr_view(
+    manager: TeleopManager,
+    head_snapshot: HeadPoseSnapshot,
+    world: World,
+    *,
+    render: bool,
+) -> None:
+    """Place the tracked eyes at a stable front-right robot viewpoint."""
+    if ARGS.xr_anchor_position is not None:
+        anchor_position = tuple(float(value) for value in ARGS.xr_anchor_position)
+        manager.set_xr_anchor_pos(anchor_position)
+        print(
+            "[rebot_vr] WARNING: --xr-anchor-position is deprecated; using its old "
+            f"fixed-position/identity-rotation behavior at {anchor_position}",
+            flush=True,
+        )
+        return
+
+    deadline = time.monotonic() + ARGS.calibration_timeout
+    while simulation_app.is_running():
+        if head_snapshot.raw_position is not None and head_snapshot.raw_orientation_xyzw is not None:
+            anchor_position, anchor_orientation = compute_xr_anchor(
+                head_snapshot.raw_position,
+                head_snapshot.raw_orientation_xyzw,
+                ARGS.xr_eye_position,
+                ARGS.xr_look_at,
+            )
+            if manager.xr_anchor is None:
+                raise RuntimeError("TeleopManager connected without creating an XR anchor")
+            # Rotation first, then translation: the final combined transform
+            # places the current raw head pose exactly at the requested eye.
+            manager.xr_anchor.set_anchor_rot(tuple(float(value) for value in anchor_orientation))
+            manager.set_xr_anchor_pos(tuple(float(value) for value in anchor_position))
+            yaw_deg = np.degrees(2.0 * np.arctan2(anchor_orientation[2], anchor_orientation[3]))
+            print(
+                "[rebot_vr] XR view calibrated from live headset: "
+                f"eye={tuple(float(v) for v in ARGS.xr_eye_position)} "
+                f"look_at={tuple(float(v) for v in ARGS.xr_look_at)} "
+                f"anchor={tuple(np.round(anchor_position, 4))} yaw={yaw_deg:+.1f}deg",
+                flush=True,
+            )
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                "Timed out waiting for a valid headset pose for XR view calibration: "
+                f"callbacks={head_snapshot.callback_count} state={head_snapshot.last_tracking_state}"
+            )
+        world.step(render=render)
 
 
 def _start_stereo_xr() -> None:
@@ -654,9 +971,163 @@ def _start_stereo_xr() -> None:
         )
 
 
+def _wrist_test_snapshot(yaw_deg: float, *, reset_pressed: bool = False) -> VRControllerSnapshot:
+    """Build a synthetic right-controller snapshot for a pure base-Z yaw command.
+
+    Position is held at the calibration origin throughout, isolating
+    rotation-only effects. No real OpenXR/CloudXR pose is involved.
+    """
+    orientation = quat_from_rotvec([0.0, 0.0, float(np.radians(yaw_deg))])
+    return VRControllerSnapshot(
+        raw_position=np.zeros(3, dtype=np.float64),
+        raw_orientation_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64),
+        position=np.zeros(3, dtype=np.float64),
+        orientation=orientation,
+        squeeze=1.0,
+        reset_pressed=reset_pressed,
+        pose_source="wrist-test",
+    )
+
+
+def _run_wrist_test(
+    controller: CartesianVRController,
+    jacobian: PhysXArticulationJacobian,
+    world: World,
+) -> None:
+    """Headless-only: drive the clutch with scripted synthetic wrist rotations.
+
+    Mimics the right Quest grip pose end to end (no OpenXR/CloudXR involved)
+    so the "point wrist right" live-session behavior can be reproduced and
+    inspected step by step, at full per-physics-step resolution, without a
+    headset. ``--debug-input`` only prints once per second, which cannot
+    distinguish a genuinely discontinuous per-frame signal from a large but
+    smooth, continuous swing sampled coarsely -- this prints every step.
+    """
+    dt = float(world.get_physics_dt())
+    steps_per_second = max(1, round(1.0 / dt)) if dt > 0.0 else 60
+
+    previous_orientation: list[np.ndarray | None] = [None]
+
+    def log_step(label: str, step_index: int, yaw_deg: float) -> None:
+        measured_position, measured_orientation, _, _ = jacobian.evaluate()
+        actual_joints = np.asarray(controller.robot.get_dof_positions().numpy()[0, :6], dtype=np.float64)
+        # Linearized prediction from the Jacobian/dq actually applied this
+        # step, versus the orientation change actually observed. If these
+        # disagree (direction or magnitude), the Jacobian/DOF mapping itself
+        # is suspect for rotation; if they agree, the arm is moving exactly
+        # as the solve intends and any remaining lag is a convergence-rate
+        # question, not a correctness bug.
+        predicted_step = controller.current_jacobian @ controller.last_joint_delta
+        if previous_orientation[0] is not None:
+            actual_rot_step = quat_error_rotvec(measured_orientation, previous_orientation[0])
+        else:
+            actual_rot_step = np.zeros(3, dtype=np.float64)
+        previous_orientation[0] = measured_orientation.copy()
+        print(
+            f"[wrist_test] {label} step={step_index} cmd_yaw_deg={yaw_deg:+.2f} "
+            f"target_b={np.array2string(controller.target_position, precision=4)} "
+            f"measured_b={np.array2string(measured_position, precision=4)} "
+            f"measured_orient_b={np.array2string(measured_orientation, precision=4)} "
+            f"pos_err_b={np.array2string(controller.last_position_error, precision=4)} "
+            f"rot_err_b={np.array2string(controller.last_orientation_error, precision=4)} "
+            f"rot_delta_deg={np.degrees(controller.last_yaw_delta):+.2f} "
+            f"min_sv={controller.min_singular_value:.3e} "
+            f"ik_err={np.linalg.norm(controller.last_error):.3e} "
+            f"dq_norm={np.linalg.norm(controller.last_joint_delta):.3e} "
+            f"predicted_rot_step={np.array2string(predicted_step[3:], precision=5)} "
+            f"actual_rot_step={np.array2string(actual_rot_step, precision=5)} "
+            f"arm_target={np.array2string(controller.arm_target, precision=4)} "
+            f"actual_joints={np.array2string(actual_joints, precision=4)}",
+            flush=True,
+        )
+
+    print(
+        f"[wrist_test] arm_lower={np.array2string(controller.arm_lower, precision=4)} "
+        f"arm_upper={np.array2string(controller.arm_upper, precision=4)}",
+        flush=True,
+    )
+
+    # Engage the clutch at a clean zero-yaw origin.
+    synthetic = _wrist_test_snapshot(0.0)
+    synthetic.last_valid_time = time.monotonic()
+    controller.step(synthetic, synthetic.last_valid_time)
+    initial_position, _, _, _ = jacobian.evaluate()
+    print(
+        f"[wrist_test] engaged; initial measured EEF position={np.array2string(initial_position, precision=4)}",
+        flush=True,
+    )
+
+    # Sequence A: clean pure-yaw ramp, 0 -> 90 degrees over ~2 seconds. Tests
+    # whether a smooth, continuous, position-held yaw command alone keeps
+    # the measured EEF Z essentially constant.
+    ramp_steps = int(round(2.0 * steps_per_second))
+    for i in range(1, ramp_steps + 1):
+        yaw_deg = 90.0 * (i / ramp_steps)
+        synthetic = _wrist_test_snapshot(yaw_deg)
+        synthetic.last_valid_time = time.monotonic()
+        controller.step(synthetic, synthetic.last_valid_time)
+        world.step(render=False)
+        log_step("A", i, yaw_deg)
+    ramp_end_position, _, _, _ = jacobian.evaluate()
+    ramp_z_drift = float(ramp_end_position[2] - initial_position[2])
+    print(f"[wrist_test] sequence A complete; z_drift={ramp_z_drift:+.4e}", flush=True)
+
+    # Sequence A-hold: keep the target fixed at 90 degrees for another ~2
+    # seconds. Real wrist motion rotates then holds, unlike a perpetually
+    # advancing ramp -- this checks whether the error actually converges to
+    # zero once the target stops moving, which the ramp alone cannot show.
+    hold_steps = int(round(2.0 * steps_per_second))
+    for i in range(1, hold_steps + 1):
+        synthetic = _wrist_test_snapshot(90.0)
+        synthetic.last_valid_time = time.monotonic()
+        controller.step(synthetic, synthetic.last_valid_time)
+        world.step(render=False)
+        log_step("A-hold", i, 90.0)
+    hold_end_position, _, _, _ = jacobian.evaluate()
+    hold_z_drift = float(hold_end_position[2] - ramp_end_position[2])
+    print(
+        f"[wrist_test] sequence A-hold complete; z_drift_during_hold={hold_z_drift:+.4e} "
+        f"final_rot_err_norm={np.linalg.norm(controller.last_orientation_error):.3e}",
+        flush=True,
+    )
+
+    # Rebase to a clean zero-yaw baseline (same mechanism as the real
+    # left-Y rebase) before sequence B, so B's numbers are directly
+    # comparable to a fresh live session.
+    synthetic = _wrist_test_snapshot(0.0, reset_pressed=True)
+    synthetic.last_valid_time = time.monotonic()
+    controller.step(synthetic, synthetic.last_valid_time)
+    baseline_position, _, _, _ = jacobian.evaluate()
+
+    # Sequence B: replay the yaw-delta swing pattern from the live session's
+    # 1-second-apart debug log, stepped smoothly between waypoints (that is
+    # what actually happened between two consecutive prints). Tests whether
+    # a genuinely large/fast -- but still continuous -- commanded yaw swing
+    # is what drives the EEF down, even though each instant is a clean signal.
+    waypoints_deg = [
+        0.0, -13.0, 0.0, 7.0, 22.0, -10.0, -4.0, -17.0, 3.0, 16.0,
+        -62.0, 27.0, 38.0, 33.0, 16.0, 55.0, 72.0,
+    ]
+    transition_steps = max(1, int(round(0.3 * steps_per_second)))
+    step_counter = 0
+    for start_deg, end_deg in zip(waypoints_deg[:-1], waypoints_deg[1:]):
+        for i in range(1, transition_steps + 1):
+            step_counter += 1
+            yaw_deg = start_deg + (end_deg - start_deg) * (i / transition_steps)
+            synthetic = _wrist_test_snapshot(yaw_deg)
+            synthetic.last_valid_time = time.monotonic()
+            controller.step(synthetic, synthetic.last_valid_time)
+            world.step(render=False)
+            log_step("B", step_counter, yaw_deg)
+    swing_end_position, _, _, _ = jacobian.evaluate()
+    swing_z_drift = float(swing_end_position[2] - baseline_position[2])
+    print(f"[wrist_test] sequence B complete; z_drift={swing_z_drift:+.4e}", flush=True)
+
+
 def main() -> None:
     manager: TeleopManager | None = None
-    observer = None
+    controller_observer = None
+    head_observer = None
     try:
         _validate_args()
         ensure_robot_asset()
@@ -665,13 +1136,15 @@ def main() -> None:
         if not SimulationManager.switch_physics_engine("physx", verbose=True):
             raise RuntimeError("Could not switch Isaac Sim to PhysX")
         stage = _open_scene(ARGS.scene, bare=ARGS.bare)
-        frames = _read_joint_frames(stage)
         _configure_position_drives(stage)
-        print(f"[rebot_vr] validated B601 root {ROBOT_ROOT} and six joint frames", flush=True)
+        print(f"[rebot_vr] validated B601 root {ROBOT_ROOT}", flush=True)
 
         world = World()
         robot = Articulation(ARTICULATION_ROOT)
-        jacobian = GeometricJacobian(frames)
+        # Register the articulation, root, and EEF tensor views before reset;
+        # adding a new view after PhysX tensor initialization invalidates the
+        # existing simulation view in Isaac Sim 6.
+        jacobian = PhysXArticulationJacobian(robot)
         render = not ARGS.no_render
         world.reset()
         world.step(render=render)
@@ -687,27 +1160,120 @@ def main() -> None:
             rotation_scale=ARGS.rotation_scale,
             workspace_radius=ARGS.workspace_radius,
             stale_timeout=ARGS.stale_timeout,
+            grip_engage=ARGS.grip_engage,
+            grip_release=ARGS.grip_release,
+            translation_deadband=ARGS.translation_deadband,
+            rotation_deadband=np.deg2rad(ARGS.rotation_deadband_deg),
+            full_orientation=ARGS.full_orientation,
         )
         scene_label = "bare B601" if ARGS.bare else "kitchen"
-        print(f"[rebot_vr] PHYSX {scene_label} scene ready; B601 local-frame VR IK active", flush=True)
-        print(f"[rebot_vr] Jacobian shape: {jacobian.evaluate()[2].shape}", flush=True)
+        orientation_label = "full roll+pitch+yaw" if ARGS.full_orientation else "yaw-only"
+        print(
+            f"[rebot_vr] PHYSX {scene_label} scene ready; "
+            f"B601 base-frame XYZ+{orientation_label} VR IK active",
+            flush=True,
+        )
+        initial_jacobian = jacobian.evaluate()[2]
+        print(
+            f"[rebot_vr] PhysX Jacobian shape: {initial_jacobian.shape}; "
+            f"gripper_link_index={jacobian.ee_link_index} "
+            f"fixed_base={jacobian.fixed_base} arm_column_start={jacobian.arm_column_start} "
+            f"min_sv={jacobian.last_min_singular_value:.3e}",
+            flush=True,
+        )
 
         snapshot = VRControllerSnapshot()
+        head_snapshot = HeadPoseSnapshot()
         # ``headless`` controls only the local Kit window.  The default is a
         # live XR session rendered without a desktop viewport; the explicit
         # ``--no-render`` flag is the non-XR scene/Jacobian smoke path.
         if ARGS.no_render:
-            for _ in range(4):
+            latched_hold_target = controller.arm_target.copy()
+            for _ in range(30):
                 controller.step(snapshot, time.monotonic())
                 world.step(render=False)
-            print("[rebot_vr] PASS: headless scene/Jacobian/IK check complete", flush=True)
+            hold_target_delta = float(np.linalg.norm(controller.arm_target - latched_hold_target))
+            measured_joint_error = float(np.linalg.norm(controller.measured_arm_position - latched_hold_target))
+            if hold_target_delta > 1e-12:
+                raise RuntimeError(
+                    "Released-clutch hold target drifted during smoke check: "
+                    f"target_delta={hold_target_delta:.3e}"
+                )
+
+            # Bare-stage directional regression: engage at an arbitrary grip
+            # origin, move that converted pose +1 cm along base Z, and verify
+            # both the linearized PhysX-Jacobian command and measured EEF move
+            # upward. Orientation remains at the calibrated value.
+            directional_message = ""
+            if ARGS.bare:
+                synthetic = VRControllerSnapshot(
+                    raw_position=np.zeros(3, dtype=np.float64),
+                    raw_orientation_xyzw=np.array([0.0, 0.0, 0.0, 1.0]),
+                    position=np.zeros(3, dtype=np.float64),
+                    orientation=np.array([1.0, 0.0, 0.0, 0.0]),
+                    squeeze=1.0,
+                    pose_source="grip-smoke",
+                )
+                synthetic.last_valid_time = time.monotonic()
+                controller.step(synthetic, synthetic.last_valid_time)
+                initial_eef_position = controller.current_position.copy()
+                initial_base_positions, _ = jacobian.base_prim.get_world_poses()
+                initial_base_position = np.asarray(initial_base_positions.numpy()[0], dtype=np.float64)
+                synthetic.position = np.array([0.0, 0.0, 0.01], dtype=np.float64)
+                synthetic.raw_position = np.array([0.0, 0.01, 0.0], dtype=np.float64)
+                synthetic.last_valid_time = time.monotonic()
+                controller.step(synthetic, synthetic.last_valid_time)
+                predicted_cartesian_step = controller.current_jacobian @ controller.last_joint_delta
+                if predicted_cartesian_step[2] <= 0.0:
+                    raise RuntimeError(
+                        "PhysX IK predicted the wrong base-Z direction: "
+                        f"Jdq={np.array2string(predicted_cartesian_step, precision=4)}"
+                    )
+                for _ in range(120):
+                    now = time.monotonic()
+                    synthetic.last_valid_time = now
+                    controller.step(synthetic, now)
+                    world.step(render=False)
+                measured_position, _, _, _ = jacobian.evaluate()
+                measured_z_delta = float(measured_position[2] - initial_eef_position[2])
+                final_base_positions, _ = jacobian.base_prim.get_world_poses()
+                final_base_position = np.asarray(final_base_positions.numpy()[0], dtype=np.float64)
+                base_position_delta = float(np.linalg.norm(final_base_position - initial_base_position))
+                if measured_z_delta <= 1e-4:
+                    raise RuntimeError(
+                        "Bare B601 failed the +Z motion check: "
+                        f"measured_z_delta={measured_z_delta:.3e}"
+                    )
+                if base_position_delta > 1e-4:
+                    raise RuntimeError(
+                        "Bare B601 fixed base drifted during smoke check: "
+                        f"base_position_delta={base_position_delta:.3e}"
+                    )
+                directional_message = (
+                    f" predicted_z_step={predicted_cartesian_step[2]:.3e}"
+                    f" measured_z_delta={measured_z_delta:.3e}"
+                    f" base_position_delta={base_position_delta:.3e}"
+                )
+            print(
+                "[rebot_vr] PASS: headless scene/PhysX-Jacobian/IK check complete; "
+                f"fixed_hold_target_delta={hold_target_delta:.3e} "
+                f"measured_joint_error={measured_joint_error:.3e}"
+                f"{directional_message}",
+                flush=True,
+            )
+            if ARGS.wrist_test:
+                if not ARGS.bare:
+                    raise RuntimeError("--wrist-test requires --bare")
+                _run_wrist_test(controller, jacobian, world)
             return
 
         _start_stereo_xr()
         manager = TeleopManager()
         manager.set_coordinate_system(CoordinateSystem.ISAAC_SIM)
-        observer = snapshot.update
-        manager.add_controller_inputs_observer(observer)
+        controller_observer = snapshot.update
+        head_observer = head_snapshot.update
+        manager.add_controller_inputs_observer(controller_observer)
+        manager.add_head_observer(head_observer)
         connected, connect_message = manager.execute_command(TeleopCommand.CONNECT)
         if not connected:
             raise RuntimeError(
@@ -715,25 +1281,20 @@ def main() -> None:
                 "and verify the Meta Quest OpenXR runtime is active."
             )
         print(f"[rebot_vr] OpenXR: {connect_message}", flush=True)
-        if ARGS.bare or ARGS.xr_anchor_position is not None:
-            # The official B601 USD carries this authored perspective camera
-            # location in its cameraSettings metadata. Use it as the default
-            # XR anchor so a bare test does not place the headset inside the
-            # robot at the stage origin.
-            anchor_position = ARGS.xr_anchor_position or (0.3698, 0.3628, 0.4966)
-            manager.set_xr_anchor_pos(tuple(float(value) for value in anchor_position))
-            print(f"[rebot_vr] XR anchor position={tuple(anchor_position)}", flush=True)
+        _configure_xr_view(manager, head_snapshot, world, render=render)
 
         print(
-            "[rebot_vr] Quest mapping: right aim=EEF, right trigger=gripper, left Y=reset; "
-            "move the right controller to calibrate",
+            f"[rebot_vr] Quest mapping: right grip pose=base XYZ+{orientation_label} EEF, "
+            "hold right grip button=motion clutch, right trigger=gripper, left Y=rebase target",
             flush=True,
         )
         calibration_deadline = time.monotonic() + ARGS.calibration_timeout
-        while simulation_app.is_running() and controller.calibration is None:
+        while simulation_app.is_running():
             if snapshot.position is not None and snapshot.orientation is not None:
-                controller.calibrate(snapshot.position, snapshot.orientation)
-                print("[rebot_vr] calibrated controller pose to current EEF", flush=True)
+                print(
+                    "[rebot_vr] right controller ready; hold right grip to engage and rebase EEF motion",
+                    flush=True,
+                )
                 break
             if time.monotonic() >= calibration_deadline:
                 print(
@@ -775,10 +1336,19 @@ def main() -> None:
                 last_debug = now
                 fresh = tracking_is_fresh(snapshot.last_valid_time, now, ARGS.stale_timeout)
                 print(
-                    f"[rebot_vr] tracked={fresh} trigger={snapshot.trigger:.2f} "
-                    f"source={snapshot.pose_source} "
-                    f"target={np.array2string(controller.target_position, precision=3)} "
-                    f"gripper={controller.gripper_target:.3f}",
+                    f"[rebot_vr] tracked={fresh} squeeze={snapshot.squeeze:.2f} "
+                    f"clutch={controller.clutch_active} trigger={snapshot.trigger:.2f} "
+                    f"source={snapshot.pose_source} raw_oxr_delta="
+                    f"{np.array2string(controller.last_raw_delta, precision=3)} base_delta="
+                    f"{np.array2string(controller.last_base_delta, precision=3)} "
+                    f"raw_orient_xyzw={np.array2string(snapshot.raw_orientation_xyzw, precision=4) if snapshot.raw_orientation_xyzw is not None else None} "
+                    f"rot_delta_deg={np.degrees(controller.last_yaw_delta):+.1f} "
+                    f"target_b={np.array2string(controller.target_position, precision=3)} "
+                    f"pos_err_b={np.array2string(controller.last_position_error, precision=3)} "
+                    f"rot_err_b={np.array2string(controller.last_orientation_error, precision=3)} "
+                    f"min_sv={controller.min_singular_value:.3e} "
+                    f"gripper={controller.gripper_target:.3f} "
+                    f"ik_err={np.linalg.norm(controller.last_error):.3e}",
                     flush=True,
                 )
     except Exception as exc:
@@ -787,8 +1357,10 @@ def main() -> None:
     finally:
         if manager is not None:
             try:
-                if observer is not None:
-                    manager.remove_controller_inputs_observer(observer)
+                if controller_observer is not None:
+                    manager.remove_controller_inputs_observer(controller_observer)
+                if head_observer is not None:
+                    manager.remove_head_observer(head_observer)
                 manager.destroy()
             except Exception as exc:  # pragma: no cover - Kit shutdown path
                 print(f"[rebot_vr] cleanup warning: {exc}", flush=True)

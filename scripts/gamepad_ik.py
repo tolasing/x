@@ -206,6 +206,78 @@ def damped_least_squares_step(
     return np.clip(dq, -float(max_step), float(max_step))
 
 
+def levenberg_marquardt_ik_step(
+    jacobian: np.ndarray,
+    current_position: np.ndarray,
+    current_orientation: np.ndarray,
+    target_position: np.ndarray,
+    target_orientation: np.ndarray,
+    current_joints: np.ndarray,
+    joint_lower: np.ndarray,
+    joint_upper: np.ndarray,
+    *,
+    damping: float = 0.01,
+    max_iters: int = 20,
+    convergence_threshold: float = 1e-4,
+) -> np.ndarray:
+    """Multi-iteration Levenberg-Marquardt IK: converge within one call.
+
+    Runs up to ``max_iters`` damped least-squares iterations against a single
+    Jacobian read, re-linearizing against a running pose estimate between
+    iterations (``position``/``orientation`` updated from ``jacobian @ dq``,
+    not re-read from physics) instead of taking one single-step DLS solve per
+    caller step. Ported from NVIDIA's ``isaacsim.replicator.teleop``
+    ``LMIKController`` algorithm (same per-iteration damped least-squares
+    structure and joint-limit clamping), adapted to this project's wxyz
+    quaternion convention and kept Isaac-Sim-free so it stays testable on a
+    plain Python runtime like the rest of this module.
+
+    ``jacobian`` must already be sliced to just the controlled arm joints in
+    a consistent world/root frame -- NVIDIA's bundled controllers assume a
+    fixed-base robot (Jacobian columns 0..N are the arm) and don't handle a
+    floating-base articulation's extra six free-root columns, which this
+    project's B601 has; the caller is expected to have already produced a
+    correctly-sliced Jacobian the same way position/orientation error is
+    already computed elsewhere in this module.
+
+    Returns the final **absolute** joint positions (already clamped to
+    ``[joint_lower, joint_upper]``), not a delta.
+    """
+    jacobian = np.asarray(jacobian, dtype=np.float64)
+    if jacobian.ndim != 2 or jacobian.shape[0] != 6:
+        raise ValueError(f"Expected Jacobian shape (6, N), got {jacobian.shape}")
+    n = jacobian.shape[1]
+    joint_lower = np.asarray(joint_lower, dtype=np.float64)
+    joint_upper = np.asarray(joint_upper, dtype=np.float64)
+    if joint_lower.shape != (n,) or joint_upper.shape != (n,):
+        raise ValueError(f"Expected joint limits shape ({n},)")
+    if damping <= 0.0:
+        raise ValueError("damping must be positive")
+
+    q = np.asarray(current_joints, dtype=np.float64).copy()
+    position = np.asarray(current_position, dtype=np.float64).copy()
+    orientation = quat_normalize(current_orientation)
+    target_position = np.asarray(target_position, dtype=np.float64)
+    target_orientation = quat_normalize(target_orientation)
+    regularization = float(damping) ** 2
+    eye_n = np.eye(n)
+
+    for _ in range(max(1, int(max_iters))):
+        error = np.concatenate(
+            (target_position - position, quat_error_rotvec(target_orientation, orientation))
+        )
+        if float(np.linalg.norm(error)) < float(convergence_threshold):
+            break
+        gram = jacobian @ jacobian.T + regularization * eye_n
+        dq = jacobian.T @ np.linalg.solve(gram, error)
+        q = np.clip(q + dq, joint_lower, joint_upper)
+        step = jacobian @ dq
+        position = position + step[:3]
+        orientation = quat_normalize(quat_mul(quat_from_rotvec(step[3:]), orientation))
+
+    return q
+
+
 @dataclass
 class GamepadCommand:
     """Normalized command state consumed by the Isaac Sim controller."""
