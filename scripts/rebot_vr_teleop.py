@@ -44,6 +44,60 @@ ARTICULATION_ROOT = f"{ROBOT_ROOT}/Geometry/base_link"
 ARM_DOFS = [f"joint{i}" for i in range(1, 7)]
 GRIPPER_DOFS = ["gripper_joint1", "gripper_joint2"]
 
+# The kitchen scene's Counter/Sink are both authored as free dynamic bodies
+# (the Counter a floating PhysicsArticulationRootAPI, the Sink a fully free
+# PhysicsRigidBodyAPI) with no joint to world and no ground plane anywhere in
+# the composition -- see _anchor_fixture_to_world(). An unsuffixed USD
+# `references` arc grafts the referenced asset's RootNode children directly
+# onto the referencing prim (its own root name is discarded), the same
+# behavior ARTICULATION_ROOT above already relies on -- there is no extra
+# "/RootNode/" path segment for either fixture.
+COUNTER_PATH = "/CounterWithSink/Counter"
+SINK_PATH = "/CounterWithSink/Sink"
+COUNTER_BODY_PATH = f"{COUNTER_PATH}/Geometry/body_01_obj_00"
+SINK_BODY_PATH = f"{SINK_PATH}/Geometry/fixture_sinkBasin_01_obj_00"
+
+# Objects on the counter for --grasp-test. "Fruit" in the original bug
+# report refers to this onion -- it is the only food prop in the scene.
+GRASP_OBJECT_PATHS = {
+    "onion": "/CounterWithSink/sm_food_produce_onion_a01_01",
+    "bowl": "/CounterWithSink/sm_kitchenware_bowl_h01_01",
+}
+# The bodies that actually carry PhysicsRigidBodyAPI. Never point a RigidPrim
+# at the outer Xform instead: RigidPrim applies RigidBodyAPI to whatever it is
+# given, which would nest a second, collider-less rigid body inside the real
+# one (PhysX then reports a negative mass and substitutes a sphere inertia).
+GRASP_BODY_PATHS = {
+    "onion": f"{GRASP_OBJECT_PATHS['onion']}/Geometry/sm_food_produce_onion_a01_obj_00",
+    "bowl": f"{GRASP_OBJECT_PATHS['bowl']}/Geometry/sm_kitchenware_bowl_h01_obj_00",
+}
+GRIPPER_LINK_PATH = f"{ARTICULATION_ROOT}/link1/link2/link3/link4/link5/link6/gripper_link"
+# The B601's finger colliders have no physics material bound at all, so PhysX
+# falls back to its default and the fingers slide off anything they hold.
+# Real parallel-jaw fingers have rubber/urethane pads; these values are in
+# that range (illustrative, not measured against B601 hardware).
+GRIPPER_PAD_MATERIAL_PATH = "/CounterWithSink/B601GripperPadPhysicsMaterial"
+GRIPPER_PAD_STATIC_FRICTION = 1.2
+GRIPPER_PAD_DYNAMIC_FRICTION = 1.1
+# Measured live at the home pose by commanding the fingers open/closed and
+# reading the gripper_left/gripper_right link poses: fully open (0.07 per
+# finger) separates the fingers by 0.1399 m, and their midpoint sits 0.0421 m
+# along the EEF's local -X from gripper_link's own origin.
+GRIPPER_MAX_OPENING_M = 0.14
+GRIPPER_FINGER_OFFSET_M = 0.042
+# The finger *pads* sit well inboard of the finger link origins that
+# GRIPPER_MAX_OPENING_M is measured between, so the usable gap is much
+# smaller than that figure: an object pinned at the finger midpoint forced
+# the fully-open fingers apart until it was under ~0.10 m wide. Treat this,
+# not GRIPPER_MAX_OPENING_M, as the largest object the gripper can take.
+GRIPPER_USABLE_OPENING_M = 0.10
+# Measured live by driving the IK to a swept set of targets at countertop
+# height: the arm cannot tuck closer than ~0.29 m horizontally from its own
+# base at that height (joint2/joint3 are both limited to an upper bound of
+# 0, so the "fold in low and close" configurations do not exist). Targets
+# inside this radius stall with the EEF ~6 cm high instead of descending.
+MIN_REACH_RADIUS_M = 0.30
+
 # Default XR view anchors, front-right-diagonal-looking-down at the robot.
 # The bare stage references the B601 asset directly at the world origin, so
 # a near-ground-level eye height works there. The kitchen scene's B601 sits
@@ -65,8 +119,14 @@ POSITION_DRIVE_GAINS = {
     "joint4": (100.0, 12.0),
     "joint5": (60.0, 8.0),
     "joint6": (40.0, 5.0),
-    "gripper_joint1": (500.0, 20.0),
-    "gripper_joint2": (500.0, 20.0),
+    # Clamping force is stiffness * (commanded - stalled) position error, so
+    # 500 N/m produced only ~17 N on a held object -- enough to touch it, not
+    # to carry it. 2000 N/m squeezes at roughly the authored 100 N maxForce
+    # cap instead. Damping is raised alongside it to stay overdamped at the
+    # higher stiffness (2*sqrt(k*m) for these light fingers) so the fingers
+    # do not slam shut and flick the object out.
+    "gripper_joint1": (2000.0, 60.0),
+    "gripper_joint2": (2000.0, 60.0),
 }
 
 
@@ -215,6 +275,15 @@ def _parse_args() -> argparse.Namespace:
             "per-step diagnostics, to reproduce/diagnose live-session behavior offline"
         ),
     )
+    parser.add_argument(
+        "--grasp-test",
+        action="store_true",
+        help=(
+            "Headless-only: scripted grasp-and-lift regression check for the bowl and onion "
+            "using a synthetic controller snapshot (no real OpenXR/CloudXR). Requires the "
+            "kitchen scene: incompatible with --bare."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -289,9 +358,10 @@ from gamepad_ik import (  # noqa: E402
 )
 from isaacsim.core.api import World  # noqa: E402
 from isaacsim.core.experimental.prims import Articulation, RigidPrim  # noqa: E402
+from isaacsim.core.experimental.utils import bounds as bounds_utils  # noqa: E402
 from isaacsim.replicator.teleop import CoordinateSystem, TeleopCommand, TeleopManager  # noqa: E402
 from launch_rebot_b601 import ensure_robot_asset  # noqa: E402
-from pxr import Gf, Sdf, UsdLux, UsdPhysics  # noqa: E402
+from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade  # noqa: E402
 from vr_teleop_math import (  # noqa: E402
     VRCalibration,
     apply_pose_deadbands,
@@ -557,7 +627,7 @@ class CartesianVRController:
         self.arm_upper = np.asarray(upper.numpy()[0, :6], dtype=np.float64)
         self.measured_arm_position = np.asarray(robot.get_dof_positions().numpy()[0, :6], dtype=np.float64)
         self.arm_target = self.measured_arm_position.copy()
-        self.gripper_target = 0.045
+        self.gripper_target = 0.07
         self.last_sent_gripper: float | None = None
         self.calibration: VRCalibration | None = None
         self.raw_controller_origin: np.ndarray | None = None
@@ -850,6 +920,221 @@ def _configure_position_drives(stage: object) -> None:
         drive.CreateDampingAttr().Set(float(damping))
 
 
+def _fix_counter_collision_offsets(stage: object) -> None:
+    """Normalize the counter's degenerate authored contact/rest offsets.
+
+    ``body_01_mesh_00`` (assets/kitchen/counter_a01/payloads/instances.usda)
+    authors ``physxCollision:contactOffset``/``restOffset`` as ``-inf`` --
+    the PhysX schema's own "auto-select a value" sentinel, so this likely
+    already behaves like every other collision mesh in the asset (which has
+    no override at all), but it is the only mesh authored this way and is
+    worth normalizing defensively. ``body_01_obj_00`` is authored
+    ``instanceable=true``, so its nested mesh is an instance proxy and
+    cannot be edited directly; de-instance the wrapper first.
+    """
+    wrapper = stage.GetPrimAtPath(COUNTER_BODY_PATH)
+    if not wrapper or not wrapper.IsValid():
+        raise RuntimeError(f"Missing counter collision body: {COUNTER_BODY_PATH}")
+    if wrapper.IsInstanceable():
+        wrapper.SetInstanceable(False)
+    mesh_path = f"{COUNTER_BODY_PATH}/body_01_mesh_00"
+    mesh = stage.GetPrimAtPath(mesh_path)
+    if not mesh or not mesh.IsValid():
+        raise RuntimeError(f"Missing counter collision mesh: {mesh_path}")
+    physx_collision = PhysxSchema.PhysxCollisionAPI(mesh)
+    if not physx_collision:
+        physx_collision = PhysxSchema.PhysxCollisionAPI.Apply(mesh)
+    physx_collision.CreateContactOffsetAttr().Set(0.005)
+    physx_collision.CreateRestOffsetAttr().Set(0.0)
+    print(
+        f"[rebot_vr] counter collision offsets normalized: {mesh_path} "
+        "contactOffset=0.005 restOffset=0.0 (was -inf/-inf)",
+        flush=True,
+    )
+
+
+def _deinstance_subtree(stage: object, root_path: str) -> None:
+    """Clear instanceable flags throughout a subtree.
+
+    Collision prims inside these vendored assets sit behind instanceable
+    references, so they compose as instance proxies -- USD refuses to author
+    any opinion (such as a material binding) on those. De-instancing has to
+    repeat until no flag is left: clearing one exposes real child prims that
+    may themselves be instanceable.
+    """
+    while True:
+        root = stage.GetPrimAtPath(root_path)
+        if not root or not root.IsValid():
+            return
+        for prim in Usd.PrimRange(root):
+            if prim.IsInstanceable():
+                prim.SetInstanceable(False)
+                break
+        else:
+            return
+
+
+def _bind_physics_material(stage: object, collider_prim: object, material_prim: object) -> None:
+    UsdShade.MaterialBindingAPI.Apply(collider_prim)
+    UsdShade.MaterialBindingAPI(collider_prim).Bind(
+        UsdShade.Material(material_prim),
+        bindingStrength=UsdShade.Tokens.strongerThanDescendants,
+        materialPurpose="physics",
+    )
+
+
+def _configure_contact_materials(stage: object) -> None:
+    """Give the fingers a real friction material, and bind each graspable
+    object's own authored one to its collider.
+
+    Two independent defects, both of which make a closed gripper slide off
+    whatever it is holding:
+
+    * the B601's finger colliders bind no physics material whatsoever, so
+      PhysX uses its default rather than anything gripper-like;
+    * the SimReady props *do* author a physics material (onion 0.45/0.40,
+      bowl 0.35/0.30) but bind only their **visual** material to the
+      collider, so those authored friction values never reach PhysX either.
+    """
+    material_prim = UsdShade.Material.Define(stage, Sdf.Path(GRIPPER_PAD_MATERIAL_PATH)).GetPrim()
+    pad_material = UsdPhysics.MaterialAPI.Apply(material_prim)
+    pad_material.CreateStaticFrictionAttr().Set(GRIPPER_PAD_STATIC_FRICTION)
+    pad_material.CreateDynamicFrictionAttr().Set(GRIPPER_PAD_DYNAMIC_FRICTION)
+    pad_material.CreateRestitutionAttr().Set(0.0)
+    # PhysX averages the two contacting materials by default, which drags the
+    # pad friction down toward the held object's own (ceramic bowl 0.35), so
+    # the gripper never gets the grip its pads specify. "max" keeps the pad
+    # value for anything it touches, which is the point of a gripper pad.
+    physx_pad_material = PhysxSchema.PhysxMaterialAPI.Apply(material_prim)
+    physx_pad_material.CreateFrictionCombineModeAttr().Set("max")
+    physx_pad_material.CreateRestitutionCombineModeAttr().Set("min")
+
+    configured: list[str] = []
+    for finger in ("gripper_left", "gripper_right"):
+        finger_root = f"{GRIPPER_LINK_PATH}/{finger}"
+        _deinstance_subtree(stage, finger_root)
+        root_prim = stage.GetPrimAtPath(finger_root)
+        if not root_prim or not root_prim.IsValid():
+            raise RuntimeError(f"Missing B601 finger link: {finger_root}")
+        for prim in Usd.PrimRange(root_prim):
+            if prim.HasAPI(UsdPhysics.CollisionAPI):
+                _bind_physics_material(stage, prim, material_prim)
+                configured.append(str(prim.GetPath().name))
+    print(
+        f"[rebot_vr] gripper pad friction {GRIPPER_PAD_STATIC_FRICTION}/{GRIPPER_PAD_DYNAMIC_FRICTION} "
+        f"bound to {len(configured)} finger collider(s)",
+        flush=True,
+    )
+
+    for object_name, object_path in GRASP_OBJECT_PATHS.items():
+        object_prim = stage.GetPrimAtPath(object_path)
+        if not object_prim or not object_prim.IsValid():
+            continue
+        authored = [
+            child
+            for child in stage.GetPrimAtPath(f"{object_path}/PhysicsMaterials").GetChildren()
+            if child.HasAPI(UsdPhysics.MaterialAPI)
+        ] if stage.GetPrimAtPath(f"{object_path}/PhysicsMaterials").IsValid() else []
+        if not authored:
+            print(f"[rebot_vr] {object_name}: no authored physics material to bind", flush=True)
+            continue
+        _deinstance_subtree(stage, object_path)
+        bound = 0
+        for prim in Usd.PrimRange(stage.GetPrimAtPath(object_path)):
+            if prim.HasAPI(UsdPhysics.CollisionAPI):
+                _bind_physics_material(stage, prim, authored[0])
+                bound += 1
+        friction = UsdPhysics.MaterialAPI(authored[0]).GetStaticFrictionAttr().Get()
+        print(
+            f"[rebot_vr] {object_name}: bound authored physics material "
+            f"({authored[0].GetName()}, static friction {friction}) to {bound} collider(s)",
+            flush=True,
+        )
+
+
+def _log_counter_sink_bbox_overlap(stage: object) -> None:
+    """Diagnostic only: log the Counter/Sink world AABBs and their overlap.
+
+    Never modifies the stage. The Sink's rim is authored flush with the
+    countertop (cross-validated against SOURCE.md, the robot mount, and the
+    bowl/onion rest height) -- some overlap volume is the sink dropping into
+    the counter's own cutout and is expected, not a bug. Kept as a
+    permanent log line so a future asset re-vendor that reintroduces real
+    interpenetration is caught immediately.
+    """
+    counter_bbox = bounds_utils.compute_aabb(COUNTER_PATH, include_children=True)
+    sink_bbox = bounds_utils.compute_aabb(SINK_PATH, include_children=True)
+    overlap_extent = np.maximum(
+        0.0,
+        np.minimum(counter_bbox[3:], sink_bbox[3:]) - np.maximum(counter_bbox[:3], sink_bbox[:3]),
+    )
+    overlap_volume = float(np.prod(overlap_extent)) if np.all(overlap_extent > 0.0) else 0.0
+    print(
+        f"[rebot_vr] counter bbox min={counter_bbox[:3]} max={counter_bbox[3:]} "
+        f"sink bbox min={sink_bbox[:3]} max={sink_bbox[3:]} "
+        f"overlap_volume={overlap_volume:.6f} m^3",
+        flush=True,
+    )
+
+
+def _anchor_fixture_to_world(stage: object, prim_path: str, joint_path: str) -> None:
+    """Pin a free dynamic body exactly where it currently sits.
+
+    The Counter and Sink are both authored as unanchored dynamic bodies with
+    no joint to world and no ground plane anywhere in the kitchen
+    composition -- sufficient by itself to explain visible
+    instability/vibration once they settle into mutual contact. A
+    UsdPhysics.FixedJoint with body1 set and body0 left unset anchors body1
+    to world, but only at the joint's authored local pose; unlike the
+    existing bare-stage B601FixedBaseJoint precedent (whose body happens to
+    already sit at world origin), these fixtures sit at real nested-offset
+    world positions, so the joint's world-side local pose must be snapshot
+    from the body's *current* composed transform rather than left at the
+    default identity.
+    """
+    prim = stage.GetPrimAtPath(prim_path)
+    if not prim or not prim.IsValid():
+        raise RuntimeError(f"Cannot anchor missing prim: {prim_path}")
+    world_transform = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+    world_translation = world_transform.ExtractTranslation()
+    world_rotation = world_transform.ExtractRotationQuat()
+    fixed_joint = UsdPhysics.FixedJoint.Define(stage, Sdf.Path(joint_path))
+    fixed_joint.CreateBody1Rel().SetTargets([Sdf.Path(prim_path)])
+    fixed_joint.CreateLocalPos0Attr().Set(Gf.Vec3f(*world_translation))
+    fixed_joint.CreateLocalRot0Attr().Set(
+        Gf.Quatf(float(world_rotation.GetReal()), Gf.Vec3f(*world_rotation.GetImaginary()))
+    )
+    print(
+        f"[rebot_vr] anchored {prim_path} to world at pos={tuple(world_translation)} via {joint_path}",
+        flush=True,
+    )
+
+
+def _verify_fixture_stability(world: object, *, steps: int = 120, tolerance_m: float = 0.001) -> None:
+    """Headless regression check: the anchored Counter/Sink must not drift."""
+    counter_rigid = RigidPrim(COUNTER_BODY_PATH)
+    sink_rigid = RigidPrim(SINK_BODY_PATH)
+    counter_before = np.asarray(counter_rigid.get_world_poses()[0].numpy()[0], dtype=np.float64)
+    sink_before = np.asarray(sink_rigid.get_world_poses()[0].numpy()[0], dtype=np.float64)
+    for _ in range(steps):
+        if not simulation_app.is_running():
+            raise RuntimeError("Isaac Sim stopped during the counter/sink stability check")
+        world.step(render=False)
+    counter_after = np.asarray(counter_rigid.get_world_poses()[0].numpy()[0], dtype=np.float64)
+    sink_after = np.asarray(sink_rigid.get_world_poses()[0].numpy()[0], dtype=np.float64)
+    counter_drift = float(np.linalg.norm(counter_after - counter_before))
+    sink_drift = float(np.linalg.norm(sink_after - sink_before))
+    if counter_drift > tolerance_m:
+        raise RuntimeError(f"Counter drifted {counter_drift:.6f} m over {steps} steps (tolerance {tolerance_m} m)")
+    if sink_drift > tolerance_m:
+        raise RuntimeError(f"Sink drifted {sink_drift:.6f} m over {steps} steps (tolerance {tolerance_m} m)")
+    print(
+        f"[rebot_vr] PASS: counter/sink stability check counter_drift={counter_drift:.6f} "
+        f"sink_drift={sink_drift:.6f}",
+        flush=True,
+    )
+
+
 def _validate_args() -> None:
     if ARGS.render_every < 1 or ARGS.control_every < 1 or ARGS.refresh_every < 1:
         raise ValueError("--render-every, --control-every, and --refresh-every must be at least 1")
@@ -873,6 +1158,8 @@ def _validate_args() -> None:
         raise ValueError("--no-render cannot be combined with --cloudxr; live XR must render frames")
     if not ARGS.headless and ARGS.no_render:
         raise ValueError("--no-render is only valid for the headless smoke check; live XR must render frames")
+    if ARGS.grasp_test and ARGS.bare:
+        raise ValueError("--grasp-test requires the kitchen scene (remove --bare)")
 
 
 def _configure_xr_view(
@@ -1169,6 +1456,307 @@ def _run_wrist_test(
     print(f"[wrist_test] sequence B complete; z_drift={swing_z_drift:+.4e}", flush=True)
 
 
+def _wrap_to_pi(angle: float) -> float:
+    return float((angle + np.pi) % (2.0 * np.pi) - np.pi)
+
+
+def _converge_snapshot_to_target(
+    controller: CartesianVRController,
+    world: object,
+    snapshot: VRControllerSnapshot,
+    *,
+    controller_position: np.ndarray,
+    controller_orientation: np.ndarray,
+    max_steps: int,
+    # The arm is position-drive compliant, so it holds a steady-state offset
+    # from the commanded pose under gravity (~1 cm / ~8 deg measured at
+    # countertop height). These tolerances accept that droop; they are well
+    # inside the clearance a ~7 cm object leaves in a 14 cm gripper.
+    position_tolerance: float = 0.02,
+    orientation_tolerance: float = 0.25,
+    settle_steps: int = 5,
+) -> None:
+    """Drive the synthetic snapshot to a controller-frame pose and step
+    physics until the controller's own tracked pose error stays small for
+    several consecutive steps. Mirrors the existing --bare +1cm directional
+    check's synthetic-snapshot idiom rather than inventing a new mechanism.
+    """
+    snapshot.position = np.asarray(controller_position, dtype=np.float64).copy()
+    snapshot.orientation = quat_normalize(np.asarray(controller_orientation, dtype=np.float64))
+    converged_for = 0
+    position_error = orientation_error = float("inf")
+    for step_index in range(max_steps):
+        if not simulation_app.is_running():
+            raise RuntimeError("Isaac Sim stopped during the grasp test")
+        now = time.monotonic()
+        snapshot.last_valid_time = now
+        controller.step(snapshot, now)
+        world.step(render=False)
+        position_error = float(np.linalg.norm(controller.last_position_error))
+        orientation_error = float(np.linalg.norm(controller.last_orientation_error))
+        if ARGS.debug_input and step_index % 25 == 0:
+            print(
+                f"[rebot_vr] grasp test step={step_index} pos_err={position_error:.4f} "
+                f"rot_err={orientation_error:.4f} min_sv={controller.min_singular_value:.3e}",
+                flush=True,
+            )
+        if position_error < position_tolerance and orientation_error < orientation_tolerance:
+            converged_for += 1
+        else:
+            converged_for = 0
+        if converged_for >= settle_steps:
+            return
+    raise RuntimeError(
+        f"Grasp test target did not converge within {max_steps} steps "
+        f"(position_error={position_error:.4f} orientation_error={orientation_error:.4f})"
+    )
+
+
+def _close_gripper_and_settle(
+    controller: CartesianVRController,
+    world: object,
+    robot: Articulation,
+    snapshot: VRControllerSnapshot,
+    *,
+    max_steps: int = 180,
+    settle_steps: int = 5,
+    position_epsilon: float = 1e-4,
+    # The position drive ramps from rest, so the first few steps move the
+    # fingers less than position_epsilon and would otherwise register as
+    # "settled" before the gripper has closed at all.
+    min_steps: int = 30,
+    damped_body: object | None = None,
+) -> None:
+    """Command full trigger squeeze and step until the finger joints settle.
+
+    Settling (rather than reaching the commanded position) is the right
+    stop condition: closing on a real object stalls the fingers against
+    contact well before they reach the commanded closed target.
+
+    ``damped_body`` has its velocity zeroed each step. A weightless object
+    waiting between the open fingers is otherwise pushed clear by the first
+    finger that touches it, long before the second one can trap it; zeroing
+    velocity (rather than forcing its pose, which shoves the fingers open
+    instead) lets contact still seat the object without it drifting away.
+    """
+    snapshot.trigger = 1.0
+    previous = np.asarray(robot.get_dof_positions().numpy()[0, 6:8], dtype=np.float64)
+    settled_for = 0
+    for step_index in range(max_steps):
+        if not simulation_app.is_running():
+            raise RuntimeError("Isaac Sim stopped during the grasp test gripper-close loop")
+        if damped_body is not None:
+            damped_body.set_velocities(
+                linear_velocities=np.zeros((1, 3), dtype=np.float32),
+                angular_velocities=np.zeros((1, 3), dtype=np.float32),
+            )
+        now = time.monotonic()
+        snapshot.last_valid_time = now
+        controller.step(snapshot, now)
+        world.step(render=False)
+        current = np.asarray(robot.get_dof_positions().numpy()[0, 6:8], dtype=np.float64)
+        if float(np.linalg.norm(current - previous)) < position_epsilon:
+            settled_for += 1
+        else:
+            settled_for = 0
+        previous = current
+        if step_index + 1 >= min_steps and settled_for >= settle_steps:
+            print(f"[rebot_vr] grasp test gripper settled at {np.array2string(current, precision=4)}", flush=True)
+            return
+    print(f"[rebot_vr] grasp test gripper close ended at {np.array2string(previous, precision=4)}", flush=True)
+
+
+def _run_grasp_test(controller: CartesianVRController, world: object, robot: Articulation) -> None:
+    """Scripted grasp-and-lift regression check for the bowl and onion.
+
+    Holds the calibrated home EEF orientation throughout and approaches
+    horizontally along the gripper's own fixed reach axis. The fingers are
+    rigidly perpendicular to that axis (measured live: they spread along the
+    EEF's local Y, and the finger midpoint sits GRIPPER_FINGER_OFFSET_M
+    along local -X from gripper_link), so simply placing that midpoint at
+    the object's center makes the fingers straddle it -- no wrist rotation
+    required. Commanding a yaw to match an object's own authored pinch axis
+    was tried first and abandoned: it demanded ~95 degrees of wrist rotation
+    that this arm cannot reach at countertop height, stalling the IK at a
+    stable ~32-degree orientation error.
+
+    All object geometry read here is in WORLD coordinates, but this
+    controller's poses/targets are in B601 ROOT coordinates -- object
+    positions are converted with pose_in_root_frame() before use.
+    """
+    stage = omni.usd.get_context().get_stage()
+    snapshot = VRControllerSnapshot(
+        raw_position=np.zeros(3, dtype=np.float64),
+        raw_orientation_xyzw=np.array([0.0, 0.0, 0.0, 1.0]),
+        position=np.zeros(3, dtype=np.float64),
+        orientation=np.array([1.0, 0.0, 0.0, 0.0]),
+        squeeze=1.0,
+        pose_source="grasp-test",
+    )
+    snapshot.last_valid_time = time.monotonic()
+    # First step engages the clutch and calibrates at this zero reference,
+    # matching the proven --bare "+1cm" precedent -- rebases without a jump.
+    controller.step(snapshot, snapshot.last_valid_time)
+    world.step(render=False)
+    home_rotation = quaternion_to_rotation(controller.current_orientation)
+    reach_axis = home_rotation @ np.array([-1.0, 0.0, 0.0])
+    spread_axis = home_rotation @ np.array([0.0, 1.0, 0.0])
+    home_orientation = controller.current_orientation.copy()
+
+    base_positions, base_orientations = controller.jacobian.base_prim.get_world_poses()
+    base_position_world = np.asarray(base_positions.numpy()[0], dtype=np.float64)
+    base_orientation_world = quat_normalize(np.asarray(base_orientations.numpy()[0], dtype=np.float64))
+    identity_orientation = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+    def to_root(position_world: np.ndarray) -> np.ndarray:
+        position_root, _ = pose_in_root_frame(
+            base_position_world, base_orientation_world, position_world, identity_orientation
+        )
+        return position_root
+
+    def finger_midpoint_root() -> np.ndarray:
+        return controller.current_position + reach_axis * GRIPPER_FINGER_OFFSET_M
+
+    def to_world(position_root: np.ndarray) -> np.ndarray:
+        return base_position_world + quaternion_to_rotation(base_orientation_world) @ position_root
+
+    for object_name, object_path in GRASP_OBJECT_PATHS.items():
+        object_prim = stage.GetPrimAtPath(object_path)
+        if not object_prim or not object_prim.IsValid():
+            raise RuntimeError(
+                f"Grasp test object missing: {object_path} "
+                "(requires network access to the SimReady S3 bucket at scene-open time)"
+            )
+        object_rigid = RigidPrim(GRASP_BODY_PATHS[object_name])
+        object_bbox = bounds_utils.compute_aabb(object_path, include_children=True)
+        extent = np.asarray(object_bbox[3:], dtype=np.float64) - np.asarray(object_bbox[:3], dtype=np.float64)
+        # Present the object's narrowest horizontal axis to the fingers. The
+        # onion is 0.099 m across one way and 0.071 m the other -- only the
+        # latter fits the ~0.10 m usable opening, which is exactly why the
+        # asset's own Grasp_Point pair runs along its narrow axis.
+        narrow_axis_is_y = float(extent[1]) <= float(extent[0])
+        span = float(min(extent[0], extent[1]))
+        yaw_to_narrow = 0.0 if narrow_axis_is_y else np.pi / 2.0
+        rim_grip = span > GRIPPER_USABLE_OPENING_M - 0.01
+        if rim_grip:
+            print(
+                f"[rebot_vr] grasp test {object_name}: narrowest width {span:.3f} m still exceeds the "
+                f"{GRIPPER_USABLE_OPENING_M:.3f} m usable opening -- gripping its rim wall instead",
+                flush=True,
+            )
+
+        # Open the fingers, then place the object where they can close on it.
+        # This deliberately isolates grip-and-hold from the arm's separate
+        # reach limitation (MIN_REACH_RADIUS_M): the props sit closer to the
+        # base than the arm can descend to at countertop height, so driving
+        # the arm to them is a different, unsolved problem. What this check
+        # verifies is the part the gripper fixes are responsible for -- that
+        # a closed gripper actually holds an object against gravity instead
+        # of letting it slide out.
+        snapshot.trigger = 0.0
+        for _ in range(45):
+            now = time.monotonic()
+            snapshot.last_valid_time = now
+            controller.step(snapshot, now)
+            world.step(render=False)
+
+        pose_before = object_rigid.get_world_poses()
+        orientation_world = quat_mul(
+            quat_from_rotvec([0.0, 0.0, yaw_to_narrow]),
+            np.asarray(pose_before[1].numpy()[0], dtype=np.float64),
+        )
+        body_offset = np.asarray(pose_before[0].numpy()[0], dtype=np.float64) - np.array(
+            [
+                (object_bbox[0] + object_bbox[3]) / 2.0,
+                (object_bbox[1] + object_bbox[4]) / 2.0,
+                (object_bbox[2] + object_bbox[5]) / 2.0,
+            ],
+            dtype=np.float64,
+        )
+        target_center_root = finger_midpoint_root()
+        if rim_grip:
+            # Offset so one finger lands inside the bowl and one outside,
+            # straddling the rim wall rather than the whole diameter.
+            target_center_root = target_center_root - spread_axis * (span / 2.0)
+        placement_world = to_world(target_center_root) + body_offset
+        # Float the object while the fingers travel toward it, so it does not
+        # simply fall out of the open gripper before contact. Gravity is
+        # restored before anything is measured, so the grip -- not this
+        # scaffolding -- is what has to hold it.
+        object_rigid.set_enabled_gravities([False])
+        object_rigid.set_world_poses(
+            positions=placement_world.reshape(1, 3), orientations=orientation_world.reshape(1, 4)
+        )
+        object_rigid.set_velocities(
+            linear_velocities=np.zeros((1, 3), dtype=np.float32),
+            angular_velocities=np.zeros((1, 3), dtype=np.float32),
+        )
+        world.step(render=False)
+        position_before = np.asarray(object_rigid.get_world_poses()[0].numpy()[0], dtype=np.float64)
+
+        _close_gripper_and_settle(controller, world, robot, snapshot, damped_body=object_rigid)
+        object_rigid.set_enabled_gravities([True])
+        # Let the object settle into the closed grip under its own weight
+        # before measuring, so a grip that cannot hold it fails here rather
+        # than appearing to succeed.
+        for _ in range(45):
+            now = time.monotonic()
+            snapshot.last_valid_time = now
+            controller.step(snapshot, now)
+            world.step(render=False)
+        grip_position = np.asarray(object_rigid.get_world_poses()[0].numpy()[0], dtype=np.float64)
+        settle_drop = float(position_before[2] - grip_position[2])
+
+        calibration = controller.calibration
+        lift_point = controller.current_position + np.array([0.0, 0.0, 0.10])
+        controller_position = calibration.controller_position + (lift_point - calibration.eef_position)
+        _converge_snapshot_to_target(
+            controller,
+            world,
+            snapshot,
+            controller_position=controller_position,
+            controller_orientation=home_orientation,
+            max_steps=200,
+        )
+        # Hold the lifted pose briefly: a marginal grip slips during the hold
+        # rather than during the lift itself.
+        for _ in range(60):
+            now = time.monotonic()
+            snapshot.last_valid_time = now
+            controller.step(snapshot, now)
+            world.step(render=False)
+
+        position_after = np.asarray(object_rigid.get_world_poses()[0].numpy()[0], dtype=np.float64)
+        lift = float(position_after[2] - grip_position[2])
+        slip = float(np.linalg.norm(position_after - grip_position - np.array([0.0, 0.0, lift])))
+        if settle_drop > 0.03:
+            raise RuntimeError(
+                f"Grasp test failed for {object_name}: fell {settle_drop:.4f} m out of the closed gripper "
+                "before the lift even started -- the grip did not hold it"
+            )
+        if lift < 0.05:
+            raise RuntimeError(
+                f"Grasp test failed for {object_name}: rose only {lift:.4f} m of the commanded 0.10 m "
+                f"(placed at {np.array2string(position_before, precision=3)}) -- the grip slipped"
+            )
+        if slip > 0.05:
+            raise RuntimeError(
+                f"Grasp test failed for {object_name}: slid {slip:.4f} m sideways within the gripper "
+                "(tolerance 0.05 m)"
+            )
+        print(
+            f"[rebot_vr] PASS: grasp test {object_name} held and lifted {lift:.4f} m "
+            f"(lateral slip {slip:.4f} m, mass {float(object_rigid.get_masses().numpy()[0][0]):.3f} kg)",
+            flush=True,
+        )
+
+        snapshot.trigger = 0.0
+        now = time.monotonic()
+        snapshot.last_valid_time = now
+        controller.step(snapshot, now)
+        world.step(render=False)
+
+
 def main() -> None:
     manager: TeleopManager | None = None
     controller_observer = None
@@ -1182,6 +1770,12 @@ def main() -> None:
             raise RuntimeError("Could not switch Isaac Sim to PhysX")
         stage = _open_scene(ARGS.scene, bare=ARGS.bare)
         _configure_position_drives(stage)
+        if not ARGS.bare:
+            _fix_counter_collision_offsets(stage)
+            _configure_contact_materials(stage)
+            _log_counter_sink_bbox_overlap(stage)
+            _anchor_fixture_to_world(stage, COUNTER_BODY_PATH, "/CounterWithSink/CounterFixedBaseJoint")
+            _anchor_fixture_to_world(stage, SINK_BODY_PATH, "/CounterWithSink/SinkFixedBaseJoint")
         print(f"[rebot_vr] validated B601 root {ROBOT_ROOT}", flush=True)
 
         world = World()
@@ -1299,6 +1893,8 @@ def main() -> None:
                     f" measured_z_delta={measured_z_delta:.3e}"
                     f" base_position_delta={base_position_delta:.3e}"
                 )
+            if not ARGS.bare:
+                _verify_fixture_stability(world)
             print(
                 "[rebot_vr] PASS: headless scene/PhysX-Jacobian/IK check complete; "
                 f"fixed_hold_target_delta={hold_target_delta:.3e} "
@@ -1310,6 +1906,9 @@ def main() -> None:
                 if not ARGS.bare:
                     raise RuntimeError("--wrist-test requires --bare")
                 _run_wrist_test(controller, jacobian, world)
+            if ARGS.grasp_test:
+                _run_grasp_test(controller, world, robot)
+                print("[rebot_vr] PASS: grasp test (bowl + onion)", flush=True)
             return
 
         _start_stereo_xr()

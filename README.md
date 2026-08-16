@@ -180,6 +180,20 @@ Run the scene/IK hold smoke check without a headset:
 /isaac-sim/python.sh scripts/rebot_vr_teleop.py --headless --no-render
 ```
 
+Against the kitchen scene, this also verifies the counter and sink no longer
+drift/vibrate (`_verify_fixture_stability()` -- both are anchored to world
+with a `UsdPhysics.FixedJoint` at scene-open time, since neither was
+previously joined to anything).
+
+There is also an unfinished `--grasp-test` flag that scripts an
+approach/close/lift against the onion and bowl. **It does not pass and is
+not part of canonical validation.** Its scripted scaffolding is what fails,
+not the robot: it teleports an object between the open fingers, and a
+weightless object is pushed clear by the first finger to touch it. Driving
+the arm to the props for real is blocked separately, because they sit closer
+to the robot base than it can descend to at countertop height. Grasping is
+verified interactively in VR for now.
+
 Robot-only headless check:
 
 ```bash

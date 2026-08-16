@@ -461,8 +461,26 @@ def apply_pose_deadbands(
     return filtered_position.copy(), filtered_orientation.copy()
 
 
-def gripper_from_trigger(trigger: float, *, open_position: float = 0.045, closed_position: float = 0.008) -> float:
-    """Map a Quest trigger value (0=open, 1=closed) to B601 finger position."""
+def gripper_from_trigger(trigger: float, *, open_position: float = 0.07, closed_position: float = 0.002) -> float:
+    """Map a Quest trigger value (0=open, 1=closed) to B601 finger position.
+
+    ``closed_position`` is close to the authored joint's lowerLimit (0.0,
+    mechanically closed) rather than the previous 0.008 -- that value left
+    each finger ~8mm short of true closure (~16mm total gap), independent
+    of drive stiffness/damping, and was the direct cause of the gripper
+    failing to close on the onion/bowl. Not exactly 0.0: PhysX's default
+    self-collision between the two fingers is plausibly active (unlike
+    Newton, which explicitly disables it), so a small margin is kept as a
+    cheap hedge against closing on empty air.
+
+    ``open_position`` is close to the authored joint's upperLimit (0.0715)
+    rather than the previous 0.045 -- 0.045 gives only 0.09m of total finger
+    spread, narrower than either kitchen-counter object's own SimReady
+    Grasp_Point annotations call for (onion ~0.127m, bowl ~0.20m), so the
+    gripper previously could never open wide enough to approach them at all,
+    independent of the closed-value bug above. Not exactly 0.0715, for the
+    same self-collision-margin reasoning as closed_position.
+    """
     trigger = float(np.clip(trigger, 0.0, 1.0))
     return float(open_position + (closed_position - open_position) * trigger)
 

@@ -511,9 +511,9 @@ def test_vr_reengagement_rebase_has_no_target_jump():
 
 
 def test_vr_trigger_and_stale_tracking_safety():
-    assert np.isclose(gripper_from_trigger(0.0), 0.045)
-    assert np.isclose(gripper_from_trigger(1.0), 0.008)
-    assert np.isclose(gripper_from_trigger(0.5), 0.0265)
+    assert np.isclose(gripper_from_trigger(0.0), 0.07)
+    assert np.isclose(gripper_from_trigger(1.0), 0.002)
+    assert np.isclose(gripper_from_trigger(0.5), 0.036)
     assert tracking_is_fresh(10.0, 10.05, 0.1)
     assert not tracking_is_fresh(10.0, 10.11, 0.1)
     assert not tracking_is_fresh(None, 10.0, 0.1)

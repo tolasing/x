@@ -38,6 +38,46 @@ cd /workspace/x
 
 Both scenes use the same `/CounterWithSink/reBot_B601_DM` B601 articulation path and the same PhysX-only physics (this script has no Newton code path at all -- no `--physics-engine` flag exists here, unlike the kitchen gamepad path below).
 
+The kitchen scene's Counter and Sink are vendored SimReady fixtures authored
+as unanchored dynamic bodies with no ground plane anywhere in the
+composition -- `rebot_vr_teleop.py`'s non-bare scene-open path now anchors
+both to world with a `UsdPhysics.FixedJoint` (`_anchor_fixture_to_world()`)
+and normalizes a degenerate authored collision offset on the counter
+(`_fix_counter_collision_offsets()`); `--headless --no-render` runs a
+`_verify_fixture_stability()` regression check for this (verified: the sink
+drifts 0.057 m in 120 steps without the anchors and 0.000 m with them).
+
+Four separate defects made the gripper unable to hold anything; all are
+fixed, and all were measured live rather than derived from the URDF:
+
+* `gripper_from_trigger()` (`scripts/vr_teleop_math.py`) closed to `0.008`,
+  ~8 mm/finger short of the joint's own closed position -- a ~16 mm residual
+  gap, which is why thin objects were never actually contacted;
+* the same function opened to only `0.045` (0.09 m of finger travel), too
+  narrow to fit around the onion at all, so no closing force could help;
+* the finger colliders had **no physics material bound whatsoever**, and the
+  SimReady props bind only their *visual* material to their colliders, so
+  neither surface's friction ever reached PhysX (`_configure_contact_materials()`
+  binds a 1.2/1.1 pad material with `frictionCombineMode="max"`, plus each
+  prop's own authored physics material);
+* gripper drive stiffness of 500 N/m produced only ~10 N of clamp on a thin
+  bowl rim (force is stiffness times the *stalled* position error, which
+  nearly vanishes on a thin object) against a 2.08 kg bowl -- now 2000 N/m.
+
+Measured gripper limits worth knowing before assuming a grasp should work:
+the finger pads sit ~2 cm inboard of the finger link origins, so the usable
+opening is ~0.10 m, not the 0.14 m the link origins separate by; and the arm
+cannot descend to countertop height within ~0.29 m horizontally of its own
+base, so the onion (0.25 m away) cannot be reached there by a horizontal
+approach at all. **Note:**
+`assets/kitchen/counter_with_sink.usda` is not actually composed into
+`assets/kitchen_scene.usd` at runtime (confirmed via `stage.GetUsedLayers()`)
+-- it is a vestigial staging file; edit prim paths as they resolve in
+`kitchen_scene.usd` itself, not that file. **Also note:** these fixes were
+scoped to `rebot_vr_teleop.py` only -- `scripts/rebot_gamepad_teleop.py`
+opens the same scene and has the identical unanchored-fixture defect plus
+its own separate, still-uncorrected `0.008` gripper close value.
+
 The kitchen scene's B601 sits on an authored counter, not at the world
 origin like the bare stage (measured `ROBOT_ROOT` world translation ~=
 `(0.0, 0.66, 0.93)`, i.e. roughly counter height). Reusing the bare stage's
@@ -145,6 +185,13 @@ bash -n scripts/launch_cloudxr.sh
 /isaac-sim/python.sh scripts/rebot_vr_teleop.py --headless --no-render
 /isaac-sim/python.sh scripts/rebot_gamepad_teleop.py --headless --no-render --physics-engine physx --keyboard-test
 ```
+
+`--grasp-test` is **not** part of canonical validation: it is unfinished and
+does not pass. Its scaffolding (teleporting an object between the open
+fingers) is what fails, not the robot -- a weightless object gets pushed
+clear by the first finger that touches it, and the props cannot be reached
+by a real approach at countertop height (see the reach limit above). The
+gripper fixes themselves were confirmed interactively in VR instead.
 
 When a normal development Python with the optional dependencies is present, also run:
 
