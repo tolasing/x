@@ -44,6 +44,20 @@ ARTICULATION_ROOT = f"{ROBOT_ROOT}/Geometry/base_link"
 ARM_DOFS = [f"joint{i}" for i in range(1, 7)]
 GRIPPER_DOFS = ["gripper_joint1", "gripper_joint2"]
 
+# Default XR view anchors, front-right-diagonal-looking-down at the robot.
+# The bare stage references the B601 asset directly at the world origin, so
+# a near-ground-level eye height works there. The kitchen scene's B601 sits
+# on top of an authored counter (measured world translation of
+# ROBOT_ROOT ~= (0.0, 0.66, 0.93), i.e. roughly counter height) -- reusing
+# the bare-stage eye height put the viewer's eyes below the counter surface
+# (hard to see the table, needed to look up instead of down at it). These
+# defaults are only used when --xr-eye-position/--xr-look-at are not passed
+# explicitly.
+BARE_XR_EYE_POSITION = (0.70, 0.70, 0.50)
+BARE_XR_LOOK_AT = (0.00, 0.00, 0.25)
+KITCHEN_XR_EYE_POSITION = (0.70, 1.36, 1.55)
+KITCHEN_XR_LOOK_AT = (0.00, 0.66, 1.00)
+
 POSITION_DRIVE_GAINS = {
     "joint1": (300.0, 30.0),
     "joint2": (600.0, 50.0),
@@ -76,17 +90,24 @@ def _parse_args() -> argparse.Namespace:
         "--xr-eye-position",
         nargs=3,
         type=float,
-        default=(0.70, 0.70, 0.50),
+        default=None,
         metavar=("X", "Y", "Z"),
-        help="Desired virtual eye position after live headset calibration",
+        help=(
+            "Desired virtual eye position after live headset calibration. Defaults to "
+            f"{BARE_XR_EYE_POSITION} for --bare or {KITCHEN_XR_EYE_POSITION} for the "
+            "kitchen scene (world Z is above the counter, looking down at it)"
+        ),
     )
     parser.add_argument(
         "--xr-look-at",
         nargs=3,
         type=float,
-        default=(0.00, 0.00, 0.25),
+        default=None,
         metavar=("X", "Y", "Z"),
-        help="World point faced by the yaw-only calibrated XR view",
+        help=(
+            "World point faced by the yaw-only calibrated XR view. Defaults to "
+            f"{BARE_XR_LOOK_AT} for --bare or {KITCHEN_XR_LOOK_AT} for the kitchen scene"
+        ),
     )
     parser.add_argument(
         "--desktop",
@@ -198,6 +219,10 @@ def _parse_args() -> argparse.Namespace:
 
 
 ARGS = _parse_args()
+if ARGS.xr_eye_position is None:
+    ARGS.xr_eye_position = BARE_XR_EYE_POSITION if ARGS.bare else KITCHEN_XR_EYE_POSITION
+if ARGS.xr_look_at is None:
+    ARGS.xr_look_at = BARE_XR_LOOK_AT if ARGS.bare else KITCHEN_XR_LOOK_AT
 
 
 def _source_cloudxr_env() -> None:
@@ -797,6 +822,18 @@ def _open_scene(scene_path: Path, *, bare: bool = False) -> object:
     stage = context.get_stage()
     if stage is None or not stage.GetPrimAtPath(ROBOT_ROOT).IsValid():
         raise RuntimeError(f"Authored B601 root is missing from {scene_path}: {ROBOT_ROOT}")
+    # The kitchen scene authors its own SphereLight (under
+    # ROBOT_ROOT/../default_environment), tuned for the desktop viewport's
+    # render/tonemapping settings. As with the bare stage, the XR compositor
+    # renders stage lights rather than viewport-only lighting, and this
+    # scene's RTX render settings (auto-exposure, tonemapping) are tuned for
+    # that desktop path, not necessarily the XR stereo path -- add a
+    # supplemental dome light so XR always has a lighting floor regardless.
+    supplemental_dome = UsdLux.DomeLight.Define(stage, Sdf.Path("/World/KitchenVRSupplementalLight"))
+    supplemental_dome.CreateIntensityAttr().Set(450.0)
+    supplemental_dome.CreateColorAttr().Set(Gf.Vec3f(0.94, 0.96, 1.0))
+    for _ in range(4):
+        simulation_app.update()
     return stage
 
 
@@ -930,9 +967,17 @@ def _start_stereo_xr() -> None:
     # profile first, then toggle the global setting after one Kit update.
     xr_settings.set_setting("persistent/activeProfile", "vr")
     xr_settings.set_setting(("profile/persistent/system/display", "vr"), "OpenXR")
-    xr_settings.set_setting(("profile/persistent/renderQuality", "vr"), "performance")
+    # Near-native resolution/quality by explicit choice: a 0.25 multiplier
+    # (1/16th the pixel count) paired with the "performance" preset was
+    # producing a visibly blurry stream. Valid renderQuality values are
+    # "performance" | "balanced" | "quality" | "off" (use the stage's own
+    # render settings) -- "quality" matches the near-native resolution
+    # target instead of undercutting it. This increases GPU render and
+    # encoder load; if the stream stutters or drops further, that's the
+    # tradeoff to revisit (lower resolutionMultiplier back down, or "balanced").
+    xr_settings.set_setting(("profile/persistent/renderQuality", "vr"), "quality")
     xr_settings.set_setting(("profile/persistent/device/requestQuadviewMode", "vr"), False)
-    xr_settings.set_setting(("profile/persistent/render/resolutionMultiplier", "vr"), 0.25)
+    xr_settings.set_setting(("profile/persistent/render/resolutionMultiplier", "vr"), 0.9)
     xr_settings.set_setting("enabled", False)
     simulation_app.update()
     xr_settings.set_setting("enabled", True)

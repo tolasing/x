@@ -4,7 +4,7 @@
 
 - Never commit or push unless the user explicitly asks for that action in the current conversation.
 - Stage only files related to the requested change. Preserve unrelated and user-authored worktree changes.
-- The primary VR test is the bare B601 PhysX stage. Do not add the kitchen scene, Newton, dataset recording, or a real-robot bridge to that path unless explicitly requested.
+- The VR path supports both the bare B601 PhysX stage and the kitchen scene (`--bare` selects the former; the kitchen scene is the default). Both are verified headless via `--headless --no-render`. Do not add Newton, dataset recording, or a real-robot bridge to either path unless explicitly requested.
 - Anchor the upstream floating B601 root to world in the bare-stage overlay; a released clutch must hold the whole robot, not only its arm joints.
 - Do not modify Isaac Sim files under `/isaac-sim`; keep compatibility workarounds and robot logic in this repository.
 
@@ -12,7 +12,7 @@
 
 These are independent workflows. Do not merge their control transports or dependencies.
 
-### Bare Meta Quest VR
+### Meta Quest VR
 
 Terminal 1:
 
@@ -22,12 +22,49 @@ Terminal 1:
 
 In the Quest CloudXR client at `https://nvidia.github.io/IsaacTeleop/client/release-1.0.x/`, select `Profile: Custom` and `Video Codec: H.264` before connecting.
 
-Terminal 2:
+Terminal 2, kitchen scene (default, `assets/kitchen_scene.usd`, verified headless via `--headless --no-render`):
+
+```bash
+cd /workspace/x
+/isaac-sim/python.sh scripts/rebot_vr_teleop.py --cloudxr
+```
+
+Or the minimal robot-only stage (no kitchen geometry, `--bare`):
 
 ```bash
 cd /workspace/x
 /isaac-sim/python.sh scripts/rebot_vr_teleop.py --bare --cloudxr
 ```
+
+Both scenes use the same `/CounterWithSink/reBot_B601_DM` B601 articulation path and the same PhysX-only physics (this script has no Newton code path at all -- no `--physics-engine` flag exists here, unlike the kitchen gamepad path below).
+
+The kitchen scene's B601 sits on an authored counter, not at the world
+origin like the bare stage (measured `ROBOT_ROOT` world translation ~=
+`(0.0, 0.66, 0.93)`, i.e. roughly counter height). Reusing the bare stage's
+`--xr-eye-position`/`--xr-look-at` defaults there put the viewer's eyes
+below the counter surface. `BARE_XR_EYE_POSITION`/`BARE_XR_LOOK_AT` and
+`KITCHEN_XR_EYE_POSITION`/`KITCHEN_XR_LOOK_AT` in `scripts/rebot_vr_teleop.py`
+are separate constants selected automatically from `--bare`; override either
+flag explicitly if the default still isn't right for a given headset/seating
+position. The kitchen scene also gets its own supplemental dome light
+(`_open_scene`, distinct prim path from the bare stage's) alongside its own
+authored `SphereLight`, since the XR compositor renders stage lights (not
+viewport-only lighting) and the scene's own light/render settings looked
+tuned for the desktop viewport.
+
+`_start_stereo_xr()` sets the VR profile's `renderQuality` to `quality` and
+`resolutionMultiplier` to `0.9` (near-native; valid `renderQuality` values
+are `performance`/`balanced`/`quality`/`off`). This was raised from a much
+blurrier `performance`/`0.25` (1/16th the pixel count) by explicit choice.
+Higher resolution means more GPU render and CloudXR encoder/bandwidth load;
+if the stream stutters, drops frames, or a "low signal" indicator appears
+even on a local connection, that is very likely the network (phone hotspots
+in particular default to 2.4GHz and have weaker radios than a dedicated
+router) rather than this repository's code -- there is no bitrate/resolution
+override exposed by `isaacteleop.cloudxr` at the Python layer to fix that
+from here. If lowering render load is the right tradeoff, dial
+`resolutionMultiplier` back down (e.g. `0.5`-`0.6`) rather than assume a code
+bug.
 
 Add `--debug-input` for tracking, clutch, frame-delta, target, and IK diagnostics. Add `--desktop` only for a local Kit viewport. The live default is XR-only.
 
@@ -105,6 +142,7 @@ cd /workspace/x
 /isaac-sim/python.sh -m py_compile scripts/gamepad_ik.py scripts/vr_teleop_math.py scripts/rebot_gamepad_teleop.py scripts/rebot_vr_teleop.py
 bash -n scripts/launch_cloudxr.sh
 /isaac-sim/python.sh scripts/rebot_vr_teleop.py --bare --headless --no-render
+/isaac-sim/python.sh scripts/rebot_vr_teleop.py --headless --no-render
 /isaac-sim/python.sh scripts/rebot_gamepad_teleop.py --headless --no-render --physics-engine physx --keyboard-test
 ```
 
