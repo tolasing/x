@@ -2,6 +2,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
@@ -15,16 +16,22 @@ from gamepad_ik import (  # noqa: E402
     quat_from_rotvec,
     quat_mul,
     se3_error_local,
+    shift_jacobian_reference_point,
 )
+from overhang_rail import MOUNT_FLIP_QUAT_WXYZ, OverhangConfig  # noqa: E402
 from vr_teleop_math import (  # noqa: E402
     OPENXR_TO_BASE_ROTATION,
     apply_pose_deadbands,
     compute_xr_anchor,
+    controller_pose_to_root,
     decoupled_pose_error,
     euler_zyx_from_quaternion,
     franka_full_orientation_target,
     franka_yaw_target_orientation,
+    gamepad_virtual_hand_axes,
     gripper_from_trigger,
+    integrate_rail_target,
+    integrate_virtual_hand,
     make_calibration,
     openxr_pose_to_base,
     parse_export_env,
@@ -529,3 +536,284 @@ def test_cloudxr_export_env_parser_handles_shell_quoted_values():
         "XR_RUNTIME_JSON": "/tmp/cloud xr/openxr_cloudxr.json",
         "NV_CXR_RUNTIME_DIR": "/tmp/cloudxr/run",
     }
+
+
+def test_lm_ik_step_accepts_a_jacobian_with_more_joints_than_task_dimensions():
+    # The Tikhonov term is added to `jacobian @ jacobian.T`, which is 6x6 no
+    # matter how many joints there are. Sizing it from the joint count instead
+    # only ever worked because every caller passed a 6-column arm Jacobian, and
+    # a redundant arm (or a mis-sliced one) would have raised or solved wrongly.
+    jacobian = np.zeros((6, 7), dtype=np.float64)
+    jacobian[:3, :3] = np.eye(3)
+    jacobian[3:, 3:6] = np.eye(3)
+    jacobian[0, 6] = 1.0
+    solved = levenberg_marquardt_ik_step(
+        jacobian,
+        current_position=np.zeros(3),
+        current_orientation=np.array([1.0, 0.0, 0.0, 0.0]),
+        target_position=np.array([0.05, -0.02, 0.03]),
+        target_orientation=np.array([1.0, 0.0, 0.0, 0.0]),
+        current_joints=np.zeros(7),
+        joint_lower=np.full(7, -1.0),
+        joint_upper=np.full(7, 1.0),
+    )
+    assert solved.shape == (7,)
+    assert np.isfinite(solved).all()
+    reached = jacobian @ solved
+    assert np.allclose(reached[:3], [0.05, -0.02, 0.03], atol=1e-3)
+
+
+def test_controller_pose_to_root_is_a_no_op_for_an_unrotated_mount():
+    position = np.array([0.1, -0.2, 0.3])
+    orientation = quat_from_rotvec([0.0, 0.0, 0.4])
+    mapped_position, mapped_orientation = controller_pose_to_root(
+        position, orientation, [1.0, 0.0, 0.0, 0.0]
+    )
+    assert np.allclose(mapped_position, position)
+    assert np.allclose(mapped_orientation, orientation)
+
+
+def test_controller_pose_to_root_keeps_up_meaning_up_on_an_inverted_mount():
+    # The gantry hangs the B601 upside down, so the root's own +Z points at
+    # world -Z. Physical "up" must still command the EEF upward in world terms,
+    # which in root coordinates means a *negative* Z component.
+    up_in_root, _ = controller_pose_to_root(
+        [0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0], MOUNT_FLIP_QUAT_WXYZ
+    )
+    assert np.allclose(up_in_root, [0.0, 0.0, -1.0])
+    # +X (physical forward) survives a 180-degree flip about X; +Y mirrors.
+    forward_in_root, _ = controller_pose_to_root(
+        [1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], MOUNT_FLIP_QUAT_WXYZ
+    )
+    left_in_root, _ = controller_pose_to_root(
+        [0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0], MOUNT_FLIP_QUAT_WXYZ
+    )
+    assert np.allclose(forward_in_root, [1.0, 0.0, 0.0])
+    assert np.allclose(left_in_root, [0.0, -1.0, 0.0])
+
+
+def test_inverted_mount_calibration_moves_the_eef_up_for_an_upward_controller():
+    # End to end through the real calibration path: convert both the calibration
+    # snapshot and the moved pose, and confirm the resulting root-frame target
+    # is one that raises the EEF in world terms.
+    calibration_position, calibration_orientation = controller_pose_to_root(
+        [0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], MOUNT_FLIP_QUAT_WXYZ
+    )
+    calibration = make_calibration(
+        controller_position=calibration_position,
+        controller_orientation=calibration_orientation,
+        eef_position=[0.3, 0.0, 0.2],
+        eef_orientation=[1.0, 0.0, 0.0, 0.0],
+    )
+    moved_position, moved_orientation = controller_pose_to_root(
+        [0.0, 0.0, 0.05], [1.0, 0.0, 0.0, 0.0], MOUNT_FLIP_QUAT_WXYZ
+    )
+    target, _, _ = target_from_controller(calibration, moved_position, moved_orientation)
+    # Root -Z is world +Z under the flip, so the target must descend in root Z.
+    assert np.isclose(target[2], 0.15)
+
+
+def test_rail_target_integrates_velocity_and_respects_deadzone_and_limits():
+    assert integrate_rail_target(0.0, 0.1, dt=0.1, max_speed=1.0, deadzone=0.15, lower=-1.0, upper=1.0) == 0.0
+    # apply_deadzone rescales the live region, so 0.575 of full deflection is
+    # half speed rather than 0.575 of it.
+    assert np.isclose(
+        integrate_rail_target(0.0, 0.575, dt=0.1, max_speed=1.0, deadzone=0.15, lower=-1.0, upper=1.0),
+        0.05,
+    )
+    assert np.isclose(
+        integrate_rail_target(0.2, -1.0, dt=0.1, max_speed=1.0, deadzone=0.15, lower=-1.0, upper=1.0),
+        0.1,
+    )
+    # Clamps at both travel limits instead of accumulating past them.
+    assert integrate_rail_target(0.98, 1.0, dt=1.0, max_speed=1.0, deadzone=0.15, lower=-1.0, upper=1.0) == 1.0
+    assert integrate_rail_target(-0.98, -1.0, dt=1.0, max_speed=1.0, deadzone=0.15, lower=-1.0, upper=1.0) == -1.0
+
+
+def test_rail_target_holds_position_when_the_stick_is_centred():
+    held = 0.42
+    for _ in range(20):
+        held = integrate_rail_target(held, 0.0, dt=0.016, max_speed=0.25, deadzone=0.15, lower=-1.25, upper=1.25)
+    assert held == 0.42
+
+
+def test_overhang_config_rejects_geometry_that_would_not_physically_work():
+    # Default configuration must satisfy its own invariants.
+    config = OverhangConfig()
+    assert config.beam_z > config.mount_z
+    assert config.post_height > config.beam_z
+    assert np.isclose(config.bracket_length, config.rail_x - config.post_x)
+
+    with pytest.raises(ValueError, match="clearance to the posts"):
+        OverhangConfig(travel=1.45)
+    with pytest.raises(ValueError, match="below the countertop"):
+        OverhangConfig(mount_z=0.9)
+    with pytest.raises(ValueError, match="inside the counter"):
+        OverhangConfig(post_x=0.0)
+    with pytest.raises(ValueError, match="slide speed must be positive"):
+        OverhangConfig(max_speed=0.0)
+
+
+def _hand(position=(0.0, 0.0, 0.0), yaw=0.0, **kwargs):
+    defaults = {
+        "linear_axes": np.zeros(3),
+        "yaw_axis": 0.0,
+        "dt": 0.1,
+        "linear_speed": 1.0,
+        "yaw_speed": 1.0,
+        "workspace_radius": 0.45,
+    }
+    defaults.update(kwargs)
+    return integrate_virtual_hand(np.asarray(position, dtype=float), yaw, **defaults)
+
+
+def test_virtual_hand_integrates_held_axes_along_documented_base_axes():
+    # W/S is base X, A/D is base Y, R/F is base Z -- the same axes the OpenXR
+    # path produces, so the keyboard driver needs no separate frame handling.
+    forward, _ = _hand(linear_axes=[1.0, 0.0, 0.0])
+    left, _ = _hand(linear_axes=[0.0, 1.0, 0.0])
+    up, _ = _hand(linear_axes=[0.0, 0.0, 1.0])
+    assert np.allclose(forward, [0.1, 0.0, 0.0])
+    assert np.allclose(left, [0.0, 0.1, 0.0])
+    assert np.allclose(up, [0.0, 0.0, 0.1])
+    # Opposed keys held together cancel rather than fighting.
+    both, _ = _hand(linear_axes=[1.0 - 1.0, 0.0, 0.0])
+    assert np.allclose(both, np.zeros(3))
+
+
+def test_virtual_hand_holds_position_when_no_key_is_held():
+    held = np.array([0.2, -0.1, 0.05])
+    for _ in range(50):
+        held, _ = _hand(position=held)
+    assert np.allclose(held, [0.2, -0.1, 0.05])
+
+
+def test_virtual_hand_clamps_to_the_workspace_radius_without_winding_up():
+    # Without the clamp the hand keeps integrating past the bound that
+    # target_from_controller enforces, and the operator has to unwind that
+    # invisible slack before the arm moves again.
+    position = np.zeros(3)
+    for _ in range(200):
+        position, _ = _hand(position=position, linear_axes=[1.0, 0.0, 0.0], workspace_radius=0.45)
+    assert np.isclose(position[0], 0.45)
+    # One step back off the limit must move immediately, not after a delay.
+    backed_off, _ = _hand(position=position, linear_axes=[-1.0, 0.0, 0.0], workspace_radius=0.45)
+    assert np.isclose(backed_off[0], 0.35)
+
+
+def test_virtual_hand_yaw_accumulates_without_wrapping():
+    # Yaw is consumed as a delta from the calibrated pose, so it must stay
+    # continuous rather than wrapping into [-pi, pi].
+    yaw = 0.0
+    for _ in range(100):
+        _, yaw = _hand(yaw=yaw, yaw_axis=1.0, dt=0.1, yaw_speed=1.0)
+    assert np.isclose(yaw, 10.0)
+    _, reversed_yaw = _hand(yaw=yaw, yaw_axis=-1.0, dt=0.1, yaw_speed=1.0)
+    assert np.isclose(reversed_yaw, 9.9)
+
+
+def test_virtual_hand_rejects_invalid_inputs():
+    with pytest.raises(ValueError, match="dt cannot be negative"):
+        _hand(dt=-0.1)
+    with pytest.raises(ValueError, match="must be positive"):
+        _hand(linear_speed=0.0)
+    with pytest.raises(ValueError, match="workspace_radius must be positive"):
+        _hand(workspace_radius=0.0)
+    with pytest.raises(ValueError, match="shape"):
+        _hand(position=(0.0, 0.0))
+
+
+def test_gamepad_axes_match_the_existing_script_layout():
+    # Left stick is base X/Y, triggers are base Z, right stick X is yaw --
+    # the same layout scripts/rebot_gamepad_teleop.py already uses, so the two
+    # entrypoints feel identical in the hand.
+    forward, _ = gamepad_virtual_hand_axes(GamepadCommand(left_up=1.0))
+    assert np.allclose(forward, [1.0, 0.0, 0.0])
+    back, _ = gamepad_virtual_hand_axes(GamepadCommand(left_down=1.0))
+    assert np.allclose(back, [-1.0, 0.0, 0.0])
+    # Stick right is base +Y, inherited from the existing script even though the
+    # documented convention calls +Y physically left.
+    right, _ = gamepad_virtual_hand_axes(GamepadCommand(left_right=1.0))
+    assert np.allclose(right, [0.0, 1.0, 0.0])
+    up, _ = gamepad_virtual_hand_axes(GamepadCommand(right_trigger=1.0))
+    assert np.allclose(up, [0.0, 0.0, 1.0])
+    down, _ = gamepad_virtual_hand_axes(GamepadCommand(left_trigger=1.0))
+    assert np.allclose(down, [0.0, 0.0, -1.0])
+    _, yaw = gamepad_virtual_hand_axes(GamepadCommand(right_right=1.0))
+    assert np.isclose(yaw, 1.0)
+    _, yaw_back = gamepad_virtual_hand_axes(GamepadCommand(right_left=1.0))
+    assert np.isclose(yaw_back, -1.0)
+
+
+def test_gamepad_axes_apply_the_deadzone_and_cancel_opposed_inputs():
+    drift, _ = gamepad_virtual_hand_axes(GamepadCommand(left_up=0.1), deadzone=0.18)
+    assert np.allclose(drift, np.zeros(3))
+    # Opposed inputs cancel before the deadzone is applied, so a stick pushed
+    # both ways (or both triggers held) is a hold, not a fight.
+    both, _ = gamepad_virtual_hand_axes(GamepadCommand(right_trigger=1.0, left_trigger=1.0))
+    assert np.allclose(both, np.zeros(3))
+
+
+def test_gamepad_centred_sticks_hold_the_virtual_hand_still():
+    # This is what makes "release to hold pose" work without a clutch button.
+    linear_axes, yaw_axis = gamepad_virtual_hand_axes(GamepadCommand())
+    assert np.allclose(linear_axes, np.zeros(3))
+    assert yaw_axis == 0.0
+    held = np.array([0.1, -0.2, 0.05])
+    for _ in range(50):
+        held, _ = integrate_virtual_hand(
+            held, 0.0, linear_axes=linear_axes, yaw_axis=yaw_axis,
+            dt=0.016, linear_speed=0.25, yaw_speed=1.0, workspace_radius=0.45,
+        )
+    assert np.allclose(held, [0.1, -0.2, 0.05])
+
+
+def test_shift_jacobian_reference_point_adds_the_lever_arm_term():
+    # A column that is pure rotation about Z with no linear velocity at the
+    # reference point must gain v = omega x r once the reference point moves.
+    jacobian = np.zeros((6, 1))
+    jacobian[3:, 0] = [0.0, 0.0, 1.0]
+    shifted = shift_jacobian_reference_point(jacobian, [1.0, 0.0, 0.0])
+    assert np.allclose(shifted[:3, 0], [0.0, 1.0, 0.0])
+    # Angular rows are untouched: every point on a rigid body shares omega.
+    assert np.allclose(shifted[3:, 0], [0.0, 0.0, 1.0])
+    # A zero offset is an exact no-op.
+    assert np.allclose(shift_jacobian_reference_point(jacobian, np.zeros(3)), jacobian)
+
+
+def test_shift_jacobian_reference_point_matches_the_measured_b601_offset():
+    # The real case: gripper_link's COM sits 0.114 m inboard of the link origin,
+    # so the raw PhysX Jacobian behaves as a point 0.146 m from the base instead
+    # of the true 0.260 m. Rotating about base Z at 0.06 rad, that is the
+    # difference between 0.00876 m and the measured 0.0156 m of tool motion.
+    jacobian = np.zeros((6, 1))
+    jacobian[:3, 0] = [0.0, -0.146, 0.0]
+    jacobian[3:, 0] = [0.0, 0.0, -1.0]
+    shifted = shift_jacobian_reference_point(jacobian, [0.114, 0.0, 0.0])
+    assert np.isclose(shifted[1, 0], -0.260, atol=1e-6)
+    assert np.isclose(shifted[1, 0] * 0.06, -0.0156, atol=1e-4)
+
+
+def test_lm_ik_does_not_credit_itself_with_motion_a_clamped_joint_never_made():
+    # Two joints driving the SAME axis, with the first frozen at its limits.
+    # The free joint must supply the whole 0.1 m. Crediting the raw solve would
+    # let the solver believe the frozen joint contributed half, stop early, and
+    # leave the free joint at 0.05 -- half the commanded motion, which is the
+    # shape of the B601's real complaint (joint2/joint3 both cap at 0).
+    jacobian = np.zeros((6, 2))
+    jacobian[0, 0] = 1.0
+    jacobian[0, 1] = 1.0
+    solved = levenberg_marquardt_ik_step(
+        jacobian,
+        current_position=np.zeros(3),
+        current_orientation=np.array([1.0, 0.0, 0.0, 0.0]),
+        target_position=np.array([0.1, 0.0, 0.0]),
+        target_orientation=np.array([1.0, 0.0, 0.0, 0.0]),
+        current_joints=np.zeros(2),
+        joint_lower=np.array([0.0, -10.0]),
+        joint_upper=np.array([0.0, 10.0]),
+        max_iters=60,
+        convergence_threshold=1e-6,
+    )
+    assert np.isclose(solved[0], 0.0)
+    assert np.isclose(solved[1], 0.1, atol=1e-3), f"free joint stopped short at {solved[1]:.4f}"

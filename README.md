@@ -140,8 +140,116 @@ exists specifically to prevent that coupling). The Quest mapping is:
 - right controller grip pose: EEF base-frame XYZ plus orientation (yaw only
   by default, full roll+pitch+yaw with `--full-orientation`);
 - right trigger: proportional gripper close/open;
+- left stick X: slide the robot along the overhead gantry rail (kitchen scene
+  only; proportional speed, independent of the motion clutch);
 - left Y: rebase/reset the target to the measured EEF;
 - invalid or stale tracking: disengage and hold; reacquisition rebases first.
+
+## Gamepad mode (no headset)
+
+The primary way to drive the robot without the Quest. Same scene, same IK, same
+clutch/gripper/rail — a USB/Xbox-style controller instead of the headset:
+
+```bash
+/isaac-sim/python.sh scripts/rebot_vr_teleop.py --gamepad
+```
+
+| Control | Action |
+|---|---|
+| left stick U/D | base `+X`/`-X` (forward / back) |
+| left stick L/R | base `+Y`/`-Y` |
+| `LT` / `RT` | base `-Z`/`+Z` (down / up) |
+| right stick L/R | wrist yaw |
+| `LB` / `RB` | slide along the gantry rail |
+| `A` / `B` | gripper close / open |
+| `START` | rebase the target to the measured EEF |
+
+The layout matches [`scripts/rebot_gamepad_teleop.py`](scripts/rebot_gamepad_teleop.py),
+and both entrypoints now share one `GamepadInput` adapter
+([scripts/gamepad_input.py](scripts/gamepad_input.py)) rather than two copies.
+
+**There is no clutch button** — the arm is always live. The sticks self-centre,
+so releasing them leaves the target unchanged and the arm holds its pose, which
+is what a clutch would otherwise be for. `START` rebases if the virtual hand
+drifts against the `--workspace-radius` limit.
+
+Tuning: `--gamepad-speed` (m/s at full deflection), `--gamepad-yaw-speed`
+(deg/s) and `--gamepad-deadzone` (default 0.18, matching the other script).
+Incompatible with `--cloudxr`, `--no-render` and `--keyboard`.
+
+Gamepad is preferred over keyboard for two concrete reasons: gamepad input
+collides with **no** Kit GUI hotkeys (the keyboard layout had to dodge eight of
+them), and the sticks are analog, so deflection sets speed instead of every key
+being full-rate.
+
+## Keyboard mode (fallback, no headset)
+
+A fallback for when no controller is around; prefer `--gamepad` above.
+`--keyboard` opens the same scene in a normal Kit window on this machine and drives the
+identical control path — same IK, same clutch, same gripper, same rail — from
+the keyboard:
+
+```bash
+/isaac-sim/python.sh scripts/rebot_vr_teleop.py --keyboard
+```
+
+| Key | Action |
+|---|---|
+| `Up`/`Down` | base `+X`/`-X` (forward / back) |
+| `Left`/`Right` | base `+Y`/`-Y` (left / right) |
+| `PgUp`/`PgDn` | base `+Z`/`-Z` (up / down) |
+| `,`/`.` | wrist yaw |
+| `` ` `` (backtick) | toggle the motion clutch (engage rebases without a jump) |
+| `O`/`C` | gripper open / close |
+| `[`/`]` | slide along the gantry rail |
+| `B` | rebase the target to the measured EEF |
+
+Speeds are `--keyboard-speed` (m/s) and `--keyboard-yaw-speed` (deg/s). It
+works with `--bare` too, and is incompatible with `--cloudxr`/`--no-render`.
+
+This is a setup-and-checking convenience; VR remains the path for training.
+Internally it is only a second producer of the same `VRControllerSnapshot` the
+OpenXR path fills, so there is no parallel control path to keep in sync — held
+keys integrate a *virtual hand* pose that stands in for a tracked grip pose.
+
+Every key above was checked against Kit's live hotkey registry, because the
+obvious layout is unusable: `W`/`S`/`R`/`Q`/`E` are the move/snap/scale/select/
+rotate gizmos, `F` focuses the selected prim, `SPACE` is the toolbar's
+play/pause and `TAB` opens quick search — so a movement key also drove the GUI.
+The layout is a single dict in `KeyboardTeleopDriver` if you still want to
+change it, and on startup the session also unbinds (for that session only, never
+saved to your preferences) any Kit hotkey that shares one of its keys.
+
+## Overhead gantry (kitchen scene)
+
+In the kitchen scene the B601 no longer sits on the countertop. It hangs
+**inverted** from an aluminium-profile gantry — two uprights behind the counter
+at `x=-0.45`, cantilever brackets reaching over it, and a rail beam along the
+counter's long axis (world Y) — and slides along that beam under left-stick
+control. Mounting plane defaults to `z=1.28` (0.35 m above the 0.927 m
+countertop) with ±1.25 m of travel; tune with `--rail-mount-height`,
+`--rail-travel`, `--rail-speed`, `--rail-deadzone`.
+
+This fixes the reach problem recorded below: the arm cannot descend to
+countertop height within ~0.29 m of its own base, which made the onion
+unreachable. Approaching from above removes that dead zone, and the rail
+extends the workspace across the counter's whole 3.02 m length instead of the
+~0.45 m reachable from one fixed base.
+
+**The rail is a real articulation DOF, and getting it there required a derived
+asset.** `scripts/gantry_robot.py` fetches the pinned upstream URDF, inserts a
+`rail_base` link and a prismatic `rail_joint` above `base_link` (the 180°
+inversion lives in that joint's origin), and re-imports it, producing a 9-DOF
+robot whose rail is `dof_names[0]`. It is cached under
+`robots/rebot_b601/gantry/` and re-derived only when the URDF changes. Bolting
+a joint onto the vendored USD from outside does **not** work — a joint from
+world to any link of that articulation is consumed as a fixed-base marker with
+its type ignored, and `omni.physx` pins `base_link` as the root regardless of
+authoring order, joint order, or which prim carries `PhysicsArticulationRootAPI`.
+See `scripts/gantry_robot.py`'s module docstring for the full account.
+
+`--bare` is unaffected: it still loads the plain upstream asset, upright at the
+origin, as an 8-DOF floating articulation.
 
 At clutch engagement, the grip and EEF orientations are calibrated as the
 fixed reference for tracking. In the default yaw-only mode, only the grip's
@@ -240,6 +348,9 @@ Open this repo in VS Code and use "Reopen in Container" with `.devcontainer/x`.
 | `assets/kitchen_scene.usd` | Authored kitchen environment with the embedded reBot B601 |
 | `scripts/rebot_gamepad_teleop.py` | PhysX/Newton Cartesian gamepad teleoperation entrypoint |
 | `scripts/rebot_vr_teleop.py` | Meta Quest/OpenXR B601 teleoperation entrypoint |
+| `scripts/gantry_robot.py` | Derives the rail-mounted B601 (URDF surgery + re-import) |
+| `scripts/overhang_rail.py` | Aluminium gantry frame geometry and rail configuration |
+| `scripts/gamepad_input.py` | Shared carb.input gamepad adapter (both teleop entrypoints) |
 | `scripts/gamepad_ik.py` | Pure deadzone, quaternion, and damped-IK math |
 | `scripts/vr_teleop_math.py` | Pure VR calibration, pose mapping, and safety helpers |
 | `docker/` | Plain Isaac Sim image and inactive legacy cuRobo Dockerfile |

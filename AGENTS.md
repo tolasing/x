@@ -122,8 +122,111 @@ Quest controls:
 - Hold right grip/squeeze: engage EEF motion; engagement rebases without a jump.
 - Release right grip: hold the measured arm pose.
 - Right trigger: proportional gripper close/open.
+- Left-controller stick X: slide along the gantry rail (kitchen scene only).
 - Left-controller Y: rebase/reset the Cartesian target to the measured EEF.
 - Invalid or stale tracking: disengage and hold; reacquisition rebases before motion.
+
+### Gamepad mode (`--gamepad`)
+
+`/isaac-sim/python.sh scripts/rebot_vr_teleop.py --gamepad` is the preferred
+no-headset path. Left stick = base X/Y, LT/RT = base -Z/+Z, right stick L/R =
+wrist yaw, LB/RB = rail, A/B = gripper, START = rebase. This matches
+`rebot_gamepad_teleop.py`'s layout on purpose.
+
+`GamepadInput` now lives in `scripts/gamepad_input.py` and is shared by both
+entrypoints -- do not re-copy it. It carries real detail worth preserving: an
+`_enum()` fallback across carb API versions (Kit 108 renamed Start to `MENU2`)
+and a `_poll()` because some GLFW backends enumerate a pad but never deliver
+buffered callbacks. `debug_input`/`log_prefix` are constructor arguments; the
+class must not read any script's module-level `ARGS`.
+
+**No clutch by design.** `snapshot.squeeze` is pinned to 1.0, so the existing
+hysteresis engages on frame one and stays engaged; "release to hold" comes from
+the sticks centring, which leaves the virtual hand and therefore the target
+unchanged. Do not add a clutch button back without a reason.
+
+Verified pad on this machine: a generic `Cosmic Byte Ares` (USB vendor `0079`)
+which Kit enumerates as `Microsoft X-Box 360 pad`, GUID
+`030000005e0400008e02000010010000`. If a future pad is *not* in SDL's
+game-controller mapping database, GLFW exposes it only as a joystick and
+`get_gamepad(0)` returns `None`; `GamepadInput` raises with a hint pointing at
+`/dev/input` and the devcontainer evdev mapping.
+
+### Keyboard mode (`--keyboard`, fallback)
+
+
+`/isaac-sim/python.sh scripts/rebot_vr_teleop.py --keyboard` opens a normal Kit
+window and drives the robot from this machine's keyboard — no CloudXR, no
+OpenXR, no headset. Intended for setting up and checking a scene; VR stays the
+training path.
+
+It is **not** a second control path. `KeyboardTeleopDriver` is only another
+producer of the same `VRControllerSnapshot` the OpenXR observer fills, so the
+IK, clutch, gripper, rail and inverted-mount frame handling are literally the
+same code. Held keys integrate a *virtual hand* pose (`integrate_virtual_hand`
+in `vr_teleop_math.py`, unit-tested) that stands in for a tracked grip pose.
+Keep it that way — do not add a keyboard-specific control path.
+
+Key choice is not cosmetic. Checked against Kit's live hotkey registry, a
+WASD/QE/R/F/SPACE/TAB layout collides with eight GUI actions (move, snap, scale,
+select and rotate gizmos, focus prim, play/pause, quick search), so movement keys
+also drive the toolbar. The current layout — arrows, PgUp/PgDn, `,`/`.`, `[`/`]`,
+`O`/`C`, backtick, `B` — is registry-clear apart from `UP`, and
+`_suspend_conflicting_hotkeys()` unbinds any remaining collision for the session
+using `deregister_hotkey` (never `disable_hotkey`, which persists into the user's
+saved preferences). Re-run that check before changing the layout.
+
+Three details that are load-bearing:
+
+- The driver does its own edge detection for `SPACE`/`TAB`;
+  `VRControllerSnapshot.update()` is the OpenXR observer and never runs here.
+- Engaging the clutch zeroes the virtual hand, so its position *is* the delta
+  since engagement, which is what makes the workspace clamp correct.
+- `last_valid_time` is refreshed every frame or `tracking_is_fresh()` drops the
+  clutch after `--stale-timeout`.
+
+The XR and keyboard sessions share `_run_teleop_loop()`; the timeline Stop/Play
+recovery in it is subtle, so do not fork a second loop. `--keyboard` also
+selects `isaacsim.exp.full.kit` (not the XR experience, and not
+`.full.newton.kit`, which disables PhysX) — both headless checks keep the XR
+experience and are unaffected.
+
+### Overhead gantry (kitchen scene only)
+
+The kitchen B601 hangs **inverted** from an aluminium gantry and slides along a
+rail on world Y (the counter's long axis), instead of sitting on the counter at
+`(0.0, 0.66, 0.93)`. Mount plane `z=1.28`, travel ±1.25 m. This is what makes
+the props reachable: the arm cannot descend to countertop height within ~0.29 m
+of its own base, so approaching from above is the fix, not a cosmetic change.
+
+The rail is a genuine articulation DOF, and it has to be baked into the robot's
+URDF to be one. `scripts/gantry_robot.py` inserts a `rail_base` link plus a
+prismatic `rail_joint` above `base_link` (the 180° flip lives in that joint's
+origin) and re-imports, giving a 9-DOF robot with `rail_joint` at index 0. The
+result is cached in the gitignored `robots/rebot_b601/gantry/`.
+
+**Do not try to add the rail to the composed stage instead** — it does not
+work, and the failure is silent rather than loud:
+
+- A joint from world to any link of this articulation is consumed as a
+  fixed-base *marker*; its joint type is ignored, so no DOF appears at all.
+- Adding an intermediate anchor link does yield a `rail_joint` DOF whose drive
+  tracks its target exactly, but `omni.physx` still selects `base_link` as the
+  root link and pins it, so the anchor slides and the robot stays put. Authoring
+  order, `reorder nameChildren`, joint declaration order, and moving
+  `PhysicsArticulationRootAPI` were all tried; `link_names[0]` stayed
+  `base_link` every time.
+- Runtime USD writes (joint drive target, joint anchor) never reach PhysX on
+  this path, and per-frame `set_world_poses` on the articulation root NaNs it.
+- Removing `PhysicsArticulationRootAPI` requires removing
+  `NewtonArticulationRootAPI` **first** — the Newton schema declares the physics
+  one as a built-in, so deleting the physics one alone silently composes back in.
+
+Because `rail_joint` lands at DOF index 0, arm/gripper DOFs must be resolved by
+**name**, never by hardcoded index. `CartesianVRController` and
+`PhysXArticulationJacobian` both do this; `--bare` still reports the arm at
+indices 0-5 as an 8-DOF floating articulation, and both paths are covered by the
+canonical headless checks.
 
 At clutch engagement, calibrate the grip and EEF orientations as the fixed
 reference for tracking. Yaw-only mode extracts only the aligned base-Z yaw

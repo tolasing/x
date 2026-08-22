@@ -140,6 +140,7 @@ from gamepad_ik import (  # noqa: E402
     quat_normalize,
     se3_error_local,
 )
+from gamepad_input import GamepadInput  # noqa: E402
 from isaacsim.core.api import World  # noqa: E402
 from isaacsim.core.experimental.prims import Articulation, RigidPrim  # noqa: E402
 from isaacsim.core.utils.viewports import set_camera_view  # noqa: E402
@@ -208,124 +209,6 @@ def _read_joint_frames(stage: object) -> list[JointFrame]:
             )
         )
     return frames
-
-
-class GamepadInput:
-    """Small carb.input adapter with signed axis and button state."""
-
-    _AXES = (
-        "LEFT_STICK_UP",
-        "LEFT_STICK_DOWN",
-        "LEFT_STICK_LEFT",
-        "LEFT_STICK_RIGHT",
-        "RIGHT_STICK_UP",
-        "RIGHT_STICK_DOWN",
-        "RIGHT_STICK_LEFT",
-        "RIGHT_STICK_RIGHT",
-        "LEFT_TRIGGER",
-        "RIGHT_TRIGGER",
-        "LEFT_SHOULDER",
-        "RIGHT_SHOULDER",
-    )
-
-    @staticmethod
-    def _enum(*names: str) -> object:
-        """Resolve input names across carb.input API versions."""
-        for name in names:
-            value = getattr(carb.input.GamepadInput, name, None)
-            if value is not None:
-                return value
-        raise RuntimeError(f"carb.input has none of the expected gamepad inputs: {', '.join(names)}")
-
-    def __init__(self) -> None:
-        self._input = carb.input.acquire_input_interface()
-        app_window = omni.appwindow.get_default_app_window()
-        if app_window is None:
-            raise RuntimeError("Isaac Sim has no app window; run without --headless to use a gamepad")
-        self._gamepad = app_window.get_gamepad(0)
-        if self._gamepad is None:
-            input_nodes = sorted(str(path) for path in Path("/dev/input").glob("event*"))
-            if not input_nodes:
-                hint = "the container has no /dev/input nodes; recreate it with the evdev mapping in .devcontainer/x"
-            else:
-                hint = "input nodes exist but Kit did not enumerate a gamepad; verify the host controller is paired"
-            raise RuntimeError(f"No gamepad 0 is available to Isaac Sim ({hint})")
-        if ARGS.debug_input:
-            print(
-                f"[rebot_gamepad] gamepad device: "
-                f"{self._input.get_gamepad_name(self._gamepad)!r} "
-                f"guid={self._input.get_gamepad_guid(self._gamepad)!r}",
-                flush=True,
-            )
-        self._inputs = {name: self._enum(name) for name in self._AXES}
-        self._inputs.update(
-            {
-                "A": self._enum("A"),
-                "B": self._enum("B"),
-                # Kit 108 names the Back/Start buttons MENU1/MENU2.
-                "START": self._enum("START", "MENU2"),
-            }
-        )
-        self._state = {gamepad_input: 0.0 for gamepad_input in self._inputs.values()}
-        self._last_debug_at = 0.0
-        self._subscription = self._input.subscribe_to_gamepad_events(self._gamepad, self._on_event)
-
-    def _on_event(self, event: carb.input.GamepadEvent, *_args: object, **_kwargs: object) -> None:
-        if event.input in self._state:
-            self._state[event.input] = float(event.value)
-
-    def _value(self, name: str) -> float:
-        return self._state[self._inputs[name]]
-
-    def _poll(self) -> None:
-        """Refresh values directly from Kit's device state.
-
-        Some GLFW gamepad backends enumerate correctly but do not deliver
-        buffered callbacks consistently. Polling also handles axes that are
-        already non-zero when the subscription is created.
-        """
-        for gamepad_input in self._state:
-            self._state[gamepad_input] = float(self._input.get_gamepad_value(self._gamepad, gamepad_input))
-
-    def command(self) -> GamepadCommand:
-        self._poll()
-        command = GamepadCommand(
-            left_up=self._value("LEFT_STICK_UP"),
-            left_down=self._value("LEFT_STICK_DOWN"),
-            left_left=self._value("LEFT_STICK_LEFT"),
-            left_right=self._value("LEFT_STICK_RIGHT"),
-            right_up=self._value("RIGHT_STICK_UP"),
-            right_down=self._value("RIGHT_STICK_DOWN"),
-            right_left=self._value("RIGHT_STICK_LEFT"),
-            right_right=self._value("RIGHT_STICK_RIGHT"),
-            left_trigger=self._value("LEFT_TRIGGER"),
-            right_trigger=self._value("RIGHT_TRIGGER"),
-            left_shoulder=self._value("LEFT_SHOULDER"),
-            right_shoulder=self._value("RIGHT_SHOULDER"),
-            open_pressed=self._value("B") > 0.5,
-            close_pressed=self._value("A") > 0.5,
-            reset_pressed=self._value("START") > 0.5,
-        )
-        if ARGS.debug_input:
-            now = time.monotonic()
-            if now - self._last_debug_at >= 1.0:
-                self._last_debug_at = now
-                print(
-                    "[rebot_gamepad] input "
-                    f"LX={self._value('LEFT_STICK_RIGHT') - self._value('LEFT_STICK_LEFT'):+.2f} "
-                    f"LY={self._value('LEFT_STICK_UP') - self._value('LEFT_STICK_DOWN'):+.2f} "
-                    f"RX={self._value('RIGHT_STICK_RIGHT') - self._value('RIGHT_STICK_LEFT'):+.2f} "
-                    f"RY={self._value('RIGHT_STICK_DOWN') - self._value('RIGHT_STICK_UP'):+.2f} "
-                    f"LT={self._value('LEFT_TRIGGER'):.2f} RT={self._value('RIGHT_TRIGGER'):.2f} "
-                    f"A={self._value('A'):.0f} B={self._value('B'):.0f}",
-                    flush=True,
-                )
-        return command
-
-    def close(self) -> None:
-        if self._subscription is not None:
-            self._input.unsubscribe_to_gamepad_events(self._gamepad, self._subscription)
-            self._subscription = None
 
 
 class GeometricJacobian:
@@ -660,7 +543,9 @@ def main() -> None:
         )
         print(f"[rebot_gamepad] Jacobian shape: {jacobian.evaluate()[2].shape}", flush=True)
 
-        gamepad = None if ARGS.headless else GamepadInput()
+        gamepad = None if ARGS.headless else GamepadInput(
+            debug_input=ARGS.debug_input, log_prefix="[rebot_gamepad]"
+        )
         if gamepad is None:
             print("[rebot_gamepad] no gamepad input (--headless); holding the B601 home pose", flush=True)
         else:

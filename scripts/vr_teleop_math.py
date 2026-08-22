@@ -13,7 +13,14 @@ import shlex
 
 import numpy as np
 
-from gamepad_ik import quat_error_rotvec, quat_from_rotvec, quat_mul, quat_normalize, quat_to_rotvec
+from gamepad_ik import (
+    apply_deadzone,
+    quat_error_rotvec,
+    quat_from_rotvec,
+    quat_mul,
+    quat_normalize,
+    quat_to_rotvec,
+)
 
 
 # OpenXR: X+ right, Y+ up, Z- forward. B601/Isaac Sim base axes:
@@ -127,6 +134,38 @@ def openxr_pose_to_base(
     orientation = xyzw_to_wxyz(orientation_xyzw)
     converted_orientation = quat_mul(xyzw_to_wxyz(OPENXR_TO_BASE_QUAT_XYZW), orientation)
     return OPENXR_TO_BASE_ROTATION @ position, quat_normalize(converted_orientation)
+
+
+def controller_pose_to_root(
+    position: np.ndarray,
+    orientation: np.ndarray,
+    root_orientation_world: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Re-express an ``openxr_pose_to_base`` pose in the robot root's own axes.
+
+    ``openxr_pose_to_base`` deliberately applies no robot-root rotation, which
+    is correct only while the root's world orientation is identity -- as it was
+    for both the bare stage and the counter-mounted kitchen B601. An inverted
+    (or otherwise rotated) mount breaks that coincidence: root ``+Z`` becomes
+    world ``-Z``, so raising the controller would drive the EEF *downward*, and
+    tracked wrist yaw would be mirrored.
+
+    This rotates the controller's axes into the root frame so the documented
+    "physical up is base ``+Z``" mapping keeps holding for any mount rotation.
+    Only the rotation is applied, never the root's translation: the calibration
+    is purely delta-based (see ``target_from_controller``), so the controller
+    frame's origin is arbitrary and subtracting a root position would be
+    meaningless. The caller must apply this identically to the calibration
+    snapshot and to every subsequent pose. With an identity
+    ``root_orientation_world`` it is an exact no-op.
+    """
+    position = np.asarray(position, dtype=np.float64)
+    if position.shape != (3,) or not np.isfinite(position).all():
+        raise ValueError("Controller position must be a finite vector with shape (3,)")
+    root_orientation_world = quat_normalize(root_orientation_world)
+    position_root = quaternion_to_rotation(root_orientation_world).T @ position
+    orientation_root = quat_mul(quaternion_inverse(root_orientation_world), quat_normalize(orientation))
+    return position_root, quat_normalize(orientation_root)
 
 
 def compute_xr_anchor(
@@ -483,6 +522,116 @@ def gripper_from_trigger(trigger: float, *, open_position: float = 0.07, closed_
     """
     trigger = float(np.clip(trigger, 0.0, 1.0))
     return float(open_position + (closed_position - open_position) * trigger)
+
+
+def integrate_rail_target(
+    current_target: float,
+    stick_x: float,
+    *,
+    dt: float,
+    max_speed: float,
+    deadzone: float,
+    lower: float,
+    upper: float,
+) -> float:
+    """Advance the overhang rail's commanded position from a thumbstick axis.
+
+    Velocity control rather than position control: the stick commands a slide
+    *rate*, so releasing it holds the carriage wherever it is, matching how the
+    released EEF clutch latches the arm. ``apply_deadzone`` rescales the live
+    region back to a full 0..1 range, so the first millimetre past the deadzone
+    does not jump to a large speed.
+    """
+    if dt < 0.0:
+        raise ValueError("dt cannot be negative")
+    if max_speed <= 0.0:
+        raise ValueError("max_speed must be positive")
+    if lower > upper:
+        raise ValueError(f"Rail travel limits are inverted: [{lower}, {upper}]")
+    current_target = float(current_target)
+    if not np.isfinite(current_target):
+        raise ValueError("current_target must be finite")
+    command = apply_deadzone(float(stick_x), float(deadzone))
+    return float(np.clip(current_target + command * float(max_speed) * float(dt), float(lower), float(upper)))
+
+
+def integrate_virtual_hand(
+    position: np.ndarray,
+    yaw: float,
+    *,
+    linear_axes: np.ndarray,
+    yaw_axis: float,
+    dt: float,
+    linear_speed: float,
+    yaw_speed: float,
+    workspace_radius: float,
+) -> tuple[np.ndarray, float]:
+    """Advance a keyboard-driven stand-in for a tracked controller pose.
+
+    Keyboard mode fills the same ``VRControllerSnapshot`` the OpenXR path does,
+    so it needs an absolute hand pose rather than a velocity: held keys
+    integrate into one here, and the controller takes its delta from that
+    exactly as it does from a real grip pose.
+
+    ``position`` is clamped per axis to ``workspace_radius`` -- the same bound
+    ``target_from_controller`` applies to the resulting delta. Without clamping
+    here the hand keeps integrating past a limit the target cannot follow, and
+    the operator then has to unwind that invisible slack before the arm responds
+    again.
+
+    Yaw is deliberately not wrapped: it is consumed as a rotation *delta* from
+    the calibrated pose, so a continuous value keeps that delta monotonic.
+    """
+    if dt < 0.0:
+        raise ValueError("dt cannot be negative")
+    if linear_speed <= 0.0 or yaw_speed <= 0.0:
+        raise ValueError("linear_speed and yaw_speed must be positive")
+    if workspace_radius <= 0.0:
+        raise ValueError("workspace_radius must be positive")
+    position = np.asarray(position, dtype=np.float64)
+    linear_axes = np.asarray(linear_axes, dtype=np.float64)
+    if position.shape != (3,) or linear_axes.shape != (3,):
+        raise ValueError("Virtual hand position and axes must both have shape (3,)")
+    if not np.isfinite(position).all() or not np.isfinite(linear_axes).all():
+        raise ValueError("Virtual hand position and axes must be finite")
+
+    moved = position + np.clip(linear_axes, -1.0, 1.0) * float(linear_speed) * float(dt)
+    clamped = np.clip(moved, -float(workspace_radius), float(workspace_radius))
+    turned = float(yaw) + float(np.clip(yaw_axis, -1.0, 1.0)) * float(yaw_speed) * float(dt)
+    return clamped, turned
+
+
+def gamepad_virtual_hand_axes(command: object, *, deadzone: float = 0.18) -> tuple[np.ndarray, float]:
+    """Map a GamepadCommand onto virtual-hand axes for ``integrate_virtual_hand``.
+
+    Matches ``scripts/rebot_gamepad_teleop.py``'s established layout so the two
+    entrypoints feel the same in the hand: left stick is base X/Y, the triggers
+    are base Z, and the right stick's horizontal axis is wrist yaw.
+
+    Deliberately not ``GamepadCommand.twist()``. That returns a full six-vector
+    velocity twist including roll and pitch, which this path does not track (it
+    is yaw-only unless ``--full-orientation``), and it multiplies in speeds that
+    are applied separately here.
+
+    Note the Y sign: pushing the stick *right* yields base ``+Y``, which the
+    documented convention calls physically *left*. That is inherited from the
+    existing gamepad script rather than chosen here -- flip the two terms below
+    if it reads backwards in the hand.
+    """
+
+    def axis(positive: float, negative: float) -> float:
+        return apply_deadzone(float(positive) - float(negative), float(deadzone))
+
+    linear_axes = np.array(
+        [
+            axis(command.left_up, command.left_down),
+            axis(command.left_right, command.left_left),
+            axis(command.right_trigger, command.left_trigger),
+        ],
+        dtype=np.float64,
+    )
+    yaw_axis = axis(command.right_right, command.right_left)
+    return linear_axes, yaw_axis
 
 
 def tracking_is_fresh(last_valid_time: float | None, now: float, max_age: float) -> bool:

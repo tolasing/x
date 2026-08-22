@@ -88,6 +88,31 @@ def _skew(vector: np.ndarray) -> np.ndarray:
     return np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]], dtype=np.float64)
 
 
+def shift_jacobian_reference_point(jacobian: np.ndarray, offset: np.ndarray) -> np.ndarray:
+    """Move a geometric Jacobian's reference point by ``offset``.
+
+    PhysX reports an articulation Jacobian about each link's **centre of mass**,
+    while this project targets and measures the link **origin**. On the B601 the
+    gripper_link COM sits 0.114 m inboard of the link origin, so an uncorrected
+    Jacobian describes a point partway up the wrist: commands land short and the
+    arm reconfigures around a tool frame that is not the tool.
+
+    With ``r = p_new - p_old``, rigid-body kinematics give
+    ``v_new = v_old + omega x r``, and ``omega x r = -skew(r) omega``, so the
+    linear block picks up ``-skew(r)`` times the angular block. The angular block
+    is unchanged: every point on a rigid body shares its angular velocity.
+    """
+    jacobian = np.asarray(jacobian, dtype=np.float64)
+    if jacobian.ndim != 2 or jacobian.shape[0] != 6:
+        raise ValueError(f"Expected Jacobian shape (6, N), got {jacobian.shape}")
+    offset = np.asarray(offset, dtype=np.float64)
+    if offset.shape != (3,) or not np.isfinite(offset).all():
+        raise ValueError("Reference-point offset must be a finite vector with shape (3,)")
+    shifted = jacobian.copy()
+    shifted[:3] = jacobian[:3] - _skew(offset) @ jacobian[3:]
+    return shifted
+
+
 def local_frame_jacobian(world_jacobian: np.ndarray, current_rotation: np.ndarray) -> np.ndarray:
     """Express a world geometric Jacobian in the current end-effector frame.
 
@@ -260,7 +285,10 @@ def levenberg_marquardt_ik_step(
     target_position = np.asarray(target_position, dtype=np.float64)
     target_orientation = quat_normalize(target_orientation)
     regularization = float(damping) ** 2
-    eye_n = np.eye(n)
+    # ``jacobian @ jacobian.T`` is always 6x6 regardless of the joint count, so
+    # the Tikhonov term must be 6x6 too. Sizing it from ``n`` only happened to
+    # work while every caller passed a 6-column arm Jacobian.
+    eye_6 = np.eye(6)
 
     for _ in range(max(1, int(max_iters))):
         error = np.concatenate(
@@ -268,10 +296,18 @@ def levenberg_marquardt_ik_step(
         )
         if float(np.linalg.norm(error)) < float(convergence_threshold):
             break
-        gram = jacobian @ jacobian.T + regularization * eye_n
+        gram = jacobian @ jacobian.T + regularization * eye_6
         dq = jacobian.T @ np.linalg.solve(gram, error)
-        q = np.clip(q + dq, joint_lower, joint_upper)
-        step = jacobian @ dq
+        clamped = np.clip(q + dq, joint_lower, joint_upper)
+        # Advance the running pose estimate by the delta that was actually
+        # applied, not the raw solve. When a joint saturates, `dq` contains
+        # motion that never happened, and using it lets the estimate drift away
+        # from the real arm -- every later iteration then solves against a pose
+        # the robot is not in. The B601's joint2/joint3 are both capped at an
+        # upper bound of 0, so an inverted mount rides those limits constantly.
+        applied = clamped - q
+        q = clamped
+        step = jacobian @ applied
         position = position + step[:3]
         orientation = quat_normalize(quat_mul(quat_from_rotvec(step[3:]), orientation))
 

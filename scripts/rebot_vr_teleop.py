@@ -35,12 +35,23 @@ from pathlib import Path
 import numpy as np
 from isaacsim import SimulationApp
 
+from overhang_rail import OverhangConfig
 from vr_teleop_math import parse_export_env
+
+# Read while building the argument parser, i.e. before SimulationApp exists.
+# ``overhang_rail`` keeps its USD imports function-local precisely so this is safe.
+OVERHANG_DEFAULTS = OverhangConfig()
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SCENE = REPO_ROOT / "assets" / "kitchen_scene.usd"
+# Paths for the *authored* B601, used as-is by --bare. The kitchen scene now
+# swaps that prim out for the rail-mounted asset derived by gantry_robot.py,
+# whose link hierarchy differs (base_link hangs under a rail_base root link), so
+# _open_scene rebinds these three globals for that path -- see _use_gantry_paths.
 ROBOT_ROOT = "/CounterWithSink/reBot_B601_DM"
 ARTICULATION_ROOT = f"{ROBOT_ROOT}/Geometry/base_link"
+ARTICULATION_VIEW_PATH = ARTICULATION_ROOT
+GANTRY_ROBOT_ROOT = "/CounterWithSink/B601Gantry"
 ARM_DOFS = [f"joint{i}" for i in range(1, 7)]
 GRIPPER_DOFS = ["gripper_joint1", "gripper_joint2"]
 
@@ -100,17 +111,17 @@ MIN_REACH_RADIUS_M = 0.30
 
 # Default XR view anchors, front-right-diagonal-looking-down at the robot.
 # The bare stage references the B601 asset directly at the world origin, so
-# a near-ground-level eye height works there. The kitchen scene's B601 sits
-# on top of an authored counter (measured world translation of
-# ROBOT_ROOT ~= (0.0, 0.66, 0.93), i.e. roughly counter height) -- reusing
-# the bare-stage eye height put the viewer's eyes below the counter surface
-# (hard to see the table, needed to look up instead of down at it). These
-# defaults are only used when --xr-eye-position/--xr-look-at are not passed
-# explicitly.
+# a near-ground-level eye height works there. The kitchen scene's B601 now
+# hangs inverted from the overhead gantry (see scripts/overhang_rail.py) with
+# its base at world (0.0, 0.0, 1.28) at rail zero, rather than sitting on the
+# counter at (0.0, 0.66, 0.93) as it used to -- so the kitchen view is aimed
+# between the countertop (z=0.927) and the mounting plane, from in front of
+# the counter's forward edge (x=0.341). These defaults are only used when
+# --xr-eye-position/--xr-look-at are not passed explicitly.
 BARE_XR_EYE_POSITION = (0.70, 0.70, 0.50)
 BARE_XR_LOOK_AT = (0.00, 0.00, 0.25)
-KITCHEN_XR_EYE_POSITION = (0.70, 1.36, 1.55)
-KITCHEN_XR_LOOK_AT = (0.00, 0.66, 1.00)
+KITCHEN_XR_EYE_POSITION = (0.85, 0.85, 1.70)
+KITCHEN_XR_LOOK_AT = (0.00, 0.00, 1.05)
 
 POSITION_DRIVE_GAINS = {
     "joint1": (300.0, 30.0),
@@ -128,6 +139,10 @@ POSITION_DRIVE_GAINS = {
     "gripper_joint1": (2000.0, 60.0),
     "gripper_joint2": (2000.0, 60.0),
 }
+# Only present on the gantry asset. Kept out of POSITION_DRIVE_GAINS above so
+# --bare, which has no rail, does not look for a joint that isn't there.
+RAIL_DRIVE_GAINS = (8000.0, 400.0)
+LINEAR_DRIVE_JOINTS = ("gripper_joint1", "gripper_joint2", "rail_joint")
 
 
 def _parse_args() -> argparse.Namespace:
@@ -178,6 +193,59 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--headless", action="store_true", dest="headless", help=argparse.SUPPRESS)
     parser.set_defaults(headless=True)
     parser.add_argument(
+        "--keyboard",
+        action="store_true",
+        help=(
+            "Drive the robot from the keyboard in a normal Kit window on this machine "
+            "instead of from a headset: same scene, same IK, no CloudXR and no OpenXR. "
+            "Intended for setting up and checking a scene without the headset ritual"
+        ),
+    )
+    parser.add_argument(
+        "--gamepad",
+        action="store_true",
+        help=(
+            "Drive the robot from a USB/Xbox-style gamepad in a normal Kit window on this "
+            "machine instead of from a headset. Unlike the keyboard, gamepad input collides "
+            "with no Kit GUI shortcuts and is analog, so speed is proportional"
+        ),
+    )
+    parser.add_argument(
+        "--gamepad-speed",
+        type=float,
+        default=0.25,
+        metavar="MPS",
+        help="Virtual hand translation speed at full --gamepad stick deflection",
+    )
+    parser.add_argument(
+        "--gamepad-yaw-speed",
+        type=float,
+        default=60.0,
+        metavar="DEG_PER_SEC",
+        help="Virtual wrist yaw rate at full --gamepad right-stick deflection",
+    )
+    parser.add_argument(
+        "--gamepad-deadzone",
+        type=float,
+        default=0.18,
+        metavar="VALUE",
+        help="Gamepad stick/trigger deadzone (matches scripts/rebot_gamepad_teleop.py)",
+    )
+    parser.add_argument(
+        "--keyboard-speed",
+        type=float,
+        default=0.25,
+        metavar="MPS",
+        help="Virtual hand translation speed while a --keyboard movement key is held",
+    )
+    parser.add_argument(
+        "--keyboard-yaw-speed",
+        type=float,
+        default=60.0,
+        metavar="DEG_PER_SEC",
+        help="Virtual wrist yaw rate while a --keyboard yaw key is held",
+    )
+    parser.add_argument(
         "--cloudxr",
         action="store_true",
         help="Load the CloudXR environment file before Isaac Sim starts",
@@ -223,6 +291,37 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--workspace-radius", type=float, default=0.45, metavar="M")
+    parser.add_argument(
+        "--rail-speed",
+        type=float,
+        default=OVERHANG_DEFAULTS.max_speed,
+        metavar="MPS",
+        help="Full-deflection slide speed of the B601 along the overhead gantry rail",
+    )
+    parser.add_argument(
+        "--rail-deadzone",
+        type=float,
+        default=OVERHANG_DEFAULTS.deadzone,
+        metavar="VALUE",
+        help="Left-thumbstick X deadzone below which the rail does not move",
+    )
+    parser.add_argument(
+        "--rail-mount-height",
+        type=float,
+        default=OVERHANG_DEFAULTS.mount_z,
+        metavar="M",
+        help=(
+            "World Z of the inverted B601's mounting plane on the gantry. Lower brings the "
+            "gripper closer to the countertop but shrinks the lateral working cone"
+        ),
+    )
+    parser.add_argument(
+        "--rail-travel",
+        type=float,
+        default=OVERHANG_DEFAULTS.travel,
+        metavar="M",
+        help="Half-length of the rail's travel either side of the counter's midpoint",
+    )
     parser.add_argument(
         "--grip-engage",
         type=float,
@@ -328,23 +427,42 @@ def _source_cloudxr_env() -> None:
         )
 
 
+DESKTOP_MODE = ARGS.keyboard or ARGS.gamepad
+
+if DESKTOP_MODE and ARGS.cloudxr:
+    # Checked here rather than in _validate_args(): sourcing the CloudXR
+    # environment happens at import time, so without this an operator who has no
+    # CloudXR installed would get "env file not found" instead of being told the
+    # two flags are contradictory.
+    raise SystemExit(
+        "[rebot_vr] ERROR: --keyboard/--gamepad are the no-headset paths; drop --cloudxr "
+        "(or drop them to stream to the Quest)"
+    )
 if ARGS.cloudxr:
     _source_cloudxr_env()
 
 
+# The desktop modes (--keyboard/--gamepad) are ordinary sessions, so they want a real window and
+# the full experience (which is what carries the viewport and panels). The XR
+# experience is kept for every other path, including both headless checks, so
+# nothing already verified changes. Deliberately not .full.newton.kit: that
+# variant disables PhysX, which this script depends on.
+DESKTOP_EXPERIENCE = "/isaac-sim/apps/isaacsim.exp.full.kit"
+XR_EXPERIENCE = "/isaac-sim/apps/isaacsim.exp.base.xr.vr.kit"
+
 simulation_app = SimulationApp(
     {
-        "headless": ARGS.headless,
+        "headless": False if DESKTOP_MODE else ARGS.headless,
         # XR stereo submission is owned by the VR experience.  Keep the
         # renderer on its normal Vulkan path; MinimalRendering is suitable for
         # the desktop gamepad loop but can leave the XR compositor unbound.
         "renderer": "RaytracedLighting",
-        "width": 960,
-        "height": 540,
+        "width": 1280 if DESKTOP_MODE else 960,
+        "height": 720 if DESKTOP_MODE else 540,
         "multi_gpu": False,
         "limit_cpu_threads": 8,
     },
-    experience="/isaac-sim/apps/isaacsim.exp.base.xr.vr.kit",
+    experience=DESKTOP_EXPERIENCE if DESKTOP_MODE else XR_EXPERIENCE,
 )
 
 import carb  # noqa: E402
@@ -354,20 +472,29 @@ from gamepad_ik import (  # noqa: E402
     levenberg_marquardt_ik_step,
     quat_error_rotvec,
     quat_from_rotvec,
+    quat_mul,
     quat_normalize,
+    shift_jacobian_reference_point,
 )
+from gamepad_input import GamepadInput  # noqa: E402
+from gantry_robot import GantryUrdfConfig, build_gantry_usd  # noqa: E402
 from isaacsim.core.api import World  # noqa: E402
 from isaacsim.core.experimental.prims import Articulation, RigidPrim  # noqa: E402
 from isaacsim.core.experimental.utils import bounds as bounds_utils  # noqa: E402
 from isaacsim.replicator.teleop import CoordinateSystem, TeleopCommand, TeleopManager  # noqa: E402
 from launch_rebot_b601 import ensure_robot_asset  # noqa: E402
+from overhang_rail import RailInfo, build_gantry  # noqa: E402
 from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade  # noqa: E402
 from vr_teleop_math import (  # noqa: E402
     VRCalibration,
     apply_pose_deadbands,
     compute_xr_anchor,
+    controller_pose_to_root,
     decoupled_pose_error,
+    gamepad_virtual_hand_axes,
     gripper_from_trigger,
+    integrate_rail_target,
+    integrate_virtual_hand,
     make_calibration,
     openxr_pose_to_base,
     pose_in_root_frame,
@@ -377,6 +504,7 @@ from vr_teleop_math import (  # noqa: E402
     target_from_controller,
     tracking_is_fresh,
     update_clutch_state,
+    wxyz_to_xyzw,
 )
 
 
@@ -391,15 +519,49 @@ class PhysXArticulationJacobian:
         self.ee_link_index = int(robot.get_link_indices("gripper_link").numpy().item())
         if self.ee_link_index <= 0:
             raise RuntimeError(f"Invalid gripper_link index: {self.ee_link_index}")
+        # Resolve the arm's Jacobian columns by DOF name rather than assuming a
+        # leading contiguous block. On the gantry the articulation gains a rail
+        # DOF ahead of joint1, so `arm_column_start : arm_column_start + 6`
+        # would silently select the rail plus five arm joints.
+        self.dof_names = list(robot.dof_names)
+        missing = [name for name in ARM_DOFS if name not in self.dof_names]
+        if missing:
+            raise RuntimeError(f"B601 articulation is missing arm DOFs {missing}: {self.dof_names}")
+        self.arm_dof_indices = [self.dof_names.index(name) for name in ARM_DOFS]
         self.jacobian_body_index = -1
         self.arm_column_start = -1
         self.fixed_base: bool | None = None
+        self.last_base_position_world = np.zeros(3, dtype=np.float64)
+        self.last_base_orientation_world = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
         self.base_prim = RigidPrim(ARTICULATION_ROOT, reset_xform_op_properties=False)
         self.ee_prim = RigidPrim(
             robot.link_paths[0][self.ee_link_index],
             reset_xform_op_properties=False,
         )
         self.last_min_singular_value = 0.0
+        # PhysX reports the articulation Jacobian about each link's centre of
+        # mass, while this controller targets and measures the link *origin*.
+        # On the B601 those differ by 0.114 m along the gripper link, so an
+        # uncorrected Jacobian describes a point partway up the wrist -- the arm
+        # then reconfigures around a tool frame that is not the tool. Measured:
+        # gripper_link sits 0.260 m from the base but the raw Jacobian behaves
+        # as though it were 0.146 m.
+        # Read lazily on the first evaluate(): every tensor view here is
+        # constructed before world.reset(), and querying one before then raises
+        # "physics tensor entity is not valid".
+        self.ee_com_local: np.ndarray | None = None
+
+    def _read_link_com(self, link_index: int) -> np.ndarray:
+        """Local centre-of-mass offset of one link, as (3,) in the link frame."""
+        coms = self.robot.get_link_coms()
+        positions = coms[0] if isinstance(coms, tuple) else coms
+        values = np.asarray(positions.numpy(), dtype=np.float64)
+        if values.ndim != 3 or values.shape[2] != 3:
+            raise RuntimeError(f"Unexpected link COM shape {values.shape}")
+        offset = values[0][link_index]
+        if not np.isfinite(offset).all():
+            raise RuntimeError(f"Link {link_index} has a non-finite centre of mass: {offset}")
+        return offset
 
     def evaluate(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         base_positions, base_orientations = self.base_prim.get_world_poses()
@@ -408,6 +570,9 @@ class PhysXArticulationJacobian:
         base_orientation_world = quat_normalize(np.asarray(base_orientations.numpy()[0], dtype=np.float64))
         ee_position_world = np.asarray(ee_positions.numpy()[0], dtype=np.float64)
         ee_orientation_world = quat_normalize(np.asarray(ee_orientations.numpy()[0], dtype=np.float64))
+
+        self.last_base_position_world = base_position_world.copy()
+        self.last_base_orientation_world = base_orientation_world.copy()
 
         jacobians = np.asarray(self.robot.get_jacobian_matrices().numpy(), dtype=np.float64)
         if jacobians.ndim != 4:
@@ -432,13 +597,30 @@ class PhysXArticulationJacobian:
             raise RuntimeError(
                 f"gripper_link Jacobian row {self.jacobian_body_index} is outside {jacobians.shape}"
             )
-        arm_column_stop = self.arm_column_start + len(ARM_DOFS)
-        world_jacobian = jacobians[
-            0,
-            self.jacobian_body_index,
-            :,
-            self.arm_column_start : arm_column_stop,
-        ]
+        arm_columns = [self.arm_column_start + index for index in self.arm_dof_indices]
+        if max(arm_columns) >= jacobians.shape[-1]:
+            raise RuntimeError(
+                f"Arm Jacobian columns {arm_columns} are outside {jacobians.shape}; "
+                f"dof_names={self.dof_names}"
+            )
+        # Index the body's (6, N) block first: combining a slice with a fancy
+        # index in one subscript would move the selected axis to the front and
+        # transpose the Jacobian.
+        world_jacobian = jacobians[0, self.jacobian_body_index][:, arm_columns]
+        # Re-reference from the EE link's centre of mass to its origin, which is
+        # the point the target and the measured pose both refer to. Skipping
+        # this is what made the gripper undershoot every command while the rest
+        # of the arm swung to compensate.
+        if self.ee_com_local is None:
+            self.ee_com_local = self._read_link_com(self.ee_link_index)
+            print(
+                f"[rebot_vr] EEF Jacobian re-referenced from the gripper_link "
+                f"centre of mass to its origin; local COM offset={np.round(self.ee_com_local, 5)}",
+                flush=True,
+            )
+        ee_rotation = quaternion_to_rotation(ee_orientation_world)
+        self.last_com_offset_world = -(ee_rotation @ self.ee_com_local)
+        world_jacobian = shift_jacobian_reference_point(world_jacobian, self.last_com_offset_world)
         base_rotation = quaternion_to_rotation(base_orientation_world)
         jacobian = root_frame_jacobian(world_jacobian, base_rotation)
         position, orientation = pose_in_root_frame(
@@ -466,6 +648,10 @@ class VRControllerSnapshot:
     orientation: np.ndarray | None = None
     trigger: float = 0.0
     squeeze: float = 0.0
+    # Left thumbstick X, driving the overhead gantry rail. Analog rather than a
+    # button so the operator gets proportional slide speed, and on the left hand
+    # so it is independent of everything the right hand already owns.
+    rail_axis: float = 0.0
     last_valid_time: float | None = None
     reset_pressed: bool = False
     _previous_reset: bool = False
@@ -518,6 +704,10 @@ class VRControllerSnapshot:
         # squeeze value, which could leave motion engaged autonomously.
         self.trigger = float(np.clip(getattr(right_inputs, "trigger_value", 0.0), 0.0, 1.0))
         self.squeeze = float(np.clip(getattr(right_inputs, "squeeze_value", 0.0), 0.0, 1.0))
+        # Same fail-open rule as squeeze: a missing snapshot must read as a
+        # centred stick, never as a retained deflection that keeps the gantry
+        # sliding on its own.
+        self.rail_axis = float(np.clip(getattr(left_inputs, "thumbstick_x", 0.0), -1.0, 1.0))
         y_pressed = bool(getattr(left_inputs, "secondary_click", False))
         self.reset_pressed = y_pressed and not self._previous_reset
         self._previous_reset = y_pressed
@@ -576,6 +766,357 @@ class HeadPoseSnapshot:
         self.last_tracking_state = "headset pose valid"
 
 
+class KeyboardTeleopDriver:
+    """Fill a VRControllerSnapshot from the keyboard instead of a headset.
+
+    The controller consumes nothing but a ``VRControllerSnapshot``, so keyboard
+    mode is a second producer of that same struct rather than a second control
+    path: the IK, motion clutch, gripper, rail and inverted-mount frame handling
+    all run byte-identically to the VR session.
+
+    Movement keys drive a *virtual hand* whose pose stands in for a tracked grip
+    pose. Its axes are the documented B601 base axes (+X forward, +Y left, +Z up)
+    -- ``CartesianVRController`` rotates them onto the inverted gantry mount via
+    ``controller_pose_to_root``, so "W moves the gripper forward in the world"
+    holds regardless of how the robot is mounted.
+    """
+
+    # Every key here was checked against Kit's live hotkey registry in the
+    # experience this mode launches. A WASD/QE/R/F/SPACE/TAB layout collides
+    # with eight separate GUI actions -- W=move gizmo, S=snap, R=scale,
+    # Q=select, E=rotate, F=focus prim, SPACE=play/pause, TAB=quick search --
+    # so pressing a movement key also drove the toolbar. These are all
+    # registry-clear instead, with the single exception of UP (bound to
+    # "select parent"), which _suspend_conflicting_hotkeys handles.
+    LINEAR_KEYS = {
+        "UP": (0, +1.0),
+        "DOWN": (0, -1.0),
+        "LEFT": (1, +1.0),
+        "RIGHT": (1, -1.0),
+        "PAGE_UP": (2, +1.0),
+        "PAGE_DOWN": (2, -1.0),
+    }
+    YAW_KEYS = {"COMMA": +1.0, "PERIOD": -1.0}
+    RAIL_KEYS = {"RIGHT_BRACKET": +1.0, "LEFT_BRACKET": -1.0}
+    GRIPPER_KEYS = {"C": +1.0, "O": -1.0}
+    # Backtick, not SPACE: SPACE is the toolbar's play/pause.
+    CLUTCH_KEY = "GRAVE_ACCENT"
+    # B, not TAB: TAB opens Kit's quick-search window.
+    REBASE_KEY = "B"
+    # Seconds to travel the trigger's full open-to-closed range.
+    GRIPPER_RAMP_SECONDS = 0.6
+
+    def __init__(
+        self,
+        snapshot: VRControllerSnapshot,
+        *,
+        linear_speed: float,
+        yaw_speed: float,
+        workspace_radius: float,
+        key_state: object | None = None,
+    ) -> None:
+        self.snapshot = snapshot
+        self.linear_speed = float(linear_speed)
+        self.yaw_speed = float(yaw_speed)
+        self.workspace_radius = float(workspace_radius)
+        # ``key_state`` is the single seam onto Kit: everything else here is
+        # ordinary Python, so scripted key sequences can exercise the clutch
+        # latching, hand reset and snapshot writing without a real keyboard.
+        self._key_state = key_state if key_state is not None else self._carb_key_state()
+        self.position = np.zeros(3, dtype=np.float64)
+        self.yaw = 0.0
+        self.trigger = 0.0
+        self.clutch_engaged = False
+        self._previous_clutch_key = False
+        self._previous_rebase_key = False
+        self._write_snapshot(time.monotonic())
+
+    def _all_key_names(self) -> tuple[str, ...]:
+        return (
+            *self.LINEAR_KEYS,
+            *self.YAW_KEYS,
+            *self.RAIL_KEYS,
+            *self.GRIPPER_KEYS,
+            self.CLUTCH_KEY,
+            self.REBASE_KEY,
+        )
+
+    def _suspend_conflicting_hotkeys(self) -> None:
+        """Unbind any Kit GUI hotkey sharing a teleop key, for this session only.
+
+        The layout above is already registry-clear, so in practice this only
+        catches ``UP`` ("select parent"). It exists because that clearance was
+        measured against one experience on one machine, and a teleop key that
+        silently also drives the toolbar is exactly the failure this mode is
+        meant to avoid.
+
+        ``deregister_hotkey`` is session-scoped. Deliberately *not*
+        ``disable_hotkey``, which writes to the user's saved hotkey preferences
+        and would outlive the run.
+        """
+        try:
+            from omni.kit.hotkeys.core import get_hotkey_registry
+        except ImportError:  # pragma: no cover - experience without the hotkey ext
+            return
+        registry = get_hotkey_registry()
+        if registry is None:
+            return
+        suspended = []
+        for name in self._all_key_names():
+            for hotkey in list(registry.get_all_hotkeys_for_key(name)):
+                if registry.deregister_hotkey(hotkey):
+                    suspended.append(f"{name}={hotkey.action_text or hotkey.id}")
+        if suspended:
+            print(
+                f"[rebot_vr] keyboard: suspended {len(suspended)} conflicting Kit hotkey(s) "
+                f"for this session: {', '.join(suspended)}",
+                flush=True,
+            )
+
+    def _carb_key_state(self) -> object:
+        """Poll the app window's keyboard, the pattern used elsewhere here.
+
+        Polling rather than subscribing because this loop already runs every
+        frame, and it reads the app window's keyboard rather than the focused
+        widget's, so the robot responds without hunting for focus.
+        """
+        import carb.input
+        import omni.appwindow
+
+        self._suspend_conflicting_hotkeys()
+        input_iface = carb.input.acquire_input_interface()
+        keyboard = omni.appwindow.get_default_app_window().get_keyboard()
+        keys = {name: getattr(carb.input.KeyboardInput, name) for name in self._all_key_names()}
+
+        def pressed(name: str) -> bool:
+            return input_iface.get_keyboard_value(keyboard, keys[name]) != 0
+
+        return pressed
+
+    def _pressed(self, name: str) -> bool:
+        return bool(self._key_state(name))
+
+    def _axis(self, keys: dict) -> float:
+        return sum(sign for name, sign in keys.items() if self._pressed(name))
+
+    def reset_hand(self) -> None:
+        """Zero the virtual hand, so its pose *is* the delta since engagement.
+
+        Engaging the clutch rebases the calibration onto the measured EEF, so a
+        hand left at its previous offset would immediately re-apply that offset.
+        Zeroing here also makes the workspace clamp in ``integrate_virtual_hand``
+        measure the right thing: displacement since engage, not since launch.
+        """
+        self.position = np.zeros(3, dtype=np.float64)
+        self.yaw = 0.0
+
+    def poll(self, dt: float) -> None:
+        """Sample the keyboard once and update the snapshot in place."""
+        linear_axes = np.zeros(3, dtype=np.float64)
+        for name, (axis, sign) in self.LINEAR_KEYS.items():
+            if self._pressed(name):
+                linear_axes[axis] += sign
+        self.position, self.yaw = integrate_virtual_hand(
+            self.position,
+            self.yaw,
+            linear_axes=linear_axes,
+            yaw_axis=self._axis(self.YAW_KEYS),
+            dt=dt,
+            linear_speed=self.linear_speed,
+            yaw_speed=self.yaw_speed,
+            workspace_radius=self.workspace_radius,
+        )
+
+        # Edge-detected here rather than in VRControllerSnapshot.update(): that
+        # method is the OpenXR observer and is never called on this path.
+        clutch_key = self._pressed(self.CLUTCH_KEY)
+        if clutch_key and not self._previous_clutch_key:
+            self.clutch_engaged = not self.clutch_engaged
+            if self.clutch_engaged:
+                self.reset_hand()
+            print(
+                f"[rebot_vr] keyboard: motion clutch {'engaged' if self.clutch_engaged else 'released'}",
+                flush=True,
+            )
+        self._previous_clutch_key = clutch_key
+
+        rebase_key = self._pressed(self.REBASE_KEY)
+        rebase_pressed = rebase_key and not self._previous_rebase_key
+        self._previous_rebase_key = rebase_key
+        if rebase_pressed:
+            self.reset_hand()
+
+        gripper_axis = self._axis(self.GRIPPER_KEYS)
+        if gripper_axis:
+            self.trigger = float(
+                np.clip(self.trigger + gripper_axis * dt / self.GRIPPER_RAMP_SECONDS, 0.0, 1.0)
+            )
+
+        self._write_snapshot(time.monotonic(), rebase_pressed=rebase_pressed)
+
+    def _write_snapshot(self, now: float, *, rebase_pressed: bool = False) -> None:
+        snapshot = self.snapshot
+        snapshot.position = self.position.copy()
+        snapshot.orientation = quat_from_rotvec([0.0, 0.0, self.yaw])
+        # No real OpenXR pose exists here; mirroring the converted values keeps
+        # --debug-input's raw-delta column meaningful instead of blank.
+        snapshot.raw_position = self.position.copy()
+        snapshot.raw_orientation_xyzw = wxyz_to_xyzw(snapshot.orientation)
+        snapshot.trigger = self.trigger
+        snapshot.squeeze = 1.0 if self.clutch_engaged else 0.0
+        snapshot.rail_axis = float(np.clip(self._axis(self.RAIL_KEYS), -1.0, 1.0))
+        snapshot.reset_pressed = rebase_pressed
+        # Refreshed every frame: tracking_is_fresh() would otherwise time out
+        # and drop the clutch after --stale-timeout.
+        snapshot.last_valid_time = now
+        snapshot.pose_source = "keyboard"
+        snapshot.last_tracking_state = "keyboard driver active"
+
+    def resume_after_timeline_restart(self) -> None:
+        """Match the controller's own post-Stop reset: drop the clutch and hand."""
+        self.clutch_engaged = False
+        self._previous_clutch_key = False
+        self._previous_rebase_key = False
+        self.trigger = 0.0
+        self.reset_hand()
+        self._write_snapshot(time.monotonic())
+
+    @classmethod
+    def mapping_banner(cls, *, has_rail: bool) -> str:
+        rail = ", [/]=slide along the rail" if has_rail else ""
+        return (
+            "[rebot_vr] keyboard mapping: UP/DOWN=base +X/-X, LEFT/RIGHT=base +Y/-Y, "
+            f"PGUP/PGDN=base +Z/-Z, ,/.=yaw, `=toggle motion clutch, "
+            f"O/C=gripper open/close{rail}, B=rebase target to the measured EEF"
+        )
+
+
+class GamepadTeleopDriver:
+    """Fill a VRControllerSnapshot from a gamepad instead of a headset.
+
+    A sibling of KeyboardTeleopDriver, and for the same reason: the controller
+    consumes nothing but a VRControllerSnapshot, so an input source is a
+    producer of that struct rather than a parallel control path.
+
+    Gamepad over keyboard because gamepad input collides with none of Kit's GUI
+    hotkeys -- the keyboard layout had to dodge eight of them -- and because the
+    sticks are analog, so deflection sets speed instead of every key being
+    full-rate.
+
+    The mapping matches scripts/rebot_gamepad_teleop.py so both entrypoints feel
+    the same, with the shoulders added for the gantry rail:
+
+        left stick   base X / Y        LT / RT   base -Z / +Z
+        right stick  wrist yaw         LB / RB   slide along the rail
+        A / B        gripper close/open          START     rebase target
+    """
+
+    # Seconds to travel the trigger's full open-to-closed range. A and B are
+    # buttons, but snapshot.trigger is analog 0..1, so they ramp it -- the
+    # analog triggers are already spoken for by base Z.
+    GRIPPER_RAMP_SECONDS = 0.6
+
+    def __init__(
+        self,
+        snapshot: VRControllerSnapshot,
+        *,
+        linear_speed: float,
+        yaw_speed: float,
+        deadzone: float,
+        workspace_radius: float,
+        gamepad: object | None = None,
+        debug_input: bool = False,
+    ) -> None:
+        self.snapshot = snapshot
+        self.linear_speed = float(linear_speed)
+        self.yaw_speed = float(yaw_speed)
+        self.deadzone = float(deadzone)
+        self.workspace_radius = float(workspace_radius)
+        self.gamepad = gamepad if gamepad is not None else GamepadInput(
+            debug_input=debug_input, log_prefix="[rebot_vr]"
+        )
+        self.position = np.zeros(3, dtype=np.float64)
+        self.yaw = 0.0
+        self.trigger = 0.0
+        self._previous_reset = False
+        self._write_snapshot(time.monotonic())
+
+    def reset_hand(self) -> None:
+        """Zero the virtual hand so its pose is the delta since the last rebase."""
+        self.position = np.zeros(3, dtype=np.float64)
+        self.yaw = 0.0
+
+    def poll(self, dt: float) -> None:
+        """Sample the gamepad once and update the snapshot in place."""
+        command = self.gamepad.command()
+        linear_axes, yaw_axis = gamepad_virtual_hand_axes(command, deadzone=self.deadzone)
+        self.position, self.yaw = integrate_virtual_hand(
+            self.position,
+            self.yaw,
+            linear_axes=linear_axes,
+            yaw_axis=yaw_axis,
+            dt=dt,
+            linear_speed=self.linear_speed,
+            yaw_speed=self.yaw_speed,
+            workspace_radius=self.workspace_radius,
+        )
+
+        # Edge-detected here: VRControllerSnapshot.update() is the OpenXR
+        # observer and never runs on this path.
+        reset_pressed = bool(command.reset_pressed) and not self._previous_reset
+        self._previous_reset = bool(command.reset_pressed)
+        if reset_pressed:
+            self.reset_hand()
+
+        gripper_axis = float(command.close_pressed) - float(command.open_pressed)
+        if gripper_axis:
+            self.trigger = float(
+                np.clip(self.trigger + gripper_axis * dt / self.GRIPPER_RAMP_SECONDS, 0.0, 1.0)
+            )
+
+        rail_axis = float(command.right_shoulder) - float(command.left_shoulder)
+        self._write_snapshot(time.monotonic(), rail_axis=rail_axis, reset_pressed=reset_pressed)
+
+    def _write_snapshot(self, now: float, *, rail_axis: float = 0.0, reset_pressed: bool = False) -> None:
+        snapshot = self.snapshot
+        snapshot.position = self.position.copy()
+        snapshot.orientation = quat_from_rotvec([0.0, 0.0, self.yaw])
+        snapshot.raw_position = self.position.copy()
+        snapshot.raw_orientation_xyzw = wxyz_to_xyzw(snapshot.orientation)
+        snapshot.trigger = self.trigger
+        # Always live: the sticks self-centre, so releasing them already leaves
+        # the virtual hand -- and therefore the target -- unchanged. A clutch
+        # button would be a second thing to hold for no gain. The existing
+        # hysteresis engages on frame one and simply stays engaged.
+        snapshot.squeeze = 1.0
+        snapshot.rail_axis = float(np.clip(rail_axis, -1.0, 1.0))
+        snapshot.reset_pressed = reset_pressed
+        # Refreshed every frame or tracking_is_fresh() drops the clutch after
+        # --stale-timeout.
+        snapshot.last_valid_time = now
+        snapshot.pose_source = "gamepad"
+        snapshot.last_tracking_state = "gamepad driver active"
+
+    def resume_after_timeline_restart(self) -> None:
+        """Match the controller's own post-Stop reset."""
+        self._previous_reset = False
+        self.trigger = 0.0
+        self.reset_hand()
+        self._write_snapshot(time.monotonic())
+
+    def close(self) -> None:
+        self.gamepad.close()
+
+    @staticmethod
+    def mapping_banner(*, has_rail: bool) -> str:
+        rail = ", LB/RB=slide along the rail" if has_rail else ""
+        return (
+            "[rebot_vr] gamepad mapping: left stick=base X/Y, LT/RT=base -Z/+Z, "
+            f"right stick L/R=wrist yaw, A/B=gripper close/open{rail}, "
+            "START=rebase target to the measured EEF (arm is always live; release to hold)"
+        )
+
+
 class CartesianVRController:
     """B601 base-frame PhysX DLS controller driven by a calibrated grip pose."""
 
@@ -596,9 +1137,30 @@ class CartesianVRController:
         translation_deadband: float,
         rotation_deadband: float,
         full_orientation: bool = False,
+        rail: RailInfo | None = None,
+        rail_speed: float | None = None,
+        rail_deadzone: float | None = None,
     ) -> None:
-        if robot.dof_names != ARM_DOFS + GRIPPER_DOFS:
-            raise RuntimeError(f"Unexpected B601 DOF order: {robot.dof_names}")
+        # Resolve DOFs by name rather than asserting an exact ordered list. The
+        # arm and gripper indices happen to be 0..7 today, but nothing in the
+        # asset guarantees that ordering across a re-vendor, and the Jacobian
+        # column slice depends on getting it right.
+        dof_names = list(robot.dof_names)
+        missing = [name for name in ARM_DOFS + GRIPPER_DOFS if name not in dof_names]
+        if missing:
+            raise RuntimeError(f"B601 articulation is missing DOFs {missing}: {dof_names}")
+        self.arm_dof_indices = [dof_names.index(name) for name in ARM_DOFS]
+        self.gripper_dof_indices = [dof_names.index(name) for name in GRIPPER_DOFS]
+        if rail is not None and rail.dof_name not in dof_names:
+            raise RuntimeError(
+                f"Gantry rail joint {rail.dof_name!r} is not an articulation DOF: {dof_names}"
+            )
+        self.rail = rail
+        self.rail_dof_index = dof_names.index(rail.dof_name) if rail is not None else None
+        self.rail_speed = float(rail_speed if rail_speed is not None else (rail.config.max_speed if rail else 0.0))
+        self.rail_deadzone = float(
+            rail_deadzone if rail_deadzone is not None else (rail.config.deadzone if rail else 0.0)
+        )
         self.robot = robot
         self.jacobian = jacobian
         self.dt = float(dt)
@@ -623,10 +1185,13 @@ class CartesianVRController:
         self.target_orientation = orientation.copy()
         self.origin_position = position.copy()
         lower, upper = robot.get_dof_limits()
-        self.arm_lower = np.asarray(lower.numpy()[0, :6], dtype=np.float64)
-        self.arm_upper = np.asarray(upper.numpy()[0, :6], dtype=np.float64)
-        self.measured_arm_position = np.asarray(robot.get_dof_positions().numpy()[0, :6], dtype=np.float64)
+        self.arm_lower = np.asarray(lower.numpy()[0, self.arm_dof_indices], dtype=np.float64)
+        self.arm_upper = np.asarray(upper.numpy()[0, self.arm_dof_indices], dtype=np.float64)
+        dof_positions = robot.get_dof_positions().numpy()
+        self.measured_arm_position = np.asarray(dof_positions[0, self.arm_dof_indices], dtype=np.float64)
         self.arm_target = self.measured_arm_position.copy()
+        self.measured_rail_position = self._read_rail_position(dof_positions)
+        self.rail_target = self.measured_rail_position
         self.gripper_target = 0.07
         self.last_sent_gripper: float | None = None
         self.calibration: VRCalibration | None = None
@@ -678,7 +1243,9 @@ class CartesianVRController:
         self.current_orientation = orientation
         self.current_jacobian = jacobian
         self.min_singular_value = float(min_singular_value)
-        self.measured_arm_position = np.asarray(self.robot.get_dof_positions().numpy()[0, :6], dtype=np.float64)
+        dof_positions = self.robot.get_dof_positions().numpy()
+        self.measured_arm_position = np.asarray(dof_positions[0, self.arm_dof_indices], dtype=np.float64)
+        self.measured_rail_position = self._read_rail_position(dof_positions)
 
     def _capture_hold_pose(self) -> None:
         """Latch the measured pose once when motion becomes disengaged."""
@@ -686,20 +1253,100 @@ class CartesianVRController:
         self.target_orientation = self.current_orientation.copy()
         self.arm_target = self.measured_arm_position.copy()
         self.holding_pose = True
-        self.robot.set_dof_position_targets(self.arm_target, dof_indices=list(range(6)))
+        self.robot.set_dof_position_targets(self.arm_target, dof_indices=self.arm_dof_indices)
 
     def _send_fixed_hold_pose(self) -> None:
         """Keep commanding the latched joints without following gravity drift."""
-        self.robot.set_dof_position_targets(self.arm_target, dof_indices=list(range(6)))
+        self.robot.set_dof_position_targets(self.arm_target, dof_indices=self.arm_dof_indices)
 
     def _update_gripper(self, trigger: float) -> None:
         self.gripper_target = gripper_from_trigger(trigger)
         if self.last_sent_gripper is None or abs(self.last_sent_gripper - self.gripper_target) > 1e-6:
             self.robot.set_dof_position_targets(
                 [self.gripper_target, self.gripper_target],
-                dof_indices=[6, 7],
+                dof_indices=self.gripper_dof_indices,
             )
             self.last_sent_gripper = self.gripper_target
+
+    def _read_rail_position(self, dof_positions: np.ndarray | None = None) -> float:
+        """Read the carriage straight off its articulation DOF."""
+        if self.rail_dof_index is None:
+            return 0.0
+        if dof_positions is None:
+            dof_positions = self.robot.get_dof_positions().numpy()
+        return float(dof_positions[0, self.rail_dof_index])
+
+    def _update_rail(self, stick_x: float) -> None:
+        """Slide the gantry carriage from the left thumbstick's X axis.
+
+        Independent of the EEF motion clutch: this positions the robot's *base*
+        along the beam, so it stays available whether or not the operator is
+        holding the right grip. Passing ``stick_x=0.0`` freezes the carriage at
+        its current commanded position while still re-asserting that target,
+        which is how a lost/stale tracking snapshot is handled.
+        """
+        if self.rail_dof_index is None:
+            return
+        self.rail_target = integrate_rail_target(
+            self.rail_target,
+            stick_x,
+            dt=self.dt,
+            max_speed=self.rail_speed,
+            deadzone=self.rail_deadzone,
+            lower=self.rail.lower,
+            upper=self.rail.upper,
+        )
+        self.robot.set_dof_position_targets([self.rail_target], dof_indices=[self.rail_dof_index])
+
+    def _controller_pose_in_root(self, snapshot: VRControllerSnapshot) -> tuple[np.ndarray, np.ndarray]:
+        """Align the controller's axes with the robot root's current mount rotation.
+
+        A no-op while the root is unrotated (the bare stage, and the kitchen
+        scene before the gantry). Once the B601 hangs inverted, root +Z is world
+        -Z, so without this the operator raising the controller would drive the
+        EEF downward and tracked wrist yaw would come out mirrored.
+        """
+        return controller_pose_to_root(
+            snapshot.position,
+            snapshot.orientation,
+            self.jacobian.last_base_orientation_world,
+        )
+
+    def resume_after_timeline_restart(self) -> None:
+        """Re-acquire measured state after the timeline was stopped and replayed.
+
+        Stopping the timeline tears down the physics tensor views and returns
+        the stage to its authored state, so every pose cached here is stale.
+        Drop the clutch and calibration so the operator has to re-squeeze the
+        grip -- that re-engagement rebases against the measured EEF, which is
+        what keeps the arm from jumping. The stage-authored fixes (drive
+        gains, fixture anchors, contact materials) are USD opinions and
+        survive the restart, so none of them need reapplying.
+        """
+        self.step_count = 0
+        self.clutch_active = False
+        self.holding_pose = True
+        self.calibration = None
+        self.raw_controller_origin = None
+        self.accepted_controller_position = None
+        self.accepted_controller_orientation = None
+        self.last_sent_gripper = None
+        self.last_raw_delta.fill(0.0)
+        self.last_base_delta.fill(0.0)
+        self.last_yaw_delta = 0.0
+        self.last_position_error.fill(0.0)
+        self.last_orientation_error.fill(0.0)
+        self.last_joint_delta.fill(0.0)
+        self.last_error.fill(0.0)
+        self._refresh()
+        self.target_position = self.current_position.copy()
+        self.target_orientation = self.current_orientation.copy()
+        self.origin_position = self.current_position.copy()
+        self.arm_target = self.measured_arm_position.copy()
+        # Stop returns the rail to its authored zero along with everything else,
+        # so re-seed the commanded slide from the measured DOF rather than
+        # snapping the carriage back to wherever it was before the restart.
+        self.rail_target = self.measured_rail_position
 
     def _disengage_and_hold(self) -> None:
         was_moving = not self.holding_pose
@@ -731,8 +1378,12 @@ class CartesianVRController:
         )
         if not tracked:
             # Loss of even one valid tracking snapshot opens the clutch. A
-            # later valid pose is always rebased before movement resumes.
+            # later valid pose is always rebased before movement resumes. The
+            # rail freezes too: a dropped snapshot must never be read as
+            # "thumbstick centred and therefore intentionally stopped", nor
+            # leave a previous deflection sliding the base autonomously.
             was_active = self.clutch_active
+            self._update_rail(0.0)
             self._disengage_and_hold()
             if was_active:
                 print("[rebot_vr] tracking lost/stale: motion clutch disengaged; holding pose", flush=True)
@@ -742,6 +1393,15 @@ class CartesianVRController:
         # disconnect must hold both the arm and the last gripper target rather
         # than interpreting missing controller inputs as trigger=0.
         self._update_gripper(snapshot.trigger)
+        # Base positioning, not EEF control -- deliberately ahead of and
+        # independent of the motion clutch, so the operator can reposition the
+        # carriage without first engaging the grip.
+        self._update_rail(snapshot.rail_axis)
+
+        # Re-express the controller in the root's own axes before any
+        # calibration or target math touches it; the inverted gantry mount makes
+        # this the difference between "controller up" meaning EEF up and EEF down.
+        controller_position, controller_orientation = self._controller_pose_in_root(snapshot)
 
         requested_active = update_clutch_state(
             self.clutch_active,
@@ -751,16 +1411,16 @@ class CartesianVRController:
         )
         if snapshot.reset_pressed:
             self.calibrate(
-                snapshot.position,
-                snapshot.orientation,
+                controller_position,
+                controller_orientation,
                 snapshot.raw_position,
             )
             print("[rebot_vr] left Y: target rebased to measured EEF", flush=True)
 
         if requested_active and not self.clutch_active:
             self.calibrate(
-                snapshot.position,
-                snapshot.orientation,
+                controller_position,
+                controller_orientation,
                 snapshot.raw_position,
             )
             self.clutch_active = True
@@ -781,7 +1441,7 @@ class CartesianVRController:
             self.last_error.fill(0.0)
             return self.arm_target, self.last_error.copy()
 
-        self.last_base_delta = snapshot.position - self.calibration.controller_position
+        self.last_base_delta = controller_position - self.calibration.controller_position
         if snapshot.raw_position is not None and self.raw_controller_origin is not None:
             self.last_raw_delta = snapshot.raw_position - self.raw_controller_origin
         else:
@@ -790,8 +1450,8 @@ class CartesianVRController:
         self.accepted_controller_position, self.accepted_controller_orientation = apply_pose_deadbands(
             self.accepted_controller_position,
             self.accepted_controller_orientation,
-            snapshot.position,
-            snapshot.orientation,
+            controller_position,
+            controller_orientation,
             translation_deadband=self.translation_deadband,
             rotation_deadband=self.rotation_deadband,
         )
@@ -837,12 +1497,18 @@ class CartesianVRController:
         self.last_joint_delta = (solved_joints - self.measured_arm_position).copy()
         self.arm_target = solved_joints
         if self.step_count == 1 or self.step_count % self.control_every == 0:
-            self.robot.set_dof_position_targets(self.arm_target, dof_indices=list(range(6)))
+            self.robot.set_dof_position_targets(self.arm_target, dof_indices=self.arm_dof_indices)
 
         return self.arm_target, error
 
 
-def _open_scene(scene_path: Path, *, bare: bool = False) -> object:
+def _open_scene(scene_path: Path, *, bare: bool = False) -> tuple[object, RailInfo | None]:
+    """Open the stage and, for the kitchen scene, build the overhead gantry.
+
+    Returns the stage plus the rail description, or ``None`` for ``--bare``:
+    that stage has no counter to hang a gantry over, and it is the documented
+    canonical VR path, so it keeps its original origin-mounted fixed base.
+    """
     if bare:
         from isaacsim.core.utils.stage import add_reference_to_stage
 
@@ -878,7 +1544,7 @@ def _open_scene(scene_path: Path, *, bare: bool = False) -> object:
             simulation_app.update()
         if not stage.GetPrimAtPath(ROBOT_ROOT).IsValid():
             raise RuntimeError(f"Bare B601 asset did not compose at {ROBOT_ROOT}")
-        return stage
+        return stage, None
     if not scene_path.is_file():
         raise FileNotFoundError(f"Kitchen scene does not exist: {scene_path}")
     context = omni.usd.get_context()
@@ -902,17 +1568,76 @@ def _open_scene(scene_path: Path, *, bare: bool = False) -> object:
     supplemental_dome = UsdLux.DomeLight.Define(stage, Sdf.Path("/World/KitchenVRSupplementalLight"))
     supplemental_dome.CreateIntensityAttr().Set(450.0)
     supplemental_dome.CreateColorAttr().Set(Gf.Vec3f(0.94, 0.96, 1.0))
+    rail = _mount_gantry_robot(stage)
     for _ in range(4):
         simulation_app.update()
-    return stage
+    return stage, rail
 
 
-def _configure_position_drives(stage: object) -> None:
-    for joint_name, (stiffness, damping) in POSITION_DRIVE_GAINS.items():
+def _use_gantry_paths(rail: RailInfo) -> None:
+    """Rebind the robot prim-path globals onto the derived gantry asset.
+
+    The derived asset has a different hierarchy from the authored one -- its
+    articulation root is a ``Geometry`` scope and ``base_link`` sits under a
+    ``rail_base`` root link -- so the paths the rest of this module reads have
+    to follow it. Globals rather than parameters purely to keep the change
+    local; ``--bare`` never calls this and keeps the authored paths.
+    """
+    global ROBOT_ROOT, ARTICULATION_ROOT, ARTICULATION_VIEW_PATH, GRIPPER_LINK_PATH
+    ROBOT_ROOT = rail.robot_root
+    ARTICULATION_ROOT = rail.base_link_path
+    ARTICULATION_VIEW_PATH = rail.articulation_path
+    GRIPPER_LINK_PATH = rail.gripper_link_path
+
+
+def _mount_gantry_robot(stage: object) -> RailInfo:
+    """Replace the counter-mounted B601 with the rail-mounted derived asset.
+
+    The authored robot is deactivated rather than deleted: it is a payload
+    belonging to the scene file, and deactivating leaves that file untouched
+    while removing the prim from composition (and therefore from physics)
+    entirely.
+
+    Everything here must land before World()/world.reset() creates the physics
+    tensor views.
+    """
+    config = OverhangConfig(
+        mount_z=ARGS.rail_mount_height,
+        travel=ARGS.rail_travel,
+        max_speed=ARGS.rail_speed,
+        deadzone=ARGS.rail_deadzone,
+    )
+    authored = stage.GetPrimAtPath(ROBOT_ROOT)
+    if not authored or not authored.IsValid():
+        raise RuntimeError(f"Authored B601 root is missing: {ROBOT_ROOT}")
+    authored.SetActive(False)
+    print(f"[rebot_vr] deactivated the counter-mounted B601 at {ROBOT_ROOT}", flush=True)
+
+    from isaacsim.core.utils.stage import add_reference_to_stage
+
+    usd_path = build_gantry_usd(GantryUrdfConfig(travel=config.travel))
+    add_reference_to_stage(usd_path=usd_path, prim_path=GANTRY_ROBOT_ROOT)
+    for _ in range(4):
+        simulation_app.update()
+
+    rail = build_gantry(stage, GANTRY_ROBOT_ROOT, config)
+    _use_gantry_paths(rail)
+    for _ in range(4):
+        simulation_app.update()
+    if not stage.GetPrimAtPath(ARTICULATION_ROOT).IsValid():
+        raise RuntimeError(f"Gantry B601 base link did not compose at {ARTICULATION_ROOT}")
+    return rail
+
+
+def _configure_position_drives(stage: object, rail: RailInfo | None = None) -> None:
+    gains = dict(POSITION_DRIVE_GAINS)
+    if rail is not None:
+        gains[rail.dof_name] = RAIL_DRIVE_GAINS
+    for joint_name, (stiffness, damping) in gains.items():
         prim = stage.GetPrimAtPath(f"{ROBOT_ROOT}/Physics/{joint_name}")
         if not prim or not prim.IsValid():
             raise RuntimeError(f"Missing B601 drive joint: {ROBOT_ROOT}/Physics/{joint_name}")
-        drive_type = "linear" if joint_name.startswith("gripper_") else "angular"
+        drive_type = "linear" if joint_name in LINEAR_DRIVE_JOINTS else "angular"
         drive = UsdPhysics.DriveAPI.Get(prim, drive_type)
         if not drive:
             drive = UsdPhysics.DriveAPI.Apply(prim, drive_type)
@@ -1135,6 +1860,201 @@ def _verify_fixture_stability(world: object, *, steps: int = 120, tolerance_m: f
     )
 
 
+def _rail_test_snapshot(stick_x: float) -> VRControllerSnapshot:
+    """Synthetic snapshot that only deflects the rail thumbstick.
+
+    ``squeeze`` stays 0 so the EEF motion clutch is never engaged -- the point
+    is to prove the rail is genuinely independent of it.
+    """
+    return VRControllerSnapshot(
+        raw_position=np.zeros(3, dtype=np.float64),
+        raw_orientation_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64),
+        position=np.zeros(3, dtype=np.float64),
+        orientation=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
+        rail_axis=float(stick_x),
+        pose_source="rail-test",
+    )
+
+
+def _drive_rail(
+    controller: CartesianVRController,
+    jacobian: PhysXArticulationJacobian,
+    world: World,
+    stick_x: float,
+    steps: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Hold the rail stick at ``stick_x`` and return the final base/EEF world positions."""
+    snapshot = _rail_test_snapshot(stick_x)
+    for _ in range(steps):
+        if not simulation_app.is_running():
+            raise RuntimeError("Isaac Sim stopped during the gantry rail check")
+        now = time.monotonic()
+        snapshot.last_valid_time = now
+        controller.step(snapshot, now)
+        world.step(render=False)
+    base_position = np.asarray(jacobian.base_prim.get_world_poses()[0].numpy()[0], dtype=np.float64)
+    ee_position = np.asarray(jacobian.ee_prim.get_world_poses()[0].numpy()[0], dtype=np.float64)
+    return base_position, ee_position
+
+
+def _verify_overhang_rail(
+    controller: CartesianVRController,
+    jacobian: PhysXArticulationJacobian,
+    world: World,
+    rail: RailInfo,
+    *,
+    steps: int = 240,
+    tolerance_m: float = 0.02,
+) -> None:
+    """Headless regression check for the inverted gantry mount and its slide.
+
+    Everything here is asserted from *measured* physics state rather than from
+    the absence of an exception: that the robot composed where the prismatic
+    joint expects it (no snap on the first step), that the base really travels
+    along the rail axis and only along it, that it stops at both travel limits,
+    and that the arm rides along with the carriage.
+    """
+    axis = rail.axis_index
+    other_axes = [index for index in range(3) if index != axis]
+
+    if controller.rail_dof_index is None:
+        raise RuntimeError("The gantry rail is not bound to an articulation DOF")
+
+    base_positions, base_orientations = jacobian.base_prim.get_world_poses()
+    start_position = np.asarray(base_positions.numpy()[0], dtype=np.float64)
+    start_orientation = quat_normalize(np.asarray(base_orientations.numpy()[0], dtype=np.float64))
+    mount_error = float(np.linalg.norm(start_position - np.asarray(rail.mount_position, dtype=np.float64)))
+    if mount_error > tolerance_m:
+        raise RuntimeError(
+            f"B601 base settled {mount_error:.4f} m from the authored gantry mount "
+            f"{rail.mount_position}: measured {tuple(np.round(start_position, 4))} "
+            "(the prismatic joint and the authored transform disagree)"
+        )
+    # The mount inverts the robot, so its own +Z must point along world -Z.
+    base_up_world = quaternion_to_rotation(start_orientation) @ np.array([0.0, 0.0, 1.0])
+    if base_up_world[2] > -0.99:
+        raise RuntimeError(
+            f"B601 is not hanging inverted: base +Z maps to world {tuple(np.round(base_up_world, 4))}"
+        )
+
+    forward_base, forward_ee = _drive_rail(controller, jacobian, world, 1.0, steps)
+    forward_travel = float(forward_base[axis] - start_position[axis])
+    if forward_travel <= 0.05:
+        raise RuntimeError(f"Rail did not slide along +{rail.axis}: travel={forward_travel:.4f} m")
+    off_axis_drift = float(max(abs(forward_base[index] - start_position[index]) for index in other_axes))
+    if off_axis_drift > tolerance_m:
+        raise RuntimeError(
+            f"Rail carriage drifted {off_axis_drift:.4f} m off the {rail.axis} axis: "
+            f"{tuple(np.round(forward_base, 4))}"
+        )
+    if forward_base[axis] > rail.upper + tolerance_m:
+        raise RuntimeError(
+            f"Rail overran its upper limit {rail.upper:+.3f} m: {forward_base[axis]:+.4f} m"
+        )
+
+    reverse_base, reverse_ee = _drive_rail(controller, jacobian, world, -1.0, 2 * steps)
+    if reverse_base[axis] >= forward_base[axis] - 0.05:
+        raise RuntimeError(
+            f"Rail did not slide back along -{rail.axis}: "
+            f"{forward_base[axis]:+.4f} -> {reverse_base[axis]:+.4f} m"
+        )
+    if reverse_base[axis] < rail.lower - tolerance_m:
+        raise RuntimeError(
+            f"Rail overran its lower limit {rail.lower:+.3f} m: {reverse_base[axis]:+.4f} m"
+        )
+
+    # The arm is bolted to the carriage, so the EEF must travel with it. This is
+    # what confirms the whole articulation rides the rail rather than the base
+    # sliding out from under a world-anchored arm.
+    carriage_travel = float(reverse_base[axis] - forward_base[axis])
+    ee_travel = float(reverse_ee[axis] - forward_ee[axis])
+    if abs(ee_travel - carriage_travel) > 0.05:
+        raise RuntimeError(
+            f"EEF did not ride the carriage: base moved {carriage_travel:+.4f} m "
+            f"but the EEF moved {ee_travel:+.4f} m"
+        )
+    print(
+        f"[rebot_vr] PASS: gantry rail check mount_error={mount_error:.4f} "
+        f"forward={forward_base[axis]:+.4f} reverse={reverse_base[axis]:+.4f} "
+        f"limits=[{rail.lower:+.2f}, {rail.upper:+.2f}] "
+        f"off_axis_drift={off_axis_drift:.4f} ee_ride_error={abs(ee_travel - carriage_travel):.4f}",
+        flush=True,
+    )
+
+
+def _verify_inverted_control_frame(
+    controller: CartesianVRController,
+    jacobian: PhysXArticulationJacobian,
+    world: World,
+    *,
+    steps: int = 120,
+) -> None:
+    """Raising the controller must raise the EEF, even on an inverted mount.
+
+    The bare stage's own directional regression asserts this in *base* Z, which
+    is unambiguous only while the base is upright. Inverted, base +Z is world
+    -Z, so this has to be checked in world terms -- it is the specific failure
+    ``vr_teleop_math.controller_pose_to_root`` exists to prevent.
+    """
+    synthetic = VRControllerSnapshot(
+        raw_position=np.zeros(3, dtype=np.float64),
+        raw_orientation_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64),
+        position=np.zeros(3, dtype=np.float64),
+        orientation=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
+        squeeze=1.0,
+        pose_source="inverted-frame-test",
+    )
+    synthetic.last_valid_time = time.monotonic()
+    controller.step(synthetic, synthetic.last_valid_time)
+    start_ee_z = float(jacobian.ee_prim.get_world_poses()[0].numpy()[0][2])
+
+    # +1 cm along world up, expressed in the pre-root-conversion controller
+    # frame that openxr_pose_to_base produces.
+    synthetic.position = np.array([0.0, 0.0, 0.01], dtype=np.float64)
+    for _ in range(steps):
+        if not simulation_app.is_running():
+            raise RuntimeError("Isaac Sim stopped during the inverted control-frame check")
+        now = time.monotonic()
+        synthetic.last_valid_time = now
+        controller.step(synthetic, now)
+        world.step(render=False)
+    world_z_delta = float(jacobian.ee_prim.get_world_poses()[0].numpy()[0][2]) - start_ee_z
+    if world_z_delta <= 1e-4:
+        raise RuntimeError(
+            "Commanding the controller upward moved the EEF the wrong way on the inverted "
+            f"mount: world_z_delta={world_z_delta:.3e}"
+        )
+
+    # Hold the SAME target and confirm the arm stays put. This is the
+    # regression guard for the solver's joint-limit clamp: before that fix the
+    # running pose estimate advanced by motion a saturated joint never made, so
+    # the arm kept re-solving against a pose it was not in and walked itself
+    # down onto the countertop with the operator touching nothing. Measured 0.0
+    # mm of drift after the fix, ~170 mm of collapse before it.
+    settled = np.asarray(jacobian.ee_prim.get_world_poses()[0].numpy()[0], dtype=np.float64)
+    for _ in range(steps * 3):
+        if not simulation_app.is_running():
+            raise RuntimeError("Isaac Sim stopped during the static-target drift check")
+        now = time.monotonic()
+        synthetic.last_valid_time = now
+        controller.step(synthetic, now)
+        world.step(render=False)
+    drift = float(
+        np.linalg.norm(
+            np.asarray(jacobian.ee_prim.get_world_poses()[0].numpy()[0], dtype=np.float64) - settled
+        )
+    )
+    if drift > 0.005:
+        raise RuntimeError(
+            f"EEF drifted {drift * 1000:.1f} mm while the commanded target was unchanged"
+        )
+    print(
+        f"[rebot_vr] PASS: inverted control-frame check world_z_delta={world_z_delta:.3e} "
+        f"static_target_drift={drift * 1000:.2f} mm",
+        flush=True,
+    )
+
+
 def _validate_args() -> None:
     if ARGS.render_every < 1 or ARGS.control_every < 1 or ARGS.refresh_every < 1:
         raise ValueError("--render-every, --control-every, and --refresh-every must be at least 1")
@@ -1160,6 +2080,39 @@ def _validate_args() -> None:
         raise ValueError("--no-render is only valid for the headless smoke check; live XR must render frames")
     if ARGS.grasp_test and ARGS.bare:
         raise ValueError("--grasp-test requires the kitchen scene (remove --bare)")
+    if ARGS.keyboard and ARGS.gamepad:
+        raise ValueError("--keyboard and --gamepad both drive the same controller; pick one")
+    if ARGS.gamepad:
+        if ARGS.no_render:
+            raise ValueError("--gamepad needs a visible window; drop --no-render")
+        if ARGS.gamepad_speed <= 0.0 or ARGS.gamepad_yaw_speed <= 0.0:
+            raise ValueError("--gamepad-speed and --gamepad-yaw-speed must be positive")
+        if not 0.0 <= ARGS.gamepad_deadzone < 1.0:
+            raise ValueError("--gamepad-deadzone must be in [0, 1)")
+    if ARGS.keyboard:
+        if ARGS.cloudxr:
+            raise ValueError(
+                "--keyboard is the no-headset path; drop --cloudxr (or drop --keyboard to stream to the Quest)"
+            )
+        if ARGS.no_render:
+            raise ValueError("--keyboard needs a visible window; drop --no-render")
+        if ARGS.keyboard_speed <= 0.0 or ARGS.keyboard_yaw_speed <= 0.0:
+            raise ValueError("--keyboard-speed and --keyboard-yaw-speed must be positive")
+    if not ARGS.bare:
+        if ARGS.refresh_every > 1:
+            # The root-frame EEF pose and Jacobian are both derived from the
+            # base pose read inside jacobian.evaluate(). On a fixed base a stale
+            # read is harmless; on the sliding gantry it is real tracking error
+            # for every skipped step.
+            raise ValueError("--refresh-every must be 1 on the gantry: a stale base pose mistracks a moving rail")
+        # Surfaces a bad --rail-* combination now, with the same message the
+        # gantry itself would raise, instead of part-way through opening the scene.
+        OverhangConfig(
+            mount_z=ARGS.rail_mount_height,
+            travel=ARGS.rail_travel,
+            max_speed=ARGS.rail_speed,
+            deadzone=ARGS.rail_deadzone,
+        )
 
 
 def _configure_xr_view(
@@ -1757,6 +2710,152 @@ def _run_grasp_test(controller: CartesianVRController, world: object, robot: Art
         world.step(render=False)
 
 
+def _run_teleop_loop(
+    world: World,
+    controller: CartesianVRController,
+    snapshot: VRControllerSnapshot,
+    rail: RailInfo | None,
+    *,
+    render: bool,
+    driver: KeyboardTeleopDriver | None,
+) -> None:
+    """The live teleoperation loop, shared by the XR and keyboard sessions.
+
+    Both sessions differ only in where the snapshot comes from: OpenXR fills it
+    asynchronously through TeleopManager's observer, while ``driver`` polls it
+    synchronously here. Everything else -- timeline Stop/Play recovery, render
+    cadence, diagnostics -- is identical, and the Stop/Play handling in
+    particular is subtle enough that a second copy would drift out of sync.
+    """
+    last_time = time.monotonic()
+    physics_step = 0
+    last_debug = 0.0
+    # The timeline's Stop button tears down the physics tensor views, so
+    # articulation reads/writes must halt the moment it is pressed -- but the
+    # session itself stays open, keeping the XR stream and the Kit window alive
+    # so Play can resume teleoperation instead of forcing a relaunch.
+    timeline_playing = True
+    resume_hint = "teleop resumes with the sticks" if ARGS.gamepad else (
+        "press ` to re-engage" if driver is not None else "squeeze the right grip to re-engage"
+    )
+    while simulation_app.is_running():
+        if not world.is_playing():
+            if timeline_playing:
+                timeline_playing = False
+                print(
+                    "[rebot_vr] timeline stopped; teleoperation paused (press Play to resume)",
+                    flush=True,
+                )
+            simulation_app.update()
+            continue
+        if not timeline_playing:
+            # Stop resets the stage, so re-initialize physics and re-read the
+            # arm before commanding anything at all.
+            world.reset()
+            controller.resume_after_timeline_restart()
+            snapshot.last_valid_time = None
+            if driver is not None:
+                driver.resume_after_timeline_restart()
+            timeline_playing = True
+            last_time = time.monotonic()
+            print(
+                f"[rebot_vr] timeline resumed; holding the measured pose -- {resume_hint}",
+                flush=True,
+            )
+        now = time.monotonic()
+        controller.dt = min(float(world.get_physics_dt()), max(0.0, now - last_time))
+        last_time = now
+        if driver is not None:
+            driver.poll(controller.dt)
+        controller.step(snapshot, now)
+        physics_step += 1
+        should_render = render and physics_step % ARGS.render_every == 0
+        world.step(render=should_render)
+        if not should_render:
+            # Physics-only World.step does not dispatch Kit's global update
+            # event, so keep OpenXR snapshots (and keyboard input) flowing when
+            # a reduced render cadence is requested. The default cadence renders
+            # once per step and does not take this extra path.
+            simulation_app.update()
+        if ARGS.debug_input and now - last_debug >= 1.0:
+            last_debug = now
+            fresh = tracking_is_fresh(snapshot.last_valid_time, now, ARGS.stale_timeout)
+            rail_debug = (
+                ""
+                if rail is None
+                else (
+                    f"rail_stick={snapshot.rail_axis:+.2f} "
+                    f"rail_target={controller.rail_target:+.3f} "
+                    f"rail_measured={controller.measured_rail_position:+.3f} "
+                )
+            )
+            print(
+                f"[rebot_vr] tracked={fresh} squeeze={snapshot.squeeze:.2f} "
+                f"{rail_debug}"
+                f"clutch={controller.clutch_active} trigger={snapshot.trigger:.2f} "
+                f"source={snapshot.pose_source} raw_oxr_delta="
+                f"{np.array2string(controller.last_raw_delta, precision=3)} base_delta="
+                f"{np.array2string(controller.last_base_delta, precision=3)} "
+                f"raw_orient_xyzw={np.array2string(snapshot.raw_orientation_xyzw, precision=4) if snapshot.raw_orientation_xyzw is not None else None} "
+                f"rot_delta_deg={np.degrees(controller.last_yaw_delta):+.1f} "
+                f"target_b={np.array2string(controller.target_position, precision=3)} "
+                f"pos_err_b={np.array2string(controller.last_position_error, precision=3)} "
+                f"rot_err_b={np.array2string(controller.last_orientation_error, precision=3)} "
+                f"min_sv={controller.min_singular_value:.3e} "
+                f"gripper={controller.gripper_target:.3f} "
+                f"ik_err={np.linalg.norm(controller.last_error):.3e}",
+                flush=True,
+            )
+
+
+def _run_desktop_session(
+    world: World,
+    controller: CartesianVRController,
+    snapshot: VRControllerSnapshot,
+    rail: RailInfo | None,
+    *,
+    render: bool,
+) -> None:
+    """Drive the scene from this machine's gamepad or keyboard, in a Kit window."""
+    from isaacsim.core.utils.viewports import set_camera_view
+
+    # The XR eye/look-at defaults are already aimed at the robot for whichever
+    # scene is loaded, so they double as the desktop camera framing.
+    set_camera_view(
+        eye=[float(value) for value in ARGS.xr_eye_position],
+        target=[float(value) for value in ARGS.xr_look_at],
+        camera_prim_path="/OmniverseKit_Persp",
+    )
+    if ARGS.gamepad:
+        driver = GamepadTeleopDriver(
+            snapshot,
+            linear_speed=ARGS.gamepad_speed,
+            yaw_speed=np.deg2rad(ARGS.gamepad_yaw_speed),
+            deadzone=ARGS.gamepad_deadzone,
+            workspace_radius=ARGS.workspace_radius,
+            debug_input=ARGS.debug_input,
+        )
+        ready = "gamepad session ready; push the left stick to move the gripper"
+        banner = GamepadTeleopDriver.mapping_banner(has_rail=rail is not None)
+    else:
+        driver = KeyboardTeleopDriver(
+            snapshot,
+            linear_speed=ARGS.keyboard_speed,
+            yaw_speed=np.deg2rad(ARGS.keyboard_yaw_speed),
+            workspace_radius=ARGS.workspace_radius,
+        )
+        ready = "keyboard session ready; click the viewport, then press ` (backtick) to engage"
+        banner = KeyboardTeleopDriver.mapping_banner(has_rail=rail is not None)
+    print(banner, flush=True)
+    print(f"[rebot_vr] {ready}", flush=True)
+    try:
+        _run_teleop_loop(world, controller, snapshot, rail, render=render, driver=driver)
+    finally:
+        close = getattr(driver, "close", None)
+        if close is not None:
+            close()
+
+
 def main() -> None:
     manager: TeleopManager | None = None
     controller_observer = None
@@ -1768,8 +2867,8 @@ def main() -> None:
 
         if not SimulationManager.switch_physics_engine("physx", verbose=True):
             raise RuntimeError("Could not switch Isaac Sim to PhysX")
-        stage = _open_scene(ARGS.scene, bare=ARGS.bare)
-        _configure_position_drives(stage)
+        stage, rail = _open_scene(ARGS.scene, bare=ARGS.bare)
+        _configure_position_drives(stage, rail)
         if not ARGS.bare:
             _fix_counter_collision_offsets(stage)
             _configure_contact_materials(stage)
@@ -1779,7 +2878,7 @@ def main() -> None:
         print(f"[rebot_vr] validated B601 root {ROBOT_ROOT}", flush=True)
 
         world = World()
-        robot = Articulation(ARTICULATION_ROOT)
+        robot = Articulation(ARTICULATION_VIEW_PATH)
         # Register the articulation, root, and EEF tensor views before reset;
         # adding a new view after PhysX tensor initialization invalidates the
         # existing simulation view in Isaac Sim 6.
@@ -1804,6 +2903,9 @@ def main() -> None:
             translation_deadband=ARGS.translation_deadband,
             rotation_deadband=np.deg2rad(ARGS.rotation_deadband_deg),
             full_orientation=ARGS.full_orientation,
+            rail=rail,
+            rail_speed=ARGS.rail_speed,
+            rail_deadzone=ARGS.rail_deadzone,
         )
         scene_label = "bare B601" if ARGS.bare else "kitchen"
         orientation_label = "full roll+pitch+yaw" if ARGS.full_orientation else "yaw-only"
@@ -1817,6 +2919,7 @@ def main() -> None:
             f"[rebot_vr] PhysX Jacobian shape: {initial_jacobian.shape}; "
             f"gripper_link_index={jacobian.ee_link_index} "
             f"fixed_base={jacobian.fixed_base} arm_column_start={jacobian.arm_column_start} "
+            f"arm_dof_indices={jacobian.arm_dof_indices} dof_names={jacobian.dof_names} "
             f"min_sv={jacobian.last_min_singular_value:.3e}",
             flush=True,
         )
@@ -1895,6 +2998,9 @@ def main() -> None:
                 )
             if not ARGS.bare:
                 _verify_fixture_stability(world)
+                if rail is not None:
+                    _verify_overhang_rail(controller, jacobian, world, rail)
+                    _verify_inverted_control_frame(controller, jacobian, world)
             print(
                 "[rebot_vr] PASS: headless scene/PhysX-Jacobian/IK check complete; "
                 f"fixed_hold_target_delta={hold_target_delta:.3e} "
@@ -1909,6 +3015,12 @@ def main() -> None:
             if ARGS.grasp_test:
                 _run_grasp_test(controller, world, robot)
                 print("[rebot_vr] PASS: grasp test (bowl + onion)", flush=True)
+            return
+
+        if DESKTOP_MODE:
+            # Returns before any XR/CloudXR setup: the desktop modes are
+            # ordinary sessions and must not need a headset or runtime present.
+            _run_desktop_session(world, controller, snapshot, rail, render=render)
             return
 
         _start_stereo_xr()
@@ -1927,9 +3039,11 @@ def main() -> None:
         print(f"[rebot_vr] OpenXR: {connect_message}", flush=True)
         _configure_xr_view(manager, head_snapshot, world, render=render)
 
+        rail_mapping = "" if rail is None else ", left stick X=slide along the gantry rail"
         print(
             f"[rebot_vr] Quest mapping: right grip pose=base XYZ+{orientation_label} EEF, "
-            "hold right grip button=motion clutch, right trigger=gripper, left Y=rebase target",
+            f"hold right grip button=motion clutch, right trigger=gripper, left Y=rebase target"
+            f"{rail_mapping}",
             flush=True,
         )
         calibration_deadline = time.monotonic() + ARGS.calibration_timeout
@@ -1959,42 +3073,7 @@ def main() -> None:
             # move the right controller into the calibration pose.
             world.step(render=render)
 
-        last_time = time.monotonic()
-        physics_step = 0
-        last_debug = 0.0
-        while simulation_app.is_running() and world.is_playing():
-            now = time.monotonic()
-            controller.dt = min(float(world.get_physics_dt()), max(0.0, now - last_time))
-            last_time = now
-            controller.step(snapshot, now)
-            physics_step += 1
-            should_render = render and physics_step % ARGS.render_every == 0
-            world.step(render=should_render)
-            if not should_render:
-                # Physics-only World.step does not dispatch Kit's global
-                # update event, so keep OpenXR snapshots flowing when a
-                # reduced render cadence is requested.  The default cadence
-                # renders once per step and does not take this extra path.
-                simulation_app.update()
-            if ARGS.debug_input and now - last_debug >= 1.0:
-                last_debug = now
-                fresh = tracking_is_fresh(snapshot.last_valid_time, now, ARGS.stale_timeout)
-                print(
-                    f"[rebot_vr] tracked={fresh} squeeze={snapshot.squeeze:.2f} "
-                    f"clutch={controller.clutch_active} trigger={snapshot.trigger:.2f} "
-                    f"source={snapshot.pose_source} raw_oxr_delta="
-                    f"{np.array2string(controller.last_raw_delta, precision=3)} base_delta="
-                    f"{np.array2string(controller.last_base_delta, precision=3)} "
-                    f"raw_orient_xyzw={np.array2string(snapshot.raw_orientation_xyzw, precision=4) if snapshot.raw_orientation_xyzw is not None else None} "
-                    f"rot_delta_deg={np.degrees(controller.last_yaw_delta):+.1f} "
-                    f"target_b={np.array2string(controller.target_position, precision=3)} "
-                    f"pos_err_b={np.array2string(controller.last_position_error, precision=3)} "
-                    f"rot_err_b={np.array2string(controller.last_orientation_error, precision=3)} "
-                    f"min_sv={controller.min_singular_value:.3e} "
-                    f"gripper={controller.gripper_target:.3f} "
-                    f"ik_err={np.linalg.norm(controller.last_error):.3e}",
-                    flush=True,
-                )
+        _run_teleop_loop(world, controller, snapshot, rail, render=render, driver=None)
     except Exception as exc:
         print(f"[rebot_vr] ERROR: {exc}", flush=True)
         raise
