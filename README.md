@@ -159,10 +159,17 @@ clutch/gripper/rail — a USB/Xbox-style controller instead of the headset:
 | left stick U/D | base `+X`/`-X` (forward / back) |
 | left stick L/R | base `+Y`/`-Y` |
 | `LT` / `RT` | base `-Z`/`+Z` (down / up) |
-| right stick L/R | wrist yaw |
+| right stick L/R | wrist **yaw** |
+| right stick U/D | wrist **pitch** |
+| D-pad L/R | wrist **roll** |
 | `LB` / `RB` | slide along the gantry rail |
 | `A` / `B` | gripper close / open |
 | `START` | rebase the target to the measured EEF |
+
+The gamepad tracks **full roll+pitch+yaw** by default. Yaw-only is the right
+default for a headset — it stops an unintended wrist tilt coupling into arm
+motion — but a stick axis is never unintended, and a gantry tool that cannot
+angle itself at the work is close to useless. `--gamepad-yaw-only` restores it.
 
 The layout matches [`scripts/rebot_gamepad_teleop.py`](scripts/rebot_gamepad_teleop.py),
 and both entrypoints now share one `GamepadInput` adapter
@@ -226,8 +233,7 @@ In the kitchen scene the B601 no longer sits on the countertop. It hangs
 **inverted** from an aluminium-profile gantry — two uprights behind the counter
 at `x=-0.45`, cantilever brackets reaching over it, and a rail beam along the
 counter's long axis (world Y) — and slides along that beam under left-stick
-control. Mounting plane defaults to `z=1.28` (0.35 m above the 0.927 m
-countertop) with ±1.25 m of travel; tune with `--rail-mount-height`,
+control. Mounting plane defaults to `z=1.47` with ±1.25 m of travel; tune with `--rail-mount-height`,
 `--rail-travel`, `--rail-speed`, `--rail-deadzone`.
 
 This fixes the reach problem recorded below: the arm cannot descend to
@@ -235,6 +241,30 @@ countertop height within ~0.29 m of its own base, which made the onion
 unreachable. Approaching from above removes that dead zone, and the rail
 extends the workspace across the counter's whole 3.02 m length instead of the
 ~0.45 m reachable from one fixed base.
+
+### Reachability and why the rail sits at 1.47 m
+
+Exact forward kinematics over 609k sampled configurations of the derived URDF
+(`joint1` is axisymmetric, and `joint6` rotates about the axis the tool sits on,
+so neither moves the tool) gives:
+
+- **max radial reach 0.793 m**
+- **max hang 0.912 m below the mount**, or 0.368 m above it
+
+Both are far larger than the ~0.51 m the link offsets suggest, so reachability
+was never the constraint — conditioning is. Sweeping mount height against the
+0.9271 m countertop:
+
+| `mount_z` | drop | configs reaching `r<=0.40` | median `min_sv` |
+|---|---|---|---|
+| 1.287 | 0.36 | 44% | 0.131 |
+| 1.407 | 0.48 | 52% | 0.158 |
+| **1.467** | **0.54** | **57%** | **0.165** |
+| 1.567 | 0.64 | 79% | 0.148 |
+
+1.47 m puts the counter at 60% of maximum drop: past the folded-in crowding of a
+low mount, well short of the fully-extended singular edge, at peak
+manipulability over the counter's half-width.
 
 **The rail is a real articulation DOF, and getting it there required a derived
 asset.** `scripts/gantry_robot.py` fetches the pinned upstream URDF, inserts a

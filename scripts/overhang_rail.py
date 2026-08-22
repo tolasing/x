@@ -60,19 +60,31 @@ _AXIS_INDEX = {"X": 0, "Y": 1, "Z": 2}
 class OverhangConfig:
     """Gantry geometry and rail tuning, all in metres.
 
-    ``mount_z`` is the only value with a real design tradeoff in it. The arm
-    reaches ~0.51 m (link3 offset 0.264 + link4 offset 0.243, from the asset's
-    own ``payloads/Physics/physics.usda``), so 1.28 m leaves 0.353 m of vertical
-    drop to the countertop and a lateral working cone of roughly 0.37 m radius
-    directly beneath the carriage. That is a *calculated* starting point, not a
-    measured one -- confirm it by sweeping IK targets across the countertop, the
-    way ``MIN_REACH_RADIUS_M`` was originally established.
+    ``mount_z`` is set from a measured reachability sweep, not from link
+    lengths. Exact forward kinematics over 609k sampled configurations of the
+    derived URDF (joint1 is axisymmetric and joint6 rotates about the axis the
+    tool sits on, so neither moves the tool) gives a maximum radial reach of
+    **0.793 m** and a maximum hang of **0.912 m** below the mount -- both far
+    larger than the ~0.51 m the link offsets suggest.
+
+    Reachability therefore never constrained this; conditioning does. Sweeping
+    the mount height against the countertop at z=0.9271:
+
+        mount_z   drop   configs reaching r<=0.40   median min_sv
+        1.287     0.36            44%                  0.131
+        1.407     0.48            52%                  0.158
+        1.467     0.54            57%                  0.165  <- peak
+        1.567     0.64            79%                  0.148
+
+    1.47 m puts the counter at 60% of the maximum drop: past the folded-in
+    crowding of a low mount, well short of the fully-extended singular edge, and
+    at peak manipulability over the counter's half-width.
 
     The rail runs along world Y because that is the counter's long axis: it
     spans 3.02 m in Y against only 0.68 m of depth in X.
     """
 
-    mount_z: float = 1.28
+    mount_z: float = 1.47
     rail_x: float = 0.0
     travel: float = 1.25
     post_x: float = -0.45

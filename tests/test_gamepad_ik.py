@@ -32,6 +32,7 @@ from vr_teleop_math import (  # noqa: E402
     gripper_from_trigger,
     integrate_rail_target,
     integrate_virtual_hand,
+    integrate_virtual_wrist,
     make_calibration,
     openxr_pose_to_base,
     parse_export_env,
@@ -654,37 +655,36 @@ def test_overhang_config_rejects_geometry_that_would_not_physically_work():
         OverhangConfig(max_speed=0.0)
 
 
-def _hand(position=(0.0, 0.0, 0.0), yaw=0.0, **kwargs):
-    defaults = {
-        "linear_axes": np.zeros(3),
-        "yaw_axis": 0.0,
-        "dt": 0.1,
-        "linear_speed": 1.0,
-        "yaw_speed": 1.0,
-        "workspace_radius": 0.45,
-    }
+def _hand(position=(0.0, 0.0, 0.0), **kwargs):
+    defaults = {"linear_axes": np.zeros(3), "dt": 0.1, "linear_speed": 1.0, "workspace_radius": 0.45}
     defaults.update(kwargs)
-    return integrate_virtual_hand(np.asarray(position, dtype=float), yaw, **defaults)
+    return integrate_virtual_hand(np.asarray(position, dtype=float), **defaults)
+
+
+def _wrist(rpy=(0.0, 0.0, 0.0), **kwargs):
+    defaults = {"angular_axes": np.zeros(3), "dt": 0.1, "angular_speed": 1.0}
+    defaults.update(kwargs)
+    return integrate_virtual_wrist(np.asarray(rpy, dtype=float), **defaults)
 
 
 def test_virtual_hand_integrates_held_axes_along_documented_base_axes():
     # W/S is base X, A/D is base Y, R/F is base Z -- the same axes the OpenXR
     # path produces, so the keyboard driver needs no separate frame handling.
-    forward, _ = _hand(linear_axes=[1.0, 0.0, 0.0])
-    left, _ = _hand(linear_axes=[0.0, 1.0, 0.0])
-    up, _ = _hand(linear_axes=[0.0, 0.0, 1.0])
+    forward = _hand(linear_axes=[1.0, 0.0, 0.0])
+    left = _hand(linear_axes=[0.0, 1.0, 0.0])
+    up = _hand(linear_axes=[0.0, 0.0, 1.0])
     assert np.allclose(forward, [0.1, 0.0, 0.0])
     assert np.allclose(left, [0.0, 0.1, 0.0])
     assert np.allclose(up, [0.0, 0.0, 0.1])
     # Opposed keys held together cancel rather than fighting.
-    both, _ = _hand(linear_axes=[1.0 - 1.0, 0.0, 0.0])
+    both = _hand(linear_axes=[1.0 - 1.0, 0.0, 0.0])
     assert np.allclose(both, np.zeros(3))
 
 
 def test_virtual_hand_holds_position_when_no_key_is_held():
     held = np.array([0.2, -0.1, 0.05])
     for _ in range(50):
-        held, _ = _hand(position=held)
+        held = _hand(position=held)
     assert np.allclose(held, [0.2, -0.1, 0.05])
 
 
@@ -694,22 +694,32 @@ def test_virtual_hand_clamps_to_the_workspace_radius_without_winding_up():
     # invisible slack before the arm moves again.
     position = np.zeros(3)
     for _ in range(200):
-        position, _ = _hand(position=position, linear_axes=[1.0, 0.0, 0.0], workspace_radius=0.45)
+        position = _hand(position=position, linear_axes=[1.0, 0.0, 0.0], workspace_radius=0.45)
     assert np.isclose(position[0], 0.45)
     # One step back off the limit must move immediately, not after a delay.
-    backed_off, _ = _hand(position=position, linear_axes=[-1.0, 0.0, 0.0], workspace_radius=0.45)
+    backed_off = _hand(position=position, linear_axes=[-1.0, 0.0, 0.0], workspace_radius=0.45)
     assert np.isclose(backed_off[0], 0.35)
 
 
-def test_virtual_hand_yaw_accumulates_without_wrapping():
-    # Yaw is consumed as a delta from the calibrated pose, so it must stay
+def test_virtual_wrist_accumulates_without_wrapping():
+    # Angles are consumed as a delta from the calibrated pose, so they must stay
     # continuous rather than wrapping into [-pi, pi].
-    yaw = 0.0
+    rpy = np.zeros(3)
     for _ in range(100):
-        _, yaw = _hand(yaw=yaw, yaw_axis=1.0, dt=0.1, yaw_speed=1.0)
-    assert np.isclose(yaw, 10.0)
-    _, reversed_yaw = _hand(yaw=yaw, yaw_axis=-1.0, dt=0.1, yaw_speed=1.0)
-    assert np.isclose(reversed_yaw, 9.9)
+        rpy = _wrist(rpy=rpy, angular_axes=[0.0, 0.0, 1.0], dt=0.1, angular_speed=1.0)
+    assert np.isclose(rpy[2], 10.0)
+    assert np.allclose(rpy[:2], 0.0)
+    assert np.isclose(_wrist(rpy=rpy, angular_axes=[0.0, 0.0, -1.0])[2], 9.9)
+
+
+def test_virtual_wrist_drives_all_three_axes_independently():
+    # The gamepad needs roll and pitch as well as yaw: a gantry tool that cannot
+    # angle itself at the work is most of what "cannot control the EEF" meant.
+    roll = _wrist(angular_axes=[1.0, 0.0, 0.0])
+    pitch = _wrist(angular_axes=[0.0, 1.0, 0.0])
+    assert np.allclose(roll, [0.1, 0.0, 0.0])
+    assert np.allclose(pitch, [0.0, 0.1, 0.0])
+    assert np.allclose(_wrist(rpy=[0.3, -0.2, 0.5]), [0.3, -0.2, 0.5])
 
 
 def test_virtual_hand_rejects_invalid_inputs():
@@ -721,6 +731,8 @@ def test_virtual_hand_rejects_invalid_inputs():
         _hand(workspace_radius=0.0)
     with pytest.raises(ValueError, match="shape"):
         _hand(position=(0.0, 0.0))
+    with pytest.raises(ValueError, match="must be positive"):
+        _wrist(angular_speed=0.0)
 
 
 def test_gamepad_axes_match_the_existing_script_layout():
@@ -740,9 +752,19 @@ def test_gamepad_axes_match_the_existing_script_layout():
     down, _ = gamepad_virtual_hand_axes(GamepadCommand(left_trigger=1.0))
     assert np.allclose(down, [0.0, 0.0, -1.0])
     _, yaw = gamepad_virtual_hand_axes(GamepadCommand(right_right=1.0))
-    assert np.isclose(yaw, 1.0)
+    assert np.isclose(yaw[2], 1.0)
     _, yaw_back = gamepad_virtual_hand_axes(GamepadCommand(right_left=1.0))
-    assert np.isclose(yaw_back, -1.0)
+    assert np.isclose(yaw_back[2], -1.0)
+
+
+def test_gamepad_maps_all_three_rotation_axes():
+    # Right stick alone cannot cover a 3-DOF wrist, so roll goes to the D-pad.
+    _, pitch = gamepad_virtual_hand_axes(GamepadCommand(right_down=1.0))
+    _, roll = gamepad_virtual_hand_axes(GamepadCommand(dpad_right=1.0))
+    assert np.allclose(pitch, [0.0, 1.0, 0.0])
+    assert np.allclose(roll, [1.0, 0.0, 0.0])
+    _, none = gamepad_virtual_hand_axes(GamepadCommand())
+    assert np.allclose(none, np.zeros(3))
 
 
 def test_gamepad_axes_apply_the_deadzone_and_cancel_opposed_inputs():
@@ -756,14 +778,13 @@ def test_gamepad_axes_apply_the_deadzone_and_cancel_opposed_inputs():
 
 def test_gamepad_centred_sticks_hold_the_virtual_hand_still():
     # This is what makes "release to hold pose" work without a clutch button.
-    linear_axes, yaw_axis = gamepad_virtual_hand_axes(GamepadCommand())
+    linear_axes, angular_axes = gamepad_virtual_hand_axes(GamepadCommand())
     assert np.allclose(linear_axes, np.zeros(3))
-    assert yaw_axis == 0.0
+    assert np.allclose(angular_axes, np.zeros(3))
     held = np.array([0.1, -0.2, 0.05])
     for _ in range(50):
-        held, _ = integrate_virtual_hand(
-            held, 0.0, linear_axes=linear_axes, yaw_axis=yaw_axis,
-            dt=0.016, linear_speed=0.25, yaw_speed=1.0, workspace_radius=0.45,
+        held = integrate_virtual_hand(
+            held, linear_axes=linear_axes, dt=0.016, linear_speed=0.25, workspace_radius=0.45,
         )
     assert np.allclose(held, [0.1, -0.2, 0.05])
 

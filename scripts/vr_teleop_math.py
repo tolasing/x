@@ -557,35 +557,29 @@ def integrate_rail_target(
 
 def integrate_virtual_hand(
     position: np.ndarray,
-    yaw: float,
     *,
     linear_axes: np.ndarray,
-    yaw_axis: float,
     dt: float,
     linear_speed: float,
-    yaw_speed: float,
     workspace_radius: float,
-) -> tuple[np.ndarray, float]:
-    """Advance a keyboard-driven stand-in for a tracked controller pose.
+) -> np.ndarray:
+    """Advance a desktop-driven stand-in for a tracked controller position.
 
-    Keyboard mode fills the same ``VRControllerSnapshot`` the OpenXR path does,
-    so it needs an absolute hand pose rather than a velocity: held keys
-    integrate into one here, and the controller takes its delta from that
+    Keyboard and gamepad modes fill the same ``VRControllerSnapshot`` the OpenXR
+    path does, so they need an absolute hand pose rather than a velocity: held
+    inputs integrate into one here, and the controller takes its delta from that
     exactly as it does from a real grip pose.
 
-    ``position`` is clamped per axis to ``workspace_radius`` -- the same bound
+    Clamped per axis to ``workspace_radius`` -- the same bound
     ``target_from_controller`` applies to the resulting delta. Without clamping
     here the hand keeps integrating past a limit the target cannot follow, and
     the operator then has to unwind that invisible slack before the arm responds
     again.
-
-    Yaw is deliberately not wrapped: it is consumed as a rotation *delta* from
-    the calibrated pose, so a continuous value keeps that delta monotonic.
     """
     if dt < 0.0:
         raise ValueError("dt cannot be negative")
-    if linear_speed <= 0.0 or yaw_speed <= 0.0:
-        raise ValueError("linear_speed and yaw_speed must be positive")
+    if linear_speed <= 0.0:
+        raise ValueError("linear_speed must be positive")
     if workspace_radius <= 0.0:
         raise ValueError("workspace_radius must be positive")
     position = np.asarray(position, dtype=np.float64)
@@ -594,24 +588,54 @@ def integrate_virtual_hand(
         raise ValueError("Virtual hand position and axes must both have shape (3,)")
     if not np.isfinite(position).all() or not np.isfinite(linear_axes).all():
         raise ValueError("Virtual hand position and axes must be finite")
-
     moved = position + np.clip(linear_axes, -1.0, 1.0) * float(linear_speed) * float(dt)
-    clamped = np.clip(moved, -float(workspace_radius), float(workspace_radius))
-    turned = float(yaw) + float(np.clip(yaw_axis, -1.0, 1.0)) * float(yaw_speed) * float(dt)
-    return clamped, turned
+    return np.clip(moved, -float(workspace_radius), float(workspace_radius))
 
 
-def gamepad_virtual_hand_axes(command: object, *, deadzone: float = 0.18) -> tuple[np.ndarray, float]:
-    """Map a GamepadCommand onto virtual-hand axes for ``integrate_virtual_hand``.
+def integrate_virtual_wrist(
+    rpy: np.ndarray,
+    *,
+    angular_axes: np.ndarray,
+    dt: float,
+    angular_speed: float,
+) -> np.ndarray:
+    """Advance a desktop-driven stand-in for tracked wrist roll/pitch/yaw.
 
-    Matches ``scripts/rebot_gamepad_teleop.py``'s established layout so the two
-    entrypoints feel the same in the hand: left stick is base X/Y, the triggers
-    are base Z, and the right stick's horizontal axis is wrist yaw.
+    Separate from the position integrator because the two carry independent
+    speeds, and because only the gamepad drives all three axes -- the keyboard
+    has yaw alone.
 
-    Deliberately not ``GamepadCommand.twist()``. That returns a full six-vector
-    velocity twist including roll and pitch, which this path does not track (it
-    is yaw-only unless ``--full-orientation``), and it multiplies in speeds that
-    are applied separately here.
+    Deliberately unwrapped: these angles are consumed as a rotation *delta* from
+    the calibrated pose, so letting them run continuous keeps that delta
+    monotonic instead of jumping by 2*pi at the wrap point.
+    """
+    if dt < 0.0:
+        raise ValueError("dt cannot be negative")
+    if angular_speed <= 0.0:
+        raise ValueError("angular_speed must be positive")
+    rpy = np.asarray(rpy, dtype=np.float64)
+    angular_axes = np.asarray(angular_axes, dtype=np.float64)
+    if rpy.shape != (3,) or angular_axes.shape != (3,):
+        raise ValueError("Virtual wrist angles and axes must both have shape (3,)")
+    if not np.isfinite(rpy).all() or not np.isfinite(angular_axes).all():
+        raise ValueError("Virtual wrist angles and axes must be finite")
+    return rpy + np.clip(angular_axes, -1.0, 1.0) * float(angular_speed) * float(dt)
+
+
+def gamepad_virtual_hand_axes(
+    command: object, *, deadzone: float = 0.18
+) -> tuple[np.ndarray, np.ndarray]:
+    """Map a GamepadCommand onto virtual-hand linear and angular axes.
+
+    Translation matches ``scripts/rebot_gamepad_teleop.py``'s layout so the two
+    entrypoints feel the same: left stick is base X/Y and the triggers are
+    base Z.
+
+    Rotation returns all three of roll/pitch/yaw. The right stick alone cannot
+    cover a 3-DOF wrist, so pitch and yaw take its two axes and roll goes to the
+    D-pad. Mapping yaw alone -- as this first did -- leaves the tool unable to
+    angle itself at the work, which on a gantry robot reaching down at a
+    countertop is most of the point.
 
     Note the Y sign: pushing the stick *right* yields base ``+Y``, which the
     documented convention calls physically *left*. That is inherited from the
@@ -630,8 +654,15 @@ def gamepad_virtual_hand_axes(command: object, *, deadzone: float = 0.18) -> tup
         ],
         dtype=np.float64,
     )
-    yaw_axis = axis(command.right_right, command.right_left)
-    return linear_axes, yaw_axis
+    angular_axes = np.array(
+        [
+            axis(getattr(command, "dpad_right", 0.0), getattr(command, "dpad_left", 0.0)),
+            axis(command.right_down, command.right_up),
+            axis(command.right_right, command.right_left),
+        ],
+        dtype=np.float64,
+    )
+    return linear_axes, angular_axes
 
 
 def tracking_is_fresh(last_valid_time: float | None, now: float, max_age: float) -> bool:

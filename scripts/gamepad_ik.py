@@ -330,6 +330,8 @@ class GamepadCommand:
     right_trigger: float = 0.0
     left_shoulder: float = 0.0
     right_shoulder: float = 0.0
+    dpad_left: float = 0.0
+    dpad_right: float = 0.0
     open_pressed: bool = False
     close_pressed: bool = False
     reset_pressed: bool = False

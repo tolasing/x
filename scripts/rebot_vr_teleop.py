@@ -113,15 +113,15 @@ MIN_REACH_RADIUS_M = 0.30
 # The bare stage references the B601 asset directly at the world origin, so
 # a near-ground-level eye height works there. The kitchen scene's B601 now
 # hangs inverted from the overhead gantry (see scripts/overhang_rail.py) with
-# its base at world (0.0, 0.0, 1.28) at rail zero, rather than sitting on the
+# its base at world (0.0, 0.0, 1.47) at rail zero, rather than sitting on the
 # counter at (0.0, 0.66, 0.93) as it used to -- so the kitchen view is aimed
 # between the countertop (z=0.927) and the mounting plane, from in front of
 # the counter's forward edge (x=0.341). These defaults are only used when
 # --xr-eye-position/--xr-look-at are not passed explicitly.
 BARE_XR_EYE_POSITION = (0.70, 0.70, 0.50)
 BARE_XR_LOOK_AT = (0.00, 0.00, 0.25)
-KITCHEN_XR_EYE_POSITION = (0.85, 0.85, 1.70)
-KITCHEN_XR_LOOK_AT = (0.00, 0.00, 1.05)
+KITCHEN_XR_EYE_POSITION = (0.90, 0.90, 1.90)
+KITCHEN_XR_LOOK_AT = (0.00, 0.00, 1.20)
 
 POSITION_DRIVE_GAINS = {
     "joint1": (300.0, 30.0),
@@ -223,6 +223,15 @@ def _parse_args() -> argparse.Namespace:
         default=60.0,
         metavar="DEG_PER_SEC",
         help="Virtual wrist yaw rate at full --gamepad right-stick deflection",
+    )
+    parser.add_argument(
+        "--gamepad-yaw-only",
+        action="store_true",
+        help=(
+            "Restrict --gamepad to wrist yaw. By default the gamepad tracks full "
+            "roll+pitch+yaw: yaw-only exists to stop an unintended VR wrist tilt from "
+            "coupling into motion, and a stick axis is never unintended"
+        ),
     )
     parser.add_argument(
         "--gamepad-deadzone",
@@ -495,9 +504,11 @@ from vr_teleop_math import (  # noqa: E402
     gripper_from_trigger,
     integrate_rail_target,
     integrate_virtual_hand,
+    integrate_virtual_wrist,
     make_calibration,
     openxr_pose_to_base,
     pose_in_root_frame,
+    quaternion_from_euler_zyx,
     quaternion_to_rotation,
     root_frame_jacobian,
     select_valid_grip_pose,
@@ -824,7 +835,7 @@ class KeyboardTeleopDriver:
         # latching, hand reset and snapshot writing without a real keyboard.
         self._key_state = key_state if key_state is not None else self._carb_key_state()
         self.position = np.zeros(3, dtype=np.float64)
-        self.yaw = 0.0
+        self.rpy = np.zeros(3, dtype=np.float64)
         self.trigger = 0.0
         self.clutch_engaged = False
         self._previous_clutch_key = False
@@ -908,7 +919,7 @@ class KeyboardTeleopDriver:
         measure the right thing: displacement since engage, not since launch.
         """
         self.position = np.zeros(3, dtype=np.float64)
-        self.yaw = 0.0
+        self.rpy = np.zeros(3, dtype=np.float64)
 
     def poll(self, dt: float) -> None:
         """Sample the keyboard once and update the snapshot in place."""
@@ -916,15 +927,19 @@ class KeyboardTeleopDriver:
         for name, (axis, sign) in self.LINEAR_KEYS.items():
             if self._pressed(name):
                 linear_axes[axis] += sign
-        self.position, self.yaw = integrate_virtual_hand(
+        self.position = integrate_virtual_hand(
             self.position,
-            self.yaw,
             linear_axes=linear_axes,
-            yaw_axis=self._axis(self.YAW_KEYS),
             dt=dt,
             linear_speed=self.linear_speed,
-            yaw_speed=self.yaw_speed,
             workspace_radius=self.workspace_radius,
+        )
+        # Keyboard drives yaw only; roll and pitch stay at zero.
+        self.rpy = integrate_virtual_wrist(
+            self.rpy,
+            angular_axes=np.array([0.0, 0.0, self._axis(self.YAW_KEYS)]),
+            dt=dt,
+            angular_speed=self.yaw_speed,
         )
 
         # Edge-detected here rather than in VRControllerSnapshot.update(): that
@@ -957,7 +972,7 @@ class KeyboardTeleopDriver:
     def _write_snapshot(self, now: float, *, rebase_pressed: bool = False) -> None:
         snapshot = self.snapshot
         snapshot.position = self.position.copy()
-        snapshot.orientation = quat_from_rotvec([0.0, 0.0, self.yaw])
+        snapshot.orientation = quaternion_from_euler_zyx(self.rpy[2], self.rpy[1], self.rpy[0])
         # No real OpenXR pose exists here; mirroring the converted values keeps
         # --debug-input's raw-delta column meaningful instead of blank.
         snapshot.raw_position = self.position.copy()
@@ -1006,9 +1021,10 @@ class GamepadTeleopDriver:
     The mapping matches scripts/rebot_gamepad_teleop.py so both entrypoints feel
     the same, with the shoulders added for the gantry rail:
 
-        left stick   base X / Y        LT / RT   base -Z / +Z
-        right stick  wrist yaw         LB / RB   slide along the rail
-        A / B        gripper close/open          START     rebase target
+        left stick   base X / Y          LT / RT    base -Z / +Z
+        right stick  yaw (L/R), pitch (U/D)   D-pad L/R  roll
+        LB / RB      slide along the rail     A / B      gripper close / open
+        START        rebase target
     """
 
     # Seconds to travel the trigger's full open-to-closed range. A and B are
@@ -1036,7 +1052,7 @@ class GamepadTeleopDriver:
             debug_input=debug_input, log_prefix="[rebot_vr]"
         )
         self.position = np.zeros(3, dtype=np.float64)
-        self.yaw = 0.0
+        self.rpy = np.zeros(3, dtype=np.float64)
         self.trigger = 0.0
         self._previous_reset = False
         self._write_snapshot(time.monotonic())
@@ -1044,21 +1060,24 @@ class GamepadTeleopDriver:
     def reset_hand(self) -> None:
         """Zero the virtual hand so its pose is the delta since the last rebase."""
         self.position = np.zeros(3, dtype=np.float64)
-        self.yaw = 0.0
+        self.rpy = np.zeros(3, dtype=np.float64)
 
     def poll(self, dt: float) -> None:
         """Sample the gamepad once and update the snapshot in place."""
         command = self.gamepad.command()
-        linear_axes, yaw_axis = gamepad_virtual_hand_axes(command, deadzone=self.deadzone)
-        self.position, self.yaw = integrate_virtual_hand(
+        linear_axes, angular_axes = gamepad_virtual_hand_axes(command, deadzone=self.deadzone)
+        self.position = integrate_virtual_hand(
             self.position,
-            self.yaw,
             linear_axes=linear_axes,
-            yaw_axis=yaw_axis,
             dt=dt,
             linear_speed=self.linear_speed,
-            yaw_speed=self.yaw_speed,
             workspace_radius=self.workspace_radius,
+        )
+        self.rpy = integrate_virtual_wrist(
+            self.rpy,
+            angular_axes=angular_axes,
+            dt=dt,
+            angular_speed=self.yaw_speed,
         )
 
         # Edge-detected here: VRControllerSnapshot.update() is the OpenXR
@@ -1080,7 +1099,7 @@ class GamepadTeleopDriver:
     def _write_snapshot(self, now: float, *, rail_axis: float = 0.0, reset_pressed: bool = False) -> None:
         snapshot = self.snapshot
         snapshot.position = self.position.copy()
-        snapshot.orientation = quat_from_rotvec([0.0, 0.0, self.yaw])
+        snapshot.orientation = quaternion_from_euler_zyx(self.rpy[2], self.rpy[1], self.rpy[0])
         snapshot.raw_position = self.position.copy()
         snapshot.raw_orientation_xyzw = wxyz_to_xyzw(snapshot.orientation)
         snapshot.trigger = self.trigger
@@ -1112,7 +1131,8 @@ class GamepadTeleopDriver:
         rail = ", LB/RB=slide along the rail" if has_rail else ""
         return (
             "[rebot_vr] gamepad mapping: left stick=base X/Y, LT/RT=base -Z/+Z, "
-            f"right stick L/R=wrist yaw, A/B=gripper close/open{rail}, "
+            "right stick L/R=yaw, right stick U/D=pitch, D-pad L/R=roll, "
+            f"A/B=gripper close/open{rail}, "
             "START=rebase target to the measured EEF (arm is always live; release to hold)"
         )
 
@@ -2055,6 +2075,20 @@ def _verify_inverted_control_frame(
     )
 
 
+def _full_orientation_enabled() -> bool:
+    """Whether roll and pitch are tracked as well as yaw.
+
+    Yaw-only is the right default for a headset: it stops an unintended wrist
+    tilt from coupling into arm motion. A gamepad has no unintended axes -- the
+    right stick and D-pad only move when pushed -- and a gantry tool that cannot
+    angle itself at the work is close to useless, so --gamepad flips the default
+    and --gamepad-yaw-only restores it.
+    """
+    if ARGS.gamepad:
+        return not ARGS.gamepad_yaw_only
+    return bool(ARGS.full_orientation)
+
+
 def _validate_args() -> None:
     if ARGS.render_every < 1 or ARGS.control_every < 1 or ARGS.refresh_every < 1:
         raise ValueError("--render-every, --control-every, and --refresh-every must be at least 1")
@@ -2902,13 +2936,13 @@ def main() -> None:
             grip_release=ARGS.grip_release,
             translation_deadband=ARGS.translation_deadband,
             rotation_deadband=np.deg2rad(ARGS.rotation_deadband_deg),
-            full_orientation=ARGS.full_orientation,
+            full_orientation=_full_orientation_enabled(),
             rail=rail,
             rail_speed=ARGS.rail_speed,
             rail_deadzone=ARGS.rail_deadzone,
         )
         scene_label = "bare B601" if ARGS.bare else "kitchen"
-        orientation_label = "full roll+pitch+yaw" if ARGS.full_orientation else "yaw-only"
+        orientation_label = "full roll+pitch+yaw" if _full_orientation_enabled() else "yaw-only"
         print(
             f"[rebot_vr] PHYSX {scene_label} scene ready; "
             f"B601 base-frame XYZ+{orientation_label} VR IK active",

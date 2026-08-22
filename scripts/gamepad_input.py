@@ -35,6 +35,10 @@ class GamepadInput:
         "RIGHT_TRIGGER",
         "LEFT_SHOULDER",
         "RIGHT_SHOULDER",
+        # Roll: the right stick's two axes are already spoken for by pitch and
+        # yaw, so a 3-DOF wrist needs one more pair somewhere.
+        "DPAD_LEFT",
+        "DPAD_RIGHT",
     )
 
     def _enum(self, *names: str) -> object:
@@ -116,6 +120,8 @@ class GamepadInput:
             right_trigger=self._value("RIGHT_TRIGGER"),
             left_shoulder=self._value("LEFT_SHOULDER"),
             right_shoulder=self._value("RIGHT_SHOULDER"),
+            dpad_left=self._value("DPAD_LEFT"),
+            dpad_right=self._value("DPAD_RIGHT"),
             open_pressed=self._value("B") > 0.5,
             close_pressed=self._value("A") > 0.5,
             reset_pressed=self._value("START") > 0.5,

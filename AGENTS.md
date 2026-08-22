@@ -129,9 +129,14 @@ Quest controls:
 ### Gamepad mode (`--gamepad`)
 
 `/isaac-sim/python.sh scripts/rebot_vr_teleop.py --gamepad` is the preferred
-no-headset path. Left stick = base X/Y, LT/RT = base -Z/+Z, right stick L/R =
-wrist yaw, LB/RB = rail, A/B = gripper, START = rebase. This matches
-`rebot_gamepad_teleop.py`'s layout on purpose.
+no-headset path. Left stick = base X/Y, LT/RT = base -Z/+Z, right stick L/R = yaw, right stick
+U/D = pitch, D-pad L/R = roll, LB/RB = rail, A/B = gripper, START = rebase. The
+translation half matches `rebot_gamepad_teleop.py`'s layout on purpose.
+
+The gamepad defaults to **full roll+pitch+yaw** (`_full_orientation_enabled()`),
+unlike the headset. Yaw-only exists to stop an unintended VR wrist tilt coupling
+into motion; a stick axis is never unintended, and mapping yaw alone leaves the
+tool unable to angle itself at the work. `--gamepad-yaw-only` restores it.
 
 `GamepadInput` now lives in `scripts/gamepad_input.py` and is shared by both
 entrypoints -- do not re-copy it. It carries real detail worth preserving: an
@@ -195,7 +200,10 @@ experience and are unaffected.
 
 The kitchen B601 hangs **inverted** from an aluminium gantry and slides along a
 rail on world Y (the counter's long axis), instead of sitting on the counter at
-`(0.0, 0.66, 0.93)`. Mount plane `z=1.28`, travel ±1.25 m. This is what makes
+`(0.0, 0.66, 0.93)`. Mount plane `z=1.47`, travel ±1.25 m -- chosen from a measured reachability
+sweep (max radial reach 0.793 m, max hang 0.912 m below the mount, both far
+larger than link offsets suggest), at the mount height that peaks manipulability
+over the counter's half-width. See `OverhangConfig`'s docstring for the table. This is what makes
 the props reachable: the arm cannot descend to countertop height within ~0.29 m
 of its own base, so approaching from above is the fix, not a cosmetic change.
 
