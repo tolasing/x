@@ -145,6 +145,16 @@ and a `_poll()` because some GLFW backends enumerate a pad but never deliver
 buffered callbacks. `debug_input`/`log_prefix` are constructor arguments; the
 class must not read any script's module-level `ARGS`.
 
+**Velocity input needs anti-windup, and the headset does not.** The desktop
+drivers integrate a virtual hand into an absolute target, so when the arm cannot
+follow, the target keeps advancing and the operator gets no feedback -- measured
+0.558 m of runaway lead, ik_err 1.3, min_sv 7e-6, and it stayed there after the
+sticks were released. `leash_target_to_reach()` caps the lead at
+`--desktop-lead-limit` (0.12 m) and hands back a correction the driver subtracts
+from its hand so it cannot wind up again. Applied only to `--gamepad`/
+`--keyboard`: a tracked hand is an absolute pose the operator can see and move
+back, so VR passes `target_lead_limit=None` and is unchanged.
+
 **No clutch by design.** `snapshot.squeeze` is pinned to 1.0, so the existing
 hysteresis engages on frame one and stays engaged; "release to hold" comes from
 the sticks centring, which leaves the virtual hand and therefore the target

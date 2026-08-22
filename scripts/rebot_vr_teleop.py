@@ -225,6 +225,19 @@ def _parse_args() -> argparse.Namespace:
         help="Virtual wrist yaw rate at full --gamepad right-stick deflection",
     )
     parser.add_argument(
+        "--desktop-lead-limit",
+        type=float,
+        default=0.12,
+        metavar="M",
+        help=(
+            "How far the commanded target may run ahead of the measured tool on the "
+            "--gamepad/--keyboard paths before it stops advancing. Anti-windup: a stick "
+            "is a velocity input driving an absolute target, so without this the two "
+            "diverge whenever the arm cannot follow. Not applied to the headset, whose "
+            "tracked hand is an absolute pose the operator can see and move back"
+        ),
+    )
+    parser.add_argument(
         "--gamepad-yaw-only",
         action="store_true",
         help=(
@@ -505,6 +518,7 @@ from vr_teleop_math import (  # noqa: E402
     integrate_rail_target,
     integrate_virtual_hand,
     integrate_virtual_wrist,
+    leash_target_to_reach,
     make_calibration,
     openxr_pose_to_base,
     pose_in_root_frame,
@@ -969,6 +983,10 @@ class KeyboardTeleopDriver:
 
         self._write_snapshot(time.monotonic(), rebase_pressed=rebase_pressed)
 
+    def unwind(self, correction: np.ndarray) -> None:
+        """Absorb the leash's clamp so the hand cannot wind up again next frame."""
+        self.position = self.position + np.asarray(correction, dtype=np.float64)
+
     def _write_snapshot(self, now: float, *, rebase_pressed: bool = False) -> None:
         snapshot = self.snapshot
         snapshot.position = self.position.copy()
@@ -1096,6 +1114,10 @@ class GamepadTeleopDriver:
         rail_axis = float(command.right_shoulder) - float(command.left_shoulder)
         self._write_snapshot(time.monotonic(), rail_axis=rail_axis, reset_pressed=reset_pressed)
 
+    def unwind(self, correction: np.ndarray) -> None:
+        """Absorb the leash's clamp so the hand cannot wind up again next frame."""
+        self.position = self.position + np.asarray(correction, dtype=np.float64)
+
     def _write_snapshot(self, now: float, *, rail_axis: float = 0.0, reset_pressed: bool = False) -> None:
         snapshot = self.snapshot
         snapshot.position = self.position.copy()
@@ -1160,6 +1182,7 @@ class CartesianVRController:
         rail: RailInfo | None = None,
         rail_speed: float | None = None,
         rail_deadzone: float | None = None,
+        target_lead_limit: float | None = None,
     ) -> None:
         # Resolve DOFs by name rather than asserting an exact ordered list. The
         # arm and gripper indices happen to be 0..7 today, but nothing in the
@@ -1190,6 +1213,9 @@ class CartesianVRController:
         self.rotation_scale = float(rotation_scale)
         self.workspace_radius = float(workspace_radius)
         self.full_orientation = bool(full_orientation)
+        # None for the headset (absolute hand tracking needs no leash).
+        self.target_lead_limit = None if target_lead_limit is None else float(target_lead_limit)
+        self.last_leash_correction = np.zeros(3, dtype=np.float64)
         self.stale_timeout = float(stale_timeout)
         self.grip_engage = float(grip_engage)
         self.grip_release = float(grip_release)
@@ -1485,6 +1511,23 @@ class CartesianVRController:
             rotation_deadband=self.rotation_deadband,
             full_orientation=self.full_orientation,
         )
+        # Anti-windup for velocity-style input. The VR path needs none: a
+        # tracked hand is an absolute pose the operator can see and move back.
+        # A stick integrates blindly, so without this the target runs away the
+        # moment the arm stops following and every further nudge compounds it.
+        self.last_leash_correction = np.zeros(3, dtype=np.float64)
+        if self.target_lead_limit is not None:
+            self.target_position, correction_root = leash_target_to_reach(
+                self.target_position,
+                self.current_position,
+                max_lead=self.target_lead_limit,
+            )
+            if correction_root.any():
+                # Hand back in the driver's own (pre-root-conversion) frame so it
+                # can unwind by exactly the amount that was clamped off.
+                self.last_leash_correction = (
+                    quaternion_to_rotation(self.jacobian.last_base_orientation_world) @ correction_root
+                )
         error = decoupled_pose_error(
             self.current_position,
             self.current_orientation,
@@ -2116,6 +2159,8 @@ def _validate_args() -> None:
         raise ValueError("--grasp-test requires the kitchen scene (remove --bare)")
     if ARGS.keyboard and ARGS.gamepad:
         raise ValueError("--keyboard and --gamepad both drive the same controller; pick one")
+    if DESKTOP_MODE and ARGS.desktop_lead_limit <= 0.0:
+        raise ValueError("--desktop-lead-limit must be positive")
     if ARGS.gamepad:
         if ARGS.no_render:
             raise ValueError("--gamepad needs a visible window; drop --no-render")
@@ -2802,6 +2847,8 @@ def _run_teleop_loop(
         if driver is not None:
             driver.poll(controller.dt)
         controller.step(snapshot, now)
+        if driver is not None and controller.last_leash_correction.any():
+            driver.unwind(controller.last_leash_correction)
         physics_step += 1
         should_render = render and physics_step % ARGS.render_every == 0
         world.step(render=should_render)
@@ -2940,6 +2987,7 @@ def main() -> None:
             rail=rail,
             rail_speed=ARGS.rail_speed,
             rail_deadzone=ARGS.rail_deadzone,
+            target_lead_limit=ARGS.desktop_lead_limit if DESKTOP_MODE else None,
         )
         scene_label = "bare B601" if ARGS.bare else "kitchen"
         orientation_label = "full roll+pitch+yaw" if _full_orientation_enabled() else "yaw-only"

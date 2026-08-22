@@ -33,6 +33,7 @@ from vr_teleop_math import (  # noqa: E402
     integrate_rail_target,
     integrate_virtual_hand,
     integrate_virtual_wrist,
+    leash_target_to_reach,
     make_calibration,
     openxr_pose_to_base,
     parse_export_env,
@@ -838,3 +839,42 @@ def test_lm_ik_does_not_credit_itself_with_motion_a_clamped_joint_never_made():
     )
     assert np.isclose(solved[0], 0.0)
     assert np.isclose(solved[1], 0.1, atol=1e-3), f"free joint stopped short at {solved[1]:.4f}"
+
+
+def test_leash_is_inert_while_the_arm_keeps_up():
+    target = np.array([0.30, 0.0, 0.20])
+    measured = np.array([0.26, 0.0, 0.19])
+    leashed, correction = leash_target_to_reach(target, measured, max_lead=0.12)
+    assert np.allclose(leashed, target)
+    assert np.allclose(correction, np.zeros(3))
+
+
+def test_leash_stops_a_velocity_target_running_away_from_the_arm():
+    # Reproduces the measured failure: repeated stick input integrates an
+    # absolute target that the arm cannot follow, so it walks off to the
+    # workspace clamp while the arm sits at a singularity. The leash holds the
+    # lead at max_lead no matter how long the operator keeps pushing.
+    measured = np.array([0.26, 0.0, 0.19])
+    target = measured.copy()
+    for _ in range(400):
+        target = target + np.array([0.004, 0.0, 0.0])          # stick held
+        target, correction = leash_target_to_reach(target, measured, max_lead=0.12)
+        target = target + correction * 0.0                      # driver unwinds separately
+    assert np.isclose(np.linalg.norm(target - measured), 0.12, atol=1e-9)
+    # Without the leash this same loop reaches 1.6 m of lead.
+    assert np.linalg.norm(target - measured) < 0.13
+
+
+def test_leash_correction_is_what_the_driver_must_unwind():
+    measured = np.zeros(3)
+    target = np.array([0.5, 0.0, 0.0])
+    leashed, correction = leash_target_to_reach(target, measured, max_lead=0.12)
+    assert np.allclose(leashed, [0.12, 0.0, 0.0])
+    # Applying the correction to the original target reproduces the leashed one,
+    # which is exactly how the driver keeps its virtual hand from winding up.
+    assert np.allclose(target + correction, leashed)
+
+
+def test_leash_rejects_a_non_positive_limit():
+    with pytest.raises(ValueError, match="max_lead must be positive"):
+        leash_target_to_reach(np.zeros(3), np.zeros(3), max_lead=0.0)

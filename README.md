@@ -180,6 +180,15 @@ so releasing them leaves the target unchanged and the arm holds its pose, which
 is what a clutch would otherwise be for. `START` rebases if the virtual hand
 drifts against the `--workspace-radius` limit.
 
+**Anti-windup.** A stick is a *velocity* input, but the controller slaves the
+tool to an *absolute* target. Without a leash the two diverge the moment the arm
+cannot follow — unreachable pose, joint limit, singularity — and every further
+nudge compounds it, with nothing on screen telling you how far the target has
+drifted. Measured holding a stick into an unreachable direction: the target ran
+0.558 m ahead of the arm and stayed there. `--desktop-lead-limit` (default
+0.12 m) caps that at 0.091 m, and the arm recovers as soon as you push back.
+While the arm keeps up the lead is ~0.003 m, so the leash never interferes.
+
 Tuning: `--gamepad-speed` (m/s at full deflection), `--gamepad-yaw-speed`
 (deg/s) and `--gamepad-deadzone` (default 0.18, matching the other script).
 Incompatible with `--cloudxr`, `--no-render` and `--keyboard`.

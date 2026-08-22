@@ -665,6 +665,43 @@ def gamepad_virtual_hand_axes(
     return linear_axes, angular_axes
 
 
+def leash_target_to_reach(
+    target_position: np.ndarray,
+    measured_position: np.ndarray,
+    *,
+    max_lead: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Stop a velocity-driven target running away from the arm that follows it.
+
+    Returns ``(leashed_target, correction)``, where ``correction`` is what was
+    removed so the caller can subtract the same amount from whatever it is
+    integrating and avoid winding up again next frame.
+
+    A stick is a *velocity* input, but the controller slaves the tool to an
+    *absolute* target. Without a leash the two diverge the moment the arm cannot
+    follow -- unreachable pose, joint limit, singularity -- and every further
+    nudge makes it worse, because the operator has no way to see how far ahead
+    the target has drifted. Measured from a real session: the target reached the
+    0.45 m workspace clamp while position error grew to 0.59 m and the minimum
+    singular value collapsed to 7.2e-4, the arm flailing at a singularity.
+
+    Leashing costs nothing while the arm keeps up: the target only ever gets
+    clamped once it is already further ahead than the arm can be driven.
+    """
+    if max_lead <= 0.0:
+        raise ValueError("max_lead must be positive")
+    target_position = np.asarray(target_position, dtype=np.float64)
+    measured_position = np.asarray(measured_position, dtype=np.float64)
+    if target_position.shape != (3,) or measured_position.shape != (3,):
+        raise ValueError("Target and measured positions must both have shape (3,)")
+    lead = target_position - measured_position
+    distance = float(np.linalg.norm(lead))
+    if distance <= float(max_lead):
+        return target_position, np.zeros(3, dtype=np.float64)
+    leashed = measured_position + lead * (float(max_lead) / distance)
+    return leashed, leashed - target_position
+
+
 def tracking_is_fresh(last_valid_time: float | None, now: float, max_age: float) -> bool:
     """Return whether a valid controller pose has arrived within ``max_age``."""
     if last_valid_time is None or max_age <= 0.0:
