@@ -359,6 +359,47 @@ Robot-only CloudXR test (XR-only):
 Add `--desktop` when you need the laptop Kit viewport for diagnostics. Live XR
 mode always renders; `--no-render` is reserved for the headless smoke check.
 
+## Isaac Lab profile
+
+A third Docker profile adds [Isaac Lab](https://isaac-sim.github.io/IsaacLab/)
+on top of the working base image, for the imitation-learning and
+demonstration-recording pipeline:
+
+```bash
+python docker/container.py build isaaclab --suffix 601
+python docker/container.py start isaaclab --suffix 601
+python docker/container.py enter isaaclab --suffix 601
+# inside:
+cd /opt/IsaacLab && ./isaaclab.sh -p scripts/tutorials/00_sim/create_empty.py
+```
+
+It is built `FROM` the base image, so it is a strict superset and the verified
+6.0.1 teleop image is untouched.
+
+**Pin the right branch.** Isaac Lab's version support is easy to get wrong,
+because the docs contradict themselves — the docs site's `/main/` badge says
+Isaac Sim 6.0.1 while its pip-install page still pins `isaacsim==5.1.0`. The
+repo's own README table is authoritative:
+
+| Isaac Lab | Isaac Sim |
+|---|---|
+| `v3.0.0*`, `release/3.0.0-beta2`, `develop` | **6.0.0 / 6.0.1** ← this repo |
+| `main`, `v2.3.X` | 4.5 / 5.0 / 5.1 |
+
+So `main` is the **wrong** branch here. `docker/.env.isaaclab` pins
+`v3.0.0-beta2.patch1`, whose `pyproject.toml` requires Python `>=3.12,<3.13`,
+matching Isaac Sim 6.0.1's Python 3.12 (5.x is Python 3.11).
+
+Installed against the Isaac Sim binary already in the image (symlink
+`_isaac_sim`, then `./isaaclab.sh --install robomimic`) rather than via
+`pip install isaacsim`, which would pull a second conflicting copy.
+`ISAACLAB_INSTALL_TARGET` in `.env.isaaclab` selects the frameworks —
+`robomimic` for imitation learning; `all` adds the RL frameworks and a lot of
+image size.
+
+The teleop paths themselves have **not** been migrated onto Isaac Lab and still
+run on the plain base profile.
+
 ## Prerequisites
 
 - Docker with the NVIDIA Container Toolkit, and an NVIDIA GPU

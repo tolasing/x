@@ -61,10 +61,12 @@ class ContainerInterface:
 
         # set the profile and container name
         self.profile = profile
-        if self.profile == "isaaclab":
-            # Silently correct from isaaclab to base, because isaaclab is a commonly passed arg
-            # but not a real profile
-            self.profile = "base"
+        # Upstream Isaac Lab's version of this file silently rewrote the profile
+        # "isaaclab" to "base", on the grounds that it was a commonly mistyped
+        # arg rather than a real profile. That alias is removed here: this repo
+        # has an actual isaaclab profile (docker/Dockerfile.isaaclab), and with
+        # the alias in place `container.py build isaaclab` would quietly build
+        # the base image instead and report success.
 
         # set the docker image and container name suffix
         if suffix is None or suffix == "":

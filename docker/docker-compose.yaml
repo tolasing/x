@@ -101,6 +101,34 @@ services:
     stdin_open: true
     tty: true
 
+  # Adds Isaac Lab (pinned 3.0.0 release) on top of x-base. Wanted for the
+  # imitation-learning / demonstration-recording pipeline, and now required
+  # for --gamepad too (isaaclab.devices.Se3Gamepad + DifferentialIKController).
+  # VR/--keyboard still run on the plain base profile.
+  x-isaaclab:
+    profiles: [ "isaaclab" ]
+    env_file:
+      - .env.base
+      - .env.isaaclab
+    build:
+      context: ../
+      dockerfile: docker/Dockerfile.isaaclab
+      args:
+        - DOCKER_NAME_SUFFIX=${DOCKER_NAME_SUFFIX-}
+        - ISAACLAB_REF_ARG=${ISAACLAB_REF}
+        - ISAACLAB_INSTALL_TARGET_ARG=${ISAACLAB_INSTALL_TARGET}
+        - DOCKER_ISAACLAB_PATH_ARG=${DOCKER_ISAACLAB_PATH}
+    image: x-isaaclab${DOCKER_NAME_SUFFIX-}
+    container_name: x-isaaclab${DOCKER_NAME_SUFFIX-}
+    environment: *default-x-environment
+    volumes: *default-x-volumes
+    network_mode: host
+    privileged: true
+    deploy: *default-x-deploy
+    entrypoint: bash
+    stdin_open: true
+    tty: true
+
 volumes:
   isaac-cache-kit:
   isaac-cache-ov:

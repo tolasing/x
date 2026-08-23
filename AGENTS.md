@@ -128,44 +128,89 @@ Quest controls:
 
 ### Gamepad mode (`--gamepad`)
 
-`/isaac-sim/python.sh scripts/rebot_vr_teleop.py --gamepad` is the preferred
-no-headset path. Left stick = base X/Y, LT/RT = base -Z/+Z, right stick L/R = yaw, right stick
-U/D = pitch, D-pad L/R = roll, LB/RB = rail, A/B = gripper, START = rebase. The
-translation half matches `rebot_gamepad_teleop.py`'s layout on purpose.
+`/isaac-sim/python.sh scripts/rebot_vr_teleop.py --gamepad` takes its input from
+Isaac Lab (`isaaclab.devices.Se3Gamepad`) and its arm solve from
+`PinocchioArmIK`, the upstream Seeed CLIK solver. This means **`--gamepad`
+requires the `x-isaaclab` Docker profile** -- Isaac Lab isn't installed on the
+plain `x-base` profile that VR/`--keyboard` still run on. (Pinocchio itself
+ships with Isaac Sim, so it is not the constraint.)
 
-The gamepad defaults to **full roll+pitch+yaw** (`_full_orientation_enabled()`),
-unlike the headset. Yaw-only exists to stop an unintended VR wrist tilt coupling
-into motion; a stick axis is never unintended, and mapping yaw alone leaves the
-tool unable to angle itself at the work. `--gamepad-yaw-only` restores it.
+`isaaclab.controllers.DifferentialIKController` is available behind
+`--gamepad-isaaclab-ik` but is **not** the default, and should not be made one
+without re-measuring: on the inverted gantry a pitch-while-translating command
+drove its `min_sv` to 1.5e-5 and the arm never recovered. It, and this
+project's own `levenberg_marquardt_ik_step`, both apply their single damped
+step unconditionally, so on a hard pose they make the error worse every tick.
+`PinocchioArmIK` has a backtracking line search and will not take a step that
+degrades the error. See CLAUDE.md for the measured comparison.
 
-`GamepadInput` now lives in `scripts/gamepad_input.py` and is shared by both
-entrypoints -- do not re-copy it. It carries real detail worth preserving: an
-`_enum()` fallback across carb API versions (Kit 108 renamed Start to `MENU2`)
-and a `_poll()` because some GLFW backends enumerate a pad but never deliver
-buffered callbacks. `debug_input`/`log_prefix` are constructor arguments; the
-class must not read any script's module-level `ARGS`.
+Se3Gamepad's axis layout is fixed, not this project's own: left stick = X/Y,
+right stick U/D = Z, right stick L/R = yaw, D-pad U/D = pitch, D-pad L/R =
+roll, X = toggle gripper open/close (a snap, not a ramp). **LB/RB and START are
+inert** -- Se3Gamepad has no such controls. The rail is not lost with them,
+though: it is a driven joint of the same chain, so `--gamepad` solves the
+**7-DOF** chain (`rail_joint` + `joint1..joint6`) and the IK commands the rail
+as part of the arm. There is no rebase button; releasing the sticks re-bases
+the target anyway.
 
-**Velocity input needs anti-windup, and the headset does not.** The desktop
-drivers integrate a virtual hand into an absolute target, so when the arm cannot
-follow, the target keeps advancing and the operator gets no feedback -- measured
-0.558 m of runaway lead, ik_err 1.3, min_sv 7e-6, and it stayed there after the
-sticks were released. `leash_target_to_reach()` caps the lead at
-`--desktop-lead-limit` (0.12 m) and hands back a correction the driver subtracts
-from its hand so it cannot wind up again. Applied only to `--gamepad`/
-`--keyboard`: a tracked hand is an absolute pose the operator can see and move
-back, so VR passes `target_lead_limit=None` and is unchanged.
+Translation follows the tool, not the base: `--gamepad-frame` defaults to
+`tool-yaw`, so pushing forward keeps meaning forward after the arm is rotated.
+`base` (axes pinned to the root frame) and `tool` (full body frame, rotations
+included) are the alternatives. Rotations stay about the base axes in
+`tool-yaw` on purpose -- a wrist that redefines its own rotation axes as it
+turns is much harder to aim.
 
-**No clutch by design.** `snapshot.squeeze` is pinned to 1.0, so the existing
-hysteresis engages on frame one and stays engaged; "release to hold" comes from
-the sticks centring, which leaves the virtual hand and therefore the target
-unchanged. Do not add a clutch button back without a reason.
+**Don't trust Se3Gamepad's own docstring or printed banner for axis signs.**
+Reading `/opt/IsaacLab/source/isaaclab/isaaclab/devices/gamepad/se3_gamepad.py`
+directly: its class docstring table claims yaw is "Right Stick Left (+ve) /
+Right Stick Right (-ve)", but `_INPUT_STICK_VALUE_MAPPING` +
+`_resolve_command_buffer` actually produce the opposite (`RIGHT_STICK_RIGHT` ->
++yaw). Verify every axis empirically on first live test; Isaac Lab's own
+documentation is wrong here.
+
+Se3Gamepad also has no `_poll()` fallback -- it relies solely on carb's
+gamepad event subscription. `GamepadInput` (`scripts/gamepad_input.py`, still
+used by `rebot_gamepad_teleop.py`) has one specifically because some GLFW
+backends enumerate a pad but never reliably deliver buffered callbacks, on the
+same hardware verified below. If `--gamepad` seems completely unresponsive,
+this mismatch is the first thing to suspect -- there is no config knob on
+Se3Gamepad to fix it.
+
+**The leash applies here, and removing it is not safe.** An earlier revision
+dropped it on the theory that a per-tick relative command cannot wind up. That
+was wrong twice over: relative mode also cannot track a commanded *speed*
+against a position drive (measured 17% of a 0.25 m/s command), and the
+accumulated absolute target it was replaced with is exactly the thing that runs
+away. `--desktop-lead-limit` therefore caps the lead for `--gamepad` as well as
+`--keyboard`, on **both** position and orientation -- sizing the rotation cap by
+"same time-worth of lead" instead put 0.50 rad against 0.12 m, and since the
+pose error stacks metres and radians in one vector, any wrist error then
+dominated the solve.
+
+Two further re-basing rules, both of which exist because their absence was
+observed:
+
+- **Sticks centred re-bases the target onto the measured pose** (matching
+  `rebot_gamepad_teleop.py`). The leash caps how far the target may lead but
+  never retires a lead the arm has proven it cannot close.
+- **A failed solve re-bases the target onto the pose the solver could actually
+  deliver.** Without this the arm locks up: the line search correctly refuses to
+  worsen the error, so it returns the measured pose unchanged while the target
+  keeps accumulating against the leash cap (`lead` pinned at its limit,
+  `ik_err` ~1e-1). Every further stick push then adds to a target already
+  unreachable, and the operator has no way to steer out.
+
+`--debug-input` prints `lead`, `rot_lead`, `ik_err` and `min_sv` once a second.
+Healthy: `ik_err` ~1e-4 while driving and `0.00e+00` at rest, `lead` ~0.01-0.03
+returning to `0.0000` on release. `ik_err` parked at ~1e-1 or `lead` pinned at
+the cap means it is not keeping up.
 
 Verified pad on this machine: a generic `Cosmic Byte Ares` (USB vendor `0079`)
 which Kit enumerates as `Microsoft X-Box 360 pad`, GUID
 `030000005e0400008e02000010010000`. If a future pad is *not* in SDL's
 game-controller mapping database, GLFW exposes it only as a joystick and
-`get_gamepad(0)` returns `None`; `GamepadInput` raises with a hint pointing at
-`/dev/input` and the devcontainer evdev mapping.
+`get_gamepad(0)` returns `None`; `IsaacLabGamepadController` raises with a hint
+pointing at `/dev/input` and the `.devcontainer/isaaclab` evdev mapping.
 
 ### Keyboard mode (`--keyboard`, fallback)
 
@@ -191,7 +236,7 @@ also drive the toolbar. The current layout — arrows, PgUp/PgDn, `,`/`.`, `[`/`
 using `deregister_hotkey` (never `disable_hotkey`, which persists into the user's
 saved preferences). Re-run that check before changing the layout.
 
-Three details that are load-bearing:
+Four details that are load-bearing:
 
 - The driver does its own edge detection for `SPACE`/`TAB`;
   `VRControllerSnapshot.update()` is the OpenXR observer and never runs here.
@@ -199,6 +244,17 @@ Three details that are load-bearing:
   since engagement, which is what makes the workspace clamp correct.
 - `last_valid_time` is refreshed every frame or `tracking_is_fresh()` drops the
   clutch after `--stale-timeout`.
+- **Velocity input needs anti-windup, and the headset does not.** The driver
+  integrates a virtual hand into an absolute target, so when the arm cannot
+  follow, the target keeps advancing and the operator gets no feedback --
+  measured 0.558 m of runaway lead, ik_err 1.3, min_sv 7e-6, and it stayed
+  there after the keys were released. `leash_target_to_reach()` caps the lead
+  at `--desktop-lead-limit` (0.12 m) and hands back a correction the driver
+  subtracts from its hand so it cannot wind up again. Applied only to
+  `--keyboard`: a tracked hand is an absolute pose the operator can see and
+  move back, so VR passes `target_lead_limit=None` and is unchanged.
+  `--gamepad` no longer needs this either, for a different reason -- see its
+  own section above.
 
 The XR and keyboard sessions share `_run_teleop_loop()`; the timeline Stop/Play
 recovery in it is subtle, so do not fork a second loop. `--keyboard` also

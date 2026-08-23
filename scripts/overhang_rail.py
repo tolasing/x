@@ -76,15 +76,25 @@ class OverhangConfig:
         1.467     0.54            57%                  0.165  <- peak
         1.567     0.64            79%                  0.148
 
-    1.47 m puts the counter at 60% of the maximum drop: past the folded-in
+    1.47 m put the counter at 60% of the maximum drop: past the folded-in
     crowding of a low mount, well short of the fully-extended singular edge, and
     at peak manipulability over the counter's half-width.
+
+    **Raised to 1.80 m by request.** This is deliberately near the ceiling and
+    is NOT the peak-conditioning height: the counter now sits 0.873 m below the
+    mount against a 0.912 m maximum hang, leaving only 0.039 m of margin, so the
+    arm works close to full extension over the countertop and median min_sv
+    falls off the 0.165 peak the table above records for 1.47. Anything at or
+    above ~1.84 m cannot reach the counter at all -- the tool would hang above
+    it -- and `__post_init__` only rejects mounts at or *below* the countertop,
+    so it will not catch that for you. Restore 1.47 (or pass
+    `--rail-mount-height`) to get the measured-optimum geometry back.
 
     The rail runs along world Y because that is the counter's long axis: it
     spans 3.02 m in Y against only 0.68 m of depth in X.
     """
 
-    mount_z: float = 1.47
+    mount_z: float = 1.80
     rail_x: float = 0.0
     travel: float = 1.25
     post_x: float = -0.45

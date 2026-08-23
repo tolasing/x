@@ -622,49 +622,6 @@ def integrate_virtual_wrist(
     return rpy + np.clip(angular_axes, -1.0, 1.0) * float(angular_speed) * float(dt)
 
 
-def gamepad_virtual_hand_axes(
-    command: object, *, deadzone: float = 0.18
-) -> tuple[np.ndarray, np.ndarray]:
-    """Map a GamepadCommand onto virtual-hand linear and angular axes.
-
-    Translation matches ``scripts/rebot_gamepad_teleop.py``'s layout so the two
-    entrypoints feel the same: left stick is base X/Y and the triggers are
-    base Z.
-
-    Rotation returns all three of roll/pitch/yaw. The right stick alone cannot
-    cover a 3-DOF wrist, so pitch and yaw take its two axes and roll goes to the
-    D-pad. Mapping yaw alone -- as this first did -- leaves the tool unable to
-    angle itself at the work, which on a gantry robot reaching down at a
-    countertop is most of the point.
-
-    Note the Y sign: pushing the stick *right* yields base ``+Y``, which the
-    documented convention calls physically *left*. That is inherited from the
-    existing gamepad script rather than chosen here -- flip the two terms below
-    if it reads backwards in the hand.
-    """
-
-    def axis(positive: float, negative: float) -> float:
-        return apply_deadzone(float(positive) - float(negative), float(deadzone))
-
-    linear_axes = np.array(
-        [
-            axis(command.left_up, command.left_down),
-            axis(command.left_right, command.left_left),
-            axis(command.right_trigger, command.left_trigger),
-        ],
-        dtype=np.float64,
-    )
-    angular_axes = np.array(
-        [
-            axis(getattr(command, "dpad_right", 0.0), getattr(command, "dpad_left", 0.0)),
-            axis(command.right_down, command.right_up),
-            axis(command.right_right, command.right_left),
-        ],
-        dtype=np.float64,
-    )
-    return linear_axes, angular_axes
-
-
 def leash_target_to_reach(
     target_position: np.ndarray,
     measured_position: np.ndarray,

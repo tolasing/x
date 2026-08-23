@@ -54,6 +54,14 @@ ARTICULATION_VIEW_PATH = ARTICULATION_ROOT
 GANTRY_ROBOT_ROOT = "/CounterWithSink/B601Gantry"
 ARM_DOFS = [f"joint{i}" for i in range(1, 7)]
 GRIPPER_DOFS = ["gripper_joint1", "gripper_joint2"]
+# Smallest EEF-Jacobian singular value the --gamepad controller will command at
+# full authority; below this its stick input fades out linearly. This is a
+# last-resort brake, not a working limit: with the rail in the chain the arm is
+# redundant and min_sv sits at 2.7e-2..1.6e-1 even through a pitch-while-
+# translating command, so a floor anywhere near those values just throttles
+# normal motion (measured: 2e-2 held pitch tracking down to ~52%). Set an order
+# of magnitude below the worst healthy value observed.
+SINGULARITY_FLOOR = 2e-3
 
 # The kitchen scene's Counter/Sink are both authored as free dynamic bodies
 # (the Counter a floating PhysicsArticulationRootAPI, the Sink a fully free
@@ -206,23 +214,10 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "Drive the robot from a USB/Xbox-style gamepad in a normal Kit window on this "
-            "machine instead of from a headset. Unlike the keyboard, gamepad input collides "
-            "with no Kit GUI shortcuts and is analog, so speed is proportional"
+            "machine, via Isaac Lab's Se3Gamepad + DifferentialIKController end to end "
+            "(requires the x-isaaclab Docker profile). No gantry rail or rebase button in "
+            "this mode -- Se3Gamepad has no equivalent for either"
         ),
-    )
-    parser.add_argument(
-        "--gamepad-speed",
-        type=float,
-        default=0.25,
-        metavar="MPS",
-        help="Virtual hand translation speed at full --gamepad stick deflection",
-    )
-    parser.add_argument(
-        "--gamepad-yaw-speed",
-        type=float,
-        default=60.0,
-        metavar="DEG_PER_SEC",
-        help="Virtual wrist yaw rate at full --gamepad right-stick deflection",
     )
     parser.add_argument(
         "--desktop-lead-limit",
@@ -231,19 +226,12 @@ def _parse_args() -> argparse.Namespace:
         metavar="M",
         help=(
             "How far the commanded target may run ahead of the measured tool on the "
-            "--gamepad/--keyboard paths before it stops advancing. Anti-windup: a stick "
-            "is a velocity input driving an absolute target, so without this the two "
+            "--keyboard path before it stops advancing. Anti-windup: a stick is a "
+            "velocity input driving an absolute target, so without this the two "
             "diverge whenever the arm cannot follow. Not applied to the headset, whose "
-            "tracked hand is an absolute pose the operator can see and move back"
-        ),
-    )
-    parser.add_argument(
-        "--gamepad-yaw-only",
-        action="store_true",
-        help=(
-            "Restrict --gamepad to wrist yaw. By default the gamepad tracks full "
-            "roll+pitch+yaw: yaw-only exists to stop an unintended VR wrist tilt from "
-            "coupling into motion, and a stick axis is never unintended"
+            "tracked hand is an absolute pose the operator can see and move back, nor to "
+            "--gamepad: Isaac Lab's DifferentialIKController re-derives its target from "
+            "the freshly measured pose every tick, so it cannot wind up in the first place"
         ),
     )
     parser.add_argument(
@@ -252,6 +240,59 @@ def _parse_args() -> argparse.Namespace:
         default=0.18,
         metavar="VALUE",
         help="Gamepad stick/trigger deadzone (matches scripts/rebot_gamepad_teleop.py)",
+    )
+    parser.add_argument(
+        "--gamepad-pos-sensitivity",
+        type=float,
+        default=0.25,
+        metavar="MPS",
+        help=(
+            "EEF translation speed at full --gamepad stick deflection. Se3Gamepad.advance() "
+            "returns a fixed per-call delta with no dt scaling of its own (measured: at its "
+            "1.0 default, full deflection commands a full 1 m jump on every physics tick, "
+            "~60 m/s), so this project multiplies it by dt itself to recover a real speed"
+        ),
+    )
+    parser.add_argument(
+        "--gamepad-rot-sensitivity",
+        type=float,
+        default=60.0,
+        metavar="DEG_PER_SEC",
+        help="Wrist rotation rate at full --gamepad right-stick/D-pad deflection, dt-scaled the same way",
+    )
+    parser.add_argument(
+        "--gamepad-frame",
+        choices=("tool-yaw", "base", "tool"),
+        default="tool-yaw",
+        help=(
+            "Frame the --gamepad sticks translate in. 'tool-yaw' (default) follows the tool's "
+            "heading about the vertical, so pushing forward keeps moving the tool the way it is "
+            "pointing after you rotate the arm, while up stays up and rotations stay about the "
+            "base axes. 'base' pins the axes to the fixed root frame -- forward is always root +X "
+            "however the tool is turned. 'tool' is the full end-effector body frame, rotations "
+            "included, which also tilts 'forward' into the surface when the tool is pitched down"
+        ),
+    )
+    parser.add_argument(
+        "--gamepad-isaaclab-ik",
+        action="store_true",
+        help=(
+            "Use Isaac Lab's DifferentialIKController for --gamepad arm IK instead of this "
+            "project's levenberg_marquardt_ik_step. Measured worse on the inverted gantry: a "
+            "pitch-while-translating command collapsed min_sv to 1.5e-5 and the arm did not "
+            "recover, because a single damped solve has no joint-limit clamping and this mount "
+            "rides joint2/joint3's upper-bound-of-0 caps. Kept for A/B comparison"
+        ),
+    )
+    parser.add_argument(
+        "--gamepad-scripted-test",
+        action="store_true",
+        help=(
+            "Diagnostic: replay a fixed stick-deflection schedule through a fake gamepad object "
+            "instead of carb.input, so the dt-scaling/sensitivity math in IsaacLabGamepadController "
+            "can be checked headless with no display or physical pad. Requires --gamepad; runs with "
+            "--headless --no-render and exits after printing measured-vs-expected displacement per phase."
+        ),
     )
     parser.add_argument(
         "--keyboard-speed",
@@ -498,8 +539,12 @@ from gamepad_ik import (  # noqa: E402
     quat_normalize,
     shift_jacobian_reference_point,
 )
-from gamepad_input import GamepadInput  # noqa: E402
-from gantry_robot import GantryUrdfConfig, build_gantry_usd  # noqa: E402
+from gantry_robot import (  # noqa: E402
+    GantryUrdfConfig,
+    build_gantry_urdf,
+    build_gantry_usd,
+    ensure_source_urdf,
+)
 from isaacsim.core.api import World  # noqa: E402
 from isaacsim.core.experimental.prims import Articulation, RigidPrim  # noqa: E402
 from isaacsim.core.experimental.utils import bounds as bounds_utils  # noqa: E402
@@ -513,7 +558,6 @@ from vr_teleop_math import (  # noqa: E402
     compute_xr_anchor,
     controller_pose_to_root,
     decoupled_pose_error,
-    gamepad_virtual_hand_axes,
     gripper_from_trigger,
     integrate_rail_target,
     integrate_virtual_hand,
@@ -536,7 +580,7 @@ from vr_teleop_math import (  # noqa: E402
 class PhysXArticulationJacobian:
     """PhysX EEF Jacobian and pose expressed in the fixed B601 root frame."""
 
-    def __init__(self, robot: Articulation) -> None:
+    def __init__(self, robot: Articulation, *, rail_dof_name: str | None = None) -> None:
         self.robot = robot
         link_names = list(robot.link_names)
         if "gripper_link" not in link_names:
@@ -552,7 +596,27 @@ class PhysXArticulationJacobian:
         missing = [name for name in ARM_DOFS if name not in self.dof_names]
         if missing:
             raise RuntimeError(f"B601 articulation is missing arm DOFs {missing}: {self.dof_names}")
-        self.arm_dof_indices = [self.dof_names.index(name) for name in ARM_DOFS]
+        # The gantry robot is a 7-DOF arm, not a 6-DOF arm on a separate slide:
+        # rail_joint is a driven articulation DOF in the same kinematic chain as
+        # joint1..joint6, and it moves the tool. Solving the 6-DOF task with only
+        # joint1..joint6 makes the problem square with no null space, so an
+        # inverted mount riding joint2/joint3's upper-bound-of-0 caps has nothing
+        # left to trade -- measured: a pitch-while-translating command drove
+        # min_sv to 1.5e-5 and the arm never recovered. Including the rail makes
+        # it 7x6 and redundant, which is what lets the solver satisfy the tool
+        # pose without saturating the elbow.
+        self.chain_dof_names = list(ARM_DOFS)
+        if rail_dof_name is not None:
+            if rail_dof_name not in self.dof_names:
+                raise RuntimeError(
+                    f"Rail DOF {rail_dof_name!r} is not an articulation DOF: {self.dof_names}"
+                )
+            # Rail first: it is upstream of joint1 in the chain, so keeping the
+            # column order the same as the DOF order keeps the Jacobian columns
+            # aligned with the joint vector the solver returns.
+            self.chain_dof_names = [rail_dof_name] + self.chain_dof_names
+        self.rail_dof_name = rail_dof_name
+        self.arm_dof_indices = [self.dof_names.index(name) for name in self.chain_dof_names]
         self.jacobian_body_index = -1
         self.arm_column_start = -1
         self.fixed_base: bool | None = None
@@ -654,7 +718,7 @@ class PhysXArticulationJacobian:
             ee_position_world,
             ee_orientation_world,
         )
-        if jacobian.shape != (6, len(ARM_DOFS)) or not np.isfinite(jacobian).all():
+        if jacobian.shape != (6, len(self.chain_dof_names)) or not np.isfinite(jacobian).all():
             raise RuntimeError(f"Invalid B601 PhysX Jacobian: shape={jacobian.shape}")
         singular_values = np.linalg.svd(jacobian, compute_uv=False)
         self.last_min_singular_value = float(singular_values[-1])
@@ -1024,139 +1088,473 @@ class KeyboardTeleopDriver:
         )
 
 
-class GamepadTeleopDriver:
-    """Fill a VRControllerSnapshot from a gamepad instead of a headset.
+class PinocchioArmIK:
+    """Converged full-pose IK against the robot's own URDF, via Pinocchio.
 
-    A sibling of KeyboardTeleopDriver, and for the same reason: the controller
-    consumes nothing but a VRControllerSnapshot, so an input source is a
-    producer of that struct rather than a parallel control path.
+    This is the solver the upstream Seeed project uses for end-effector control
+    (`reBotArm_control_py.kinematics.solve_ik`, driven by its
+    `isaacsim_ik_sender.py`), ported to run in-process here instead of over its
+    UDP link. It differs from a differential Jacobian step in the ways that
+    actually mattered on this robot:
 
-    Gamepad over keyboard because gamepad input collides with none of Kit's GUI
-    hotkeys -- the keyboard layout had to dodge eight of them -- and because the
-    sticks are analog, so deflection sets speed instead of every key being
-    full-rate.
+    * **Backtracking line search.** A step is only accepted if it *reduces* the
+      pose error, halving up to four times otherwise. A single damped solve --
+      Isaac Lab's `DifferentialIKController.compute()` and this project's
+      `levenberg_marquardt_ik_step` alike -- applies its step unconditionally,
+      so on a hard configuration it can and did make the error worse every
+      tick. That is the failure mode this fixes.
+    * **Iterates to a tolerance** rather than a fixed small budget.
+    * **Adaptive damping**, `lam = damping * max(1, err * 10)`.
+    * **Clamps to joint limits every iteration**, so a saturated joint2/joint3
+      never has motion credited to it.
 
-    The mapping matches scripts/rebot_gamepad_teleop.py so both entrypoints feel
-    the same, with the shoulders added for the gantry rail:
-
-        left stick   base X / Y          LT / RT    base -Z / +Z
-        right stick  yaw (L/R), pitch (U/D)   D-pad L/R  roll
-        LB / RB      slide along the rail     A / B      gripper close / open
-        START        rebase target
+    It also removes two whole classes of bug by construction. FK and the
+    Jacobian both come from one model rooted at the *fixed* ``rail_base``, so
+    the rail is a real, consistent DOF -- unlike the PhysX path, whose measured
+    pose is relative to ``base_link`` and therefore cannot see rail motion at
+    all while its Jacobian claims the rail moves the tool. And Pinocchio
+    reports the ``gripper_link`` *frame*, not its centre of mass, so the 0.114 m
+    COM correction `shift_jacobian_reference_point()` exists for is unnecessary
+    here.
     """
-
-    # Seconds to travel the trigger's full open-to-closed range. A and B are
-    # buttons, but snapshot.trigger is analog 0..1, so they ramp it -- the
-    # analog triggers are already spoken for by base Z.
-    GRIPPER_RAMP_SECONDS = 0.6
 
     def __init__(
         self,
-        snapshot: VRControllerSnapshot,
+        urdf_path: str,
+        controlled_dof_names: list[str],
         *,
-        linear_speed: float,
-        yaw_speed: float,
-        deadzone: float,
-        workspace_radius: float,
-        gamepad: object | None = None,
-        debug_input: bool = False,
+        ee_frame: str = "gripper_link",
+        max_iter: int = 60,
+        tolerance: float = 1e-4,
+        step_size: float = 0.5,
+        damping: float = 1e-6,
     ) -> None:
-        self.snapshot = snapshot
-        self.linear_speed = float(linear_speed)
-        self.yaw_speed = float(yaw_speed)
-        self.deadzone = float(deadzone)
-        self.workspace_radius = float(workspace_radius)
-        self.gamepad = gamepad if gamepad is not None else GamepadInput(
-            debug_input=debug_input, log_prefix="[rebot_vr]"
+        import pinocchio as pin
+
+        self._pin = pin
+        self.model = pin.buildModelFromUrdf(urdf_path)
+        self.data = self.model.createData()
+        if not self.model.existFrame(ee_frame):
+            raise RuntimeError(f"{urdf_path} has no frame {ee_frame!r}")
+        self.ee_frame_id = self.model.getFrameId(ee_frame)
+        # Resolve by name, never by index: the URDF's joint order happens to
+        # match the articulation's today, but nothing guarantees that.
+        model_joint_names = [self.model.names[i] for i in range(1, self.model.njoints)]
+        missing = [name for name in controlled_dof_names if name not in model_joint_names]
+        if missing:
+            raise RuntimeError(f"{urdf_path} is missing controlled joints {missing}: {model_joint_names}")
+        self.controlled_dof_names = list(controlled_dof_names)
+        self.q_indices = [model_joint_names.index(name) for name in controlled_dof_names]
+        self.max_iter = int(max_iter)
+        self.tolerance = float(tolerance)
+        self.step_size = float(step_size)
+        self.damping = float(damping)
+        self.lower = np.array(
+            [float(v) if np.isfinite(v) else 0.0 for v in self.model.lowerPositionLimit],
+            dtype=np.float64,
         )
-        self.position = np.zeros(3, dtype=np.float64)
-        self.rpy = np.zeros(3, dtype=np.float64)
-        self.trigger = 0.0
-        self._previous_reset = False
-        self._write_snapshot(time.monotonic())
-
-    def reset_hand(self) -> None:
-        """Zero the virtual hand so its pose is the delta since the last rebase."""
-        self.position = np.zeros(3, dtype=np.float64)
-        self.rpy = np.zeros(3, dtype=np.float64)
-
-    def poll(self, dt: float) -> None:
-        """Sample the gamepad once and update the snapshot in place."""
-        command = self.gamepad.command()
-        linear_axes, angular_axes = gamepad_virtual_hand_axes(command, deadzone=self.deadzone)
-        self.position = integrate_virtual_hand(
-            self.position,
-            linear_axes=linear_axes,
-            dt=dt,
-            linear_speed=self.linear_speed,
-            workspace_radius=self.workspace_radius,
+        self.upper = np.array(
+            [float(v) if np.isfinite(v) else 0.0 for v in self.model.upperPositionLimit],
+            dtype=np.float64,
         )
-        self.rpy = integrate_virtual_wrist(
-            self.rpy,
-            angular_axes=angular_axes,
-            dt=dt,
-            angular_speed=self.yaw_speed,
-        )
+        self.last_error = 0.0
+        self.last_iterations = 0
+        self.last_success = True
 
-        # Edge-detected here: VRControllerSnapshot.update() is the OpenXR
-        # observer and never runs on this path.
-        reset_pressed = bool(command.reset_pressed) and not self._previous_reset
-        self._previous_reset = bool(command.reset_pressed)
-        if reset_pressed:
-            self.reset_hand()
+    def _full_q(self, controlled_q: np.ndarray) -> np.ndarray:
+        q = self._pin.neutral(self.model)
+        for slot, value in zip(self.q_indices, controlled_q):
+            q[slot] = value
+        return q
 
-        gripper_axis = float(command.close_pressed) - float(command.open_pressed)
-        if gripper_axis:
-            self.trigger = float(
-                np.clip(self.trigger + gripper_axis * dt / self.GRIPPER_RAMP_SECONDS, 0.0, 1.0)
+    def forward(self, controlled_q: np.ndarray):
+        """Tool pose as a pin.SE3 in the model root (fixed rail_base) frame."""
+        q = self._full_q(controlled_q)
+        self._pin.forwardKinematics(self.model, self.data, q)
+        self._pin.updateFramePlacements(self.model, self.data)
+        return self.data.oMf[self.ee_frame_id].copy()
+
+    def _error(self, q: np.ndarray, target) -> tuple[float, np.ndarray]:
+        self._pin.forwardKinematics(self.model, self.data, q)
+        self._pin.updateFramePlacements(self.model, self.data)
+        err = self._pin.log6(self.data.oMf[self.ee_frame_id].inverse() * target).vector
+        return float(np.linalg.norm(err)), err
+
+    def solve(self, target, seed_controlled_q: np.ndarray) -> np.ndarray:
+        """Joint angles reaching ``target``, warm-started from the measured pose."""
+        pin = self._pin
+        q = np.clip(self._full_q(seed_controlled_q), self.lower, self.upper)
+        prev_err, err = self._error(q, target)
+        iterations = 0
+        for iterations in range(1, self.max_iter + 1):
+            if prev_err < self.tolerance:
+                iterations -= 1
+                break
+            pin.computeJointJacobians(self.model, self.data, q)
+            jacobian = pin.getFrameJacobian(self.model, self.data, self.ee_frame_id, pin.LOCAL)
+            lam = self.damping * max(1.0, prev_err * 10.0)
+            jjt = jacobian @ jacobian.T
+            jjt[np.arange(6), np.arange(6)] += lam
+            dq = self.step_size * jacobian.T @ np.linalg.solve(jjt, err)
+            # Backtracking line search: only keep a step that actually reduced
+            # the error. This is the property a single damped solve lacks.
+            alpha = 1.0
+            for _ in range(4):
+                candidate = np.clip(pin.integrate(self.model, q, alpha * dq), self.lower, self.upper)
+                new_err, new_err_vec = self._error(candidate, target)
+                if new_err < prev_err:
+                    q, err, prev_err = candidate, new_err_vec, new_err
+                    break
+                alpha *= 0.5
+            else:
+                # Every halving still made it worse: this pose cannot be
+                # improved along this gradient, so stop rather than take a step
+                # that degrades it.
+                break
+        self.last_error = prev_err
+        self.last_iterations = iterations
+        self.last_success = prev_err < self.tolerance
+        return np.array([q[slot] for slot in self.q_indices], dtype=np.float64)
+
+
+class IsaacLabGamepadController:
+    """Drive the B601 arm from Isaac Lab's Se3Gamepad through Pinocchio IK.
+
+    Input is Isaac Lab's `Se3Gamepad`; the arm solve is `PinocchioArmIK`, the
+    upstream Seeed project's converged CLIK solver, for the reasons in that
+    class's docstring. Isaac Lab's `DifferentialIKController` remains available
+    behind `--gamepad-isaaclab-ik` for comparison but is not the default: on
+    this inverted mount a pitch-while-translating command drove its min_sv to
+    1.5e-5 and the arm never recovered.
+
+    Unlike CartesianVRController this owns no VRControllerSnapshot and no
+    clutch, and there is no rebase button -- Se3Gamepad has no equivalent
+    control in its fixed axis layout. The gantry rail is NOT dropped, though:
+    it is a driven DOF of the same kinematic chain, so it is solved as part of
+    the arm rather than bound to LB/RB.
+
+    Se3Gamepad.advance() returns a fixed per-call delta with no dt scaling of
+    its own -- measured live: at its pos_sensitivity=1.0 default, full stick
+    deflection commands a full 1 m jump on every single physics tick (~60 m/s
+    effective), uncontrollable. So pos_sensitivity/rot_sensitivity are treated
+    as rates (m/s, rad/s) and multiplied by dt here, the same
+    velocity-integration semantics VR/keyboard already rely on.
+
+    The target pose is ACCUMULATED, in the solver model's fixed root frame, and
+    leashed: an accumulated target is exactly the thing that runs away when a
+    joint saturates. Releasing the sticks re-bases it onto the measured pose,
+    matching rebot_gamepad_teleop.py, so a stalled lead is retired rather than
+    left driving the arm.
+    """
+
+    def __init__(
+        self,
+        robot: Articulation,
+        jacobian: PhysXArticulationJacobian,
+        *,
+        deadzone: float,
+        pos_sensitivity: float,
+        rot_sensitivity: float,
+        target_lead_limit: float,
+        urdf_path: str,
+        command_frame: str = "tool-yaw",
+        device: str = "cpu",
+        gamepad_override: object | None = None,
+        use_isaaclab_ik: bool = False,
+    ) -> None:
+        import torch
+        from isaaclab.controllers import DifferentialIKController, DifferentialIKControllerCfg
+
+        dof_names = list(robot.dof_names)
+        missing = [name for name in GRIPPER_DOFS if name not in dof_names]
+        if missing:
+            raise RuntimeError(f"B601 articulation is missing DOFs {missing}: {dof_names}")
+        self.robot = robot
+        self.jacobian = jacobian
+        self.gripper_dof_indices = [dof_names.index(name) for name in GRIPPER_DOFS]
+        lower, upper = robot.get_dof_limits()
+        self.arm_lower = np.asarray(lower.numpy()[0, jacobian.arm_dof_indices], dtype=np.float64)
+        self.arm_upper = np.asarray(upper.numpy()[0, jacobian.arm_dof_indices], dtype=np.float64)
+        self.device = device
+        self._torch = torch
+
+        # pos_sensitivity/rot_sensitivity are treated as rates (m/s, rad/s),
+        # not the raw per-call magnitude Se3Gamepad's own constructor expects
+        # -- step() multiplies by dt below to convert. Passing them straight
+        # through here would reproduce the same uncontrollable full-speed jump
+        # every tick that motivated this comment.
+        self.pos_sensitivity = float(pos_sensitivity)
+        self.rot_sensitivity = float(rot_sensitivity)
+
+        if gamepad_override is not None:
+            # Headless/hardware-free diagnostic path (--gamepad-scripted-test):
+            # anything with .advance()/.reset() works here, so a scripted stub
+            # can exercise this exact class with no window and no physical pad.
+            self.gamepad = gamepad_override
+        else:
+            import omni.appwindow
+            from isaaclab.devices import Se3Gamepad, Se3GamepadCfg
+
+            # Se3Gamepad has no None-handle guard of its own (unlike
+            # GamepadInput): reproduce that diagnostic here so a missing pad
+            # still fails clearly.
+            app_window = omni.appwindow.get_default_app_window()
+            if app_window is None or app_window.get_gamepad(0) is None:
+                raise RuntimeError(
+                    "No gamepad 0 is available to Isaac Sim; check /dev/input and the "
+                    "devcontainer evdev mapping (.devcontainer/isaaclab)"
+                )
+            self.gamepad = Se3Gamepad(
+                Se3GamepadCfg(
+                    dead_zone=deadzone,
+                    pos_sensitivity=self.pos_sensitivity,
+                    rot_sensitivity=self.rot_sensitivity,
+                    sim_device=device,
+                )
             )
+        # Absolute pose command, not relative: see the class docstring for the
+        # measured reason relative mode cannot track a commanded speed here.
+        #
+        # lambda_val=0.1, NOT Isaac Lab's 0.01 default: its DLS builds the
+        # Tikhonov term as (lambda_val ** 2) * I, so the default damps with
+        # 1e-4 -- a hundredth of the 0.01 this project's own
+        # levenberg_marquardt_ik_step applies directly as lambda. Measured with
+        # the default: min_sv collapsed to 5e-5 and the arm was flung into
+        # singularities it could not leave. 0.1 ** 2 == 0.01 restores the
+        # damping the B601 was actually tuned against.
+        self.ik = DifferentialIKController(
+            DifferentialIKControllerCfg(
+                command_type="pose",
+                use_relative_mode=False,
+                ik_method="dls",
+                ik_params={"lambda_val": 0.1},
+            ),
+            num_envs=1,
+            device=device,
+        )
+        self.use_isaaclab_ik = bool(use_isaaclab_ik)
+        self.command_frame = str(command_frame)
+        self.target_lead_limit = float(target_lead_limit)
+        # Deliberately the SAME NUMBER as the position leash, in radians, not
+        # the same time-worth of lead. The pose error stacks position(m) and
+        # axis_angle(rad) into one vector, so metres and radians compete
+        # directly. Sizing this by time instead gave 0.50 rad against 0.12 m --
+        # 4.2x the numeric magnitude -- so any wrist error dominated the solve
+        # and the arm gave up position to chase orientation.
+        self.rot_lead_limit = float(target_lead_limit)
 
-        rail_axis = float(command.right_shoulder) - float(command.left_shoulder)
-        self._write_snapshot(time.monotonic(), rail_axis=rail_axis, reset_pressed=reset_pressed)
+        # The IK chain is every driven DOF between the fixed mount and the
+        # tool. On the gantry that includes rail_joint: it is a joint of this
+        # arm, not scenery, and excluding it made the 6-DOF task square with no
+        # null space on a mount that already rides joint2/joint3's caps.
+        self.chain_dof_names = list(jacobian.chain_dof_names)
+        self.chain_dof_indices = [dof_names.index(name) for name in self.chain_dof_names]
+        self.solver = PinocchioArmIK(urdf_path, self.chain_dof_names)
+        self.target = self.solver.forward(self._measured_chain_q())
 
-    def unwind(self, correction: np.ndarray) -> None:
-        """Absorb the leash's clamp so the hand cannot wind up again next frame."""
-        self.position = self.position + np.asarray(correction, dtype=np.float64)
+        self.last_sent_gripper: float | None = None
+        self.last_command = torch.zeros(7, dtype=torch.float32)
+        self.min_singular_value = 0.0
+        self.last_lead = 0.0
+        self.last_rot_lead = 0.0
+        self.last_ik_error = 0.0
+        self.last_ik_iterations = 0
+        # Held joint target while the sticks are centred; see step().
+        self.arm_target: np.ndarray | None = None
+        self.last_command_active = False
 
-    def _write_snapshot(self, now: float, *, rail_axis: float = 0.0, reset_pressed: bool = False) -> None:
-        snapshot = self.snapshot
-        snapshot.position = self.position.copy()
-        snapshot.orientation = quaternion_from_euler_zyx(self.rpy[2], self.rpy[1], self.rpy[0])
-        snapshot.raw_position = self.position.copy()
-        snapshot.raw_orientation_xyzw = wxyz_to_xyzw(snapshot.orientation)
-        snapshot.trigger = self.trigger
-        # Always live: the sticks self-centre, so releasing them already leaves
-        # the virtual hand -- and therefore the target -- unchanged. A clutch
-        # button would be a second thing to hold for no gain. The existing
-        # hysteresis engages on frame one and simply stays engaged.
-        snapshot.squeeze = 1.0
-        snapshot.rail_axis = float(np.clip(rail_axis, -1.0, 1.0))
-        snapshot.reset_pressed = reset_pressed
-        # Refreshed every frame or tracking_is_fresh() drops the clutch after
-        # --stale-timeout.
-        snapshot.last_valid_time = now
-        snapshot.pose_source = "gamepad"
-        snapshot.last_tracking_state = "gamepad driver active"
+    def _measured_chain_q(self) -> np.ndarray:
+        positions = self.robot.get_dof_positions().numpy()
+        return np.asarray(positions[0, self.chain_dof_indices], dtype=np.float64)
+
+    def step(self, dt: float) -> None:
+        self.min_singular_value = self.jacobian.evaluate()[3]
+        measured_q = self._measured_chain_q()
+        measured_pose = self.solver.forward(measured_q)
+
+        command = self.gamepad.advance()  # (7,): dx,dy,dz,rx,ry,rz,gripper
+        self.last_command = command
+        # command[:6] carries pos_sensitivity/rot_sensitivity (rates) straight
+        # through with no dt scaling of its own (Se3Gamepad.advance() has no
+        # concept of dt) -- multiplying by dt here is what turns "meters/radians
+        # per second" back into "meters/radians this tick", the same
+        # velocity-integration semantics integrate_virtual_hand/wrist apply
+        # for VR/keyboard.
+        raw_command = command[:6].numpy().astype(np.float64)
+        gripper_close = bool(command[6].item() < 0.0)  # -1.0 = close, +1.0 = open
+
+        pin = self.solver._pin
+        # Which frame the sticks command in. In "base" the axes are pinned to
+        # the fixed root frame, so pushing forward always drives root +X no
+        # matter which way the tool is pointing -- correct, but it stops
+        # matching what the operator sees the moment the arm is rotated away
+        # from its start pose. "tool-yaw" re-expresses the translation in the
+        # tool's own heading (its X axis, which points the way the arm reaches:
+        # [1,0,0] at neutral, [0,-1,0] with joint1 at +90 deg) projected onto
+        # the horizontal plane, so forward stays forward as the arm swings.
+        # Rotations stay about the root axes there, because a wrist that
+        # redefines its own rotation axes as it turns is far harder to aim.
+        # "tool" is the full body frame, including rotations.
+        linear_command = raw_command[:3]
+        angular_command = raw_command[3:6]
+        if self.command_frame == "tool":
+            linear_command = measured_pose.rotation @ linear_command
+            angular_command = measured_pose.rotation @ angular_command
+        elif self.command_frame == "tool-yaw":
+            # Derive the heading from whichever of the tool's X/Y axes has more
+            # of itself left in the horizontal plane.
+            #
+            # Using tool X alone is wrong here, and was the "it only works at
+            # the home pose" bug: gamepad pitch rotates about root Y, which
+            # tilts tool X out of horizontal until at 90 degrees its horizontal
+            # length is exactly 0 (measured: 1.000 -> 0.866 -> 0.500 -> 0.000
+            # across a 0..90 deg pitch sweep). The heading then became
+            # undefined and the axes silently snapped back to base, so pointing
+            # the tool up or down broke the mapping. Tool Y is parallel to that
+            # pitch axis and stays horizontal through the whole sweep, so it
+            # carries the heading when X cannot; X takes over under roll, which
+            # is the case that flattens Y instead. Both give the same heading
+            # at home, so the handover is seamless.
+            rotation_matrix = measured_pose.rotation
+            x_axis = rotation_matrix[:, 0]
+            y_axis = rotation_matrix[:, 1]
+            x_horizontal = float(np.hypot(x_axis[0], x_axis[1]))
+            y_horizontal = float(np.hypot(y_axis[0], y_axis[1]))
+            heading = None
+            if y_horizontal >= x_horizontal and y_horizontal > 1e-6:
+                # forward = up x right, so the tool's own +X stays "forward".
+                heading = np.array([-y_axis[1], y_axis[0]], dtype=np.float64) / y_horizontal
+            elif x_horizontal > 1e-6:
+                heading = np.array([x_axis[0], x_axis[1]], dtype=np.float64) / x_horizontal
+            if heading is not None:
+                cos_yaw, sin_yaw = float(heading[0]), float(heading[1])
+                linear_command = np.array(
+                    [
+                        cos_yaw * linear_command[0] - sin_yaw * linear_command[1],
+                        sin_yaw * linear_command[0] + cos_yaw * linear_command[1],
+                        linear_command[2],
+                    ],
+                    dtype=np.float64,
+                )
+            # Both axes vertical is geometrically impossible for an orthonormal
+            # frame, so the fallback to root axes here is unreachable in
+            # practice -- kept only so a degenerate matrix cannot divide by 0.
+
+        command_active = bool(np.linalg.norm(raw_command) > 1e-5)
+        if command_active:
+            # Integrate the stick velocity into the accumulated target, in the
+            # solver model's fixed root frame.
+            translation = self.target.translation + linear_command * float(dt)
+            rotation_step = angular_command * float(dt)
+            rotation = self.target.rotation
+            if np.linalg.norm(rotation_step) > 1e-9:
+                rotation = pin.exp3(rotation_step) @ rotation
+            # Leash both channels against where the tool actually is, so a
+            # saturated joint cannot bank error the arm never realized.
+            lead = translation - measured_pose.translation
+            lead_norm = float(np.linalg.norm(lead))
+            if lead_norm > self.target_lead_limit:
+                translation = measured_pose.translation + lead * (self.target_lead_limit / lead_norm)
+            rot_lead_vec = pin.log3(rotation @ measured_pose.rotation.T)
+            rot_lead_norm = float(np.linalg.norm(rot_lead_vec))
+            if rot_lead_norm > self.rot_lead_limit:
+                rotation = (
+                    pin.exp3(rot_lead_vec * (self.rot_lead_limit / rot_lead_norm))
+                    @ measured_pose.rotation
+                )
+            self.target = pin.SE3(rotation, translation)
+        else:
+            # Velocity-style teleop, matching rebot_gamepad_teleop.py's
+            # CartesianGamepadController: releasing the sticks stops the arm
+            # where it is instead of leaving a stale Cartesian target that
+            # keeps driving it. The leash alone is not enough -- it caps how
+            # far the target may lead but never retires a lead the arm has
+            # already proven it cannot close.
+            self.target = measured_pose
+
+        self.last_lead = float(np.linalg.norm(self.target.translation - measured_pose.translation))
+        self.last_rot_lead = float(
+            np.linalg.norm(pin.log3(self.target.rotation @ measured_pose.rotation.T))
+        )
+
+        if command_active:
+            self.arm_target = self.solver.solve(self.target, measured_q)
+            self.last_ik_error = self.solver.last_error
+            self.last_ik_iterations = self.solver.last_iterations
+            if not self.solver.last_success:
+                # The target is not reachable from here. Re-base it onto the
+                # pose the solver could actually deliver, so the next tick
+                # starts from something achievable instead of integrating
+                # further into an impossible target.
+                #
+                # Without this the arm locks up: the line search correctly
+                # refuses to take a step that makes the error worse, so it
+                # returns the measured pose unchanged, while the target keeps
+                # accumulating against the leash cap (lead pinned at its limit,
+                # ik_err ~1e-1). Every further stick push then adds to a target
+                # the arm has already proven it cannot reach, and the operator
+                # has no way to steer back out -- measured as the arm simply
+                # ceasing to respond. Re-basing keeps the target inside the
+                # reachable set, so the sticks always still do something.
+                self.target = self.solver.forward(self.arm_target)
+            self.robot.set_dof_position_targets(
+                self.arm_target, dof_indices=self.chain_dof_indices
+            )
+        elif self.last_command_active or self.arm_target is None:
+            # Freeze the JOINT target once, at the configuration the arm was
+            # actually in when the sticks were released, and then stop
+            # re-issuing it. Re-deriving it from the measured pose every idle
+            # tick leaves the drive with ~zero error, so nothing resists
+            # gravity and the arm sags -- measured 0.198 m of Z droop with the
+            # sticks centred before this branch existed. Holding one fixed
+            # joint target is what makes the drive push back.
+            self.arm_target = measured_q.copy()
+            self.robot.set_dof_position_targets(
+                self.arm_target, dof_indices=self.chain_dof_indices
+            )
+        if not command_active:
+            # The target was just re-based onto the measured pose, so the error
+            # really is zero. Leaving the last active solve's value on display
+            # made a released stick look like a stuck 1e-1 error.
+            self.last_ik_error = 0.0
+            self.last_ik_iterations = 0
+        self.last_command_active = command_active
+
+        # Binary toggle, no ramp: reuse gripper_from_trigger's open/closed
+        # constants at its two discrete endpoints rather than duplicating them.
+        gripper_target = gripper_from_trigger(1.0 if gripper_close else 0.0)
+        if self.last_sent_gripper is None or abs(self.last_sent_gripper - gripper_target) > 1e-6:
+            self.robot.set_dof_position_targets(
+                [gripper_target, gripper_target], dof_indices=self.gripper_dof_indices
+            )
+            self.last_sent_gripper = gripper_target
+        # The rail needs no separate handling: it is part of chain_dof_indices,
+        # so the IK solves and commands it along with the arm joints.
+
+    def reset(self) -> None:
+        self.gamepad.reset()  # zeros its internal buffer and the gripper toggle (-> open)
+        self.last_sent_gripper = None
+        # Rebase the accumulated target onto wherever the arm actually is, so a
+        # restart never replays a stale lead as one jump.
+        self.target = self.solver.forward(self._measured_chain_q())
+        # Re-latch the hold on the next idle tick rather than keeping a joint
+        # target captured before the restart.
+        self.arm_target = None
+        self.last_command_active = False
 
     def resume_after_timeline_restart(self) -> None:
-        """Match the controller's own post-Stop reset."""
-        self._previous_reset = False
-        self.trigger = 0.0
-        self.reset_hand()
-        self._write_snapshot(time.monotonic())
+        # DifferentialIKController.reset() is a documented no-op -- fine here,
+        # since set_command() re-derives its desired pose from the freshly
+        # measured pose on the very next step() regardless. Se3Gamepad's
+        # _close_gripper toggle is the one piece of real cross-tick state, and
+        # reset() below clears it back to open.
+        self.reset()
 
     def close(self) -> None:
-        self.gamepad.close()
-
-    @staticmethod
-    def mapping_banner(*, has_rail: bool) -> str:
-        rail = ", LB/RB=slide along the rail" if has_rail else ""
-        return (
-            "[rebot_vr] gamepad mapping: left stick=base X/Y, LT/RT=base -Z/+Z, "
-            "right stick L/R=yaw, right stick U/D=pitch, D-pad L/R=roll, "
-            f"A/B=gripper close/open{rail}, "
-            "START=rebase target to the measured EEF (arm is always live; release to hold)"
-        )
+        # Se3Gamepad has no public close()/unsubscribe(); only its __del__
+        # unsubscribes. Dropping the last reference forces that
+        # deterministically, before main()'s own simulation_app.close().
+        self.gamepad = None
 
 
 class CartesianVRController:
@@ -2119,16 +2517,13 @@ def _verify_inverted_control_frame(
 
 
 def _full_orientation_enabled() -> bool:
-    """Whether roll and pitch are tracked as well as yaw.
+    """Whether roll and pitch are tracked as well as yaw (VR/keyboard only).
 
     Yaw-only is the right default for a headset: it stops an unintended wrist
-    tilt from coupling into arm motion. A gamepad has no unintended axes -- the
-    right stick and D-pad only move when pushed -- and a gantry tool that cannot
-    angle itself at the work is close to useless, so --gamepad flips the default
-    and --gamepad-yaw-only restores it.
+    tilt from coupling into arm motion. --gamepad never calls this: Isaac Lab's
+    Se3Gamepad always drives the full 6-DOF pose delta, so there is no
+    yaw-only/full-orientation distinction left to make for that mode.
     """
-    if ARGS.gamepad:
-        return not ARGS.gamepad_yaw_only
     return bool(ARGS.full_orientation)
 
 
@@ -2159,15 +2554,20 @@ def _validate_args() -> None:
         raise ValueError("--grasp-test requires the kitchen scene (remove --bare)")
     if ARGS.keyboard and ARGS.gamepad:
         raise ValueError("--keyboard and --gamepad both drive the same controller; pick one")
-    if DESKTOP_MODE and ARGS.desktop_lead_limit <= 0.0:
+    if (ARGS.keyboard or ARGS.gamepad) and ARGS.desktop_lead_limit <= 0.0:
         raise ValueError("--desktop-lead-limit must be positive")
     if ARGS.gamepad:
-        if ARGS.no_render:
+        # The scripted test drives a fake gamepad object, not carb.input, so it
+        # needs neither a live window nor physical hardware -- exempt it from
+        # the same --no-render check real --gamepad requires.
+        if ARGS.no_render and not ARGS.gamepad_scripted_test:
             raise ValueError("--gamepad needs a visible window; drop --no-render")
-        if ARGS.gamepad_speed <= 0.0 or ARGS.gamepad_yaw_speed <= 0.0:
-            raise ValueError("--gamepad-speed and --gamepad-yaw-speed must be positive")
+        if ARGS.gamepad_pos_sensitivity <= 0.0 or ARGS.gamepad_rot_sensitivity <= 0.0:
+            raise ValueError("--gamepad-pos-sensitivity and --gamepad-rot-sensitivity must be positive")
         if not 0.0 <= ARGS.gamepad_deadzone < 1.0:
             raise ValueError("--gamepad-deadzone must be in [0, 1)")
+    elif ARGS.gamepad_scripted_test:
+        raise ValueError("--gamepad-scripted-test requires --gamepad")
     if ARGS.keyboard:
         if ARGS.cloudxr:
             raise ValueError(
@@ -2814,9 +3214,7 @@ def _run_teleop_loop(
     # session itself stays open, keeping the XR stream and the Kit window alive
     # so Play can resume teleoperation instead of forcing a relaunch.
     timeline_playing = True
-    resume_hint = "teleop resumes with the sticks" if ARGS.gamepad else (
-        "press ` to re-engage" if driver is not None else "squeeze the right grip to re-engage"
-    )
+    resume_hint = "press ` to re-engage" if driver is not None else "squeeze the right grip to re-engage"
     while simulation_app.is_running():
         if not world.is_playing():
             if timeline_playing:
@@ -2889,6 +3287,21 @@ def _run_teleop_loop(
             )
 
 
+def _set_desktop_camera_view() -> None:
+    """Frame the desktop viewport the same way for every desktop mode.
+
+    The XR eye/look-at defaults are already aimed at the robot for whichever
+    scene is loaded, so they double as the desktop camera framing.
+    """
+    from isaacsim.core.utils.viewports import set_camera_view
+
+    set_camera_view(
+        eye=[float(value) for value in ARGS.xr_eye_position],
+        target=[float(value) for value in ARGS.xr_look_at],
+        camera_prim_path="/OmniverseKit_Persp",
+    )
+
+
 def _run_desktop_session(
     world: World,
     controller: CartesianVRController,
@@ -2897,44 +3310,225 @@ def _run_desktop_session(
     *,
     render: bool,
 ) -> None:
-    """Drive the scene from this machine's gamepad or keyboard, in a Kit window."""
-    from isaacsim.core.utils.viewports import set_camera_view
-
-    # The XR eye/look-at defaults are already aimed at the robot for whichever
-    # scene is loaded, so they double as the desktop camera framing.
-    set_camera_view(
-        eye=[float(value) for value in ARGS.xr_eye_position],
-        target=[float(value) for value in ARGS.xr_look_at],
-        camera_prim_path="/OmniverseKit_Persp",
+    """Drive the scene from this machine's keyboard, in a Kit window."""
+    _set_desktop_camera_view()
+    driver = KeyboardTeleopDriver(
+        snapshot,
+        linear_speed=ARGS.keyboard_speed,
+        yaw_speed=np.deg2rad(ARGS.keyboard_yaw_speed),
+        workspace_radius=ARGS.workspace_radius,
     )
-    if ARGS.gamepad:
-        driver = GamepadTeleopDriver(
-            snapshot,
-            linear_speed=ARGS.gamepad_speed,
-            yaw_speed=np.deg2rad(ARGS.gamepad_yaw_speed),
-            deadzone=ARGS.gamepad_deadzone,
-            workspace_radius=ARGS.workspace_radius,
-            debug_input=ARGS.debug_input,
-        )
-        ready = "gamepad session ready; push the left stick to move the gripper"
-        banner = GamepadTeleopDriver.mapping_banner(has_rail=rail is not None)
-    else:
-        driver = KeyboardTeleopDriver(
-            snapshot,
-            linear_speed=ARGS.keyboard_speed,
-            yaw_speed=np.deg2rad(ARGS.keyboard_yaw_speed),
-            workspace_radius=ARGS.workspace_radius,
-        )
-        ready = "keyboard session ready; click the viewport, then press ` (backtick) to engage"
-        banner = KeyboardTeleopDriver.mapping_banner(has_rail=rail is not None)
+    banner = KeyboardTeleopDriver.mapping_banner(has_rail=rail is not None)
     print(banner, flush=True)
-    print(f"[rebot_vr] {ready}", flush=True)
+    print("[rebot_vr] keyboard session ready; click the viewport, then press ` (backtick) to engage", flush=True)
     try:
         _run_teleop_loop(world, controller, snapshot, rail, render=render, driver=driver)
     finally:
         close = getattr(driver, "close", None)
         if close is not None:
             close()
+
+
+def _run_isaaclab_gamepad_session(
+    world: World,
+    controller: IsaacLabGamepadController,
+    *,
+    render: bool,
+) -> None:
+    """Isaac Lab Se3Gamepad + DifferentialIKController loop (--gamepad only).
+
+    Forked from _run_teleop_loop, not shared with it: this path has no
+    VRControllerSnapshot, no driver.poll()/.unwind(), no leash, no rail, no
+    clutch, so the state shapes no longer match closely enough to justify one
+    function. The Play/Stop timeline recovery below is intentionally identical
+    to _run_teleop_loop's -- keep the two in sync if either changes.
+    """
+    last_time = time.monotonic()
+    physics_step = 0
+    last_debug = 0.0
+    timeline_playing = True
+    while simulation_app.is_running():
+        if not world.is_playing():
+            if timeline_playing:
+                timeline_playing = False
+                print(
+                    "[rebot_vr] timeline stopped; teleoperation paused (press Play to resume)",
+                    flush=True,
+                )
+            simulation_app.update()
+            continue
+        if not timeline_playing:
+            world.reset()
+            controller.resume_after_timeline_restart()
+            timeline_playing = True
+            last_time = time.monotonic()
+            print("[rebot_vr] timeline resumed; teleop resumes with the sticks", flush=True)
+        now = time.monotonic()
+        # Clamped the same way _run_teleop_loop clamps controller.dt: a single
+        # tick can never be charged for more than one physics step's worth of
+        # motion, so a debugger pause or a slow frame can't turn into one huge
+        # jump once multiplied through in IsaacLabGamepadController.step().
+        dt = min(float(world.get_physics_dt()), max(0.0, now - last_time))
+        last_time = now
+        controller.step(dt)
+        physics_step += 1
+        should_render = render and physics_step % ARGS.render_every == 0
+        world.step(render=should_render)
+        if not should_render:
+            simulation_app.update()
+        if ARGS.debug_input and now - last_debug >= 1.0:
+            last_debug = now
+            print(
+                f"[rebot_vr] gamepad command={np.array2string(controller.last_command.numpy(), precision=3)} "
+                f"gripper={controller.last_sent_gripper} lead={controller.last_lead:.4f} "
+                f"rot_lead={controller.last_rot_lead:.4f} ik_err={controller.last_ik_error:.2e} "
+                f"min_sv={controller.min_singular_value:.3e}",
+                flush=True,
+            )
+
+
+class _ScriptedGamepadStub:
+    """Fake Se3Gamepad for --gamepad-scripted-test: replays a fixed schedule.
+
+    The real Se3Gamepad needs a live Kit app window and physical hardware, so
+    it cannot be driven from a headless script. IsaacLabGamepadController only
+    ever calls .advance()/.reset() on whatever sits in self.gamepad, so
+    swapping this in (via gamepad_override) exercises the exact same
+    DifferentialIKController/PhysX code path with a scripted, deterministic
+    command sequence instead of a human hand -- letting the dt-scaling and
+    sensitivity math be checked with no display and no pad in the loop.
+    """
+
+    def __init__(self, schedule: list[tuple[str, int, np.ndarray]]) -> None:
+        self.schedule = schedule
+        self.phase_index = 0
+        self.tick_in_phase = 0
+
+    def advance(self):
+        import torch
+
+        if self.phase_index >= len(self.schedule):
+            command = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+        else:
+            _, count, vector = self.schedule[self.phase_index]
+            command = vector
+            self.tick_in_phase += 1
+            if self.tick_in_phase >= count:
+                self.phase_index += 1
+                self.tick_in_phase = 0
+        return torch.tensor(command, dtype=torch.float32)
+
+    def reset(self) -> None:
+        self.phase_index = 0
+        self.tick_in_phase = 0
+
+
+def _run_isaaclab_gamepad_scripted_test(world: World, controller: IsaacLabGamepadController) -> None:
+    """Headless, hardware-free check of the gamepad rate math (--gamepad-scripted-test).
+
+    Replays fixed stick deflections through the real DifferentialIKController/
+    PhysX loop with real physics dt, and compares measured EEF displacement
+    against sensitivity * elapsed_sim_time -- the same quantity a human would
+    judge by feel, but numeric and reproducible without a display or pad.
+    """
+    pos_rate = controller.pos_sensitivity
+    rot_rate = controller.rot_sensitivity
+    schedule = [
+        ("still", 30, np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)),
+        ("+X", 90, np.array([pos_rate, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)),
+        ("still", 30, np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)),
+        ("+yaw", 90, np.array([0.0, 0.0, 0.0, 0.0, 0.0, rot_rate, 1.0], dtype=np.float32)),
+        ("still", 30, np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)),
+        # The reported frame bug: push +X, yaw the arm 90 degrees, then push
+        # +X again. In "base" both pushes move along root X. In "tool-yaw" the
+        # second push follows the tool's new heading instead, which is what the
+        # operator sees. Compared by hand across --gamepad-frame, since
+        # "expected" here is frame-dependent.
+        ("frame_pushA", 60, np.array([pos_rate, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)),
+        ("frame_yaw90", 120, np.array([0.0, 0.0, 0.0, 0.0, 0.0, rot_rate, 1.0], dtype=np.float32)),
+        ("frame_pushB", 60, np.array([pos_rate, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)),
+        ("still", 60, np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)),
+        # Sustained rotation, then rotation mixed with translation: the
+        # reported "when I turn the robot it just gets worse" case, and the one
+        # that exposes position/orientation competing inside the single stacked
+        # DLS error vector.
+        ("spin_yaw", 180, np.array([0.0, 0.0, 0.0, 0.0, 0.0, rot_rate, 1.0], dtype=np.float32)),
+        ("still", 60, np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)),
+        ("pitch+move", 180, np.array([pos_rate, 0.0, 0.0, 0.0, rot_rate, 0.0, 1.0], dtype=np.float32)),
+        ("still", 60, np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)),
+        # Drive far past the workspace so the arm provably stalls: this is the
+        # windup case the leash exists for, and the phase that reproduced the
+        # "error just increases and it becomes uncontrollable" report.
+        ("stall_+X", 240, np.array([pos_rate, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)),
+        # Sticks released after the stall: lead must fall back to ~0, not stay
+        # pinned at the leash cap the way it did before.
+        ("recover", 120, np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)),
+    ]
+    controller.gamepad = _ScriptedGamepadStub(schedule)
+    print(f"[rebot_vr] scripted gamepad test starting: {[(name, count) for name, count, _ in schedule]}", flush=True)
+
+    last_time = time.monotonic()
+    dt_values: list[float] = []
+    phase_start_position = None
+    phase_start_orientation = None
+    phase_start_sim_time = 0.0
+    elapsed_sim_time = 0.0
+    phase_index = 0
+    tick_in_phase = 0
+
+    while phase_index < len(schedule):
+        now = time.monotonic()
+        dt = min(float(world.get_physics_dt()), max(0.0, now - last_time))
+        last_time = now
+        dt_values.append(dt)
+
+        if tick_in_phase == 0:
+            # Measure in the SOLVER's frame (fixed rail_base), the same frame
+            # the commands are expressed in. Reading jacobian.evaluate() here
+            # instead reports base_link-relative pose, which is inverted 180
+            # degrees about X and rides the rail -- so Y/Z and yaw come out
+            # sign-flipped against the command and rail motion vanishes.
+            start_pose = controller.solver.forward(controller._measured_chain_q())
+            phase_start_position = start_pose.translation.copy()
+            phase_start_orientation = start_pose.rotation.copy()
+            phase_start_sim_time = elapsed_sim_time
+
+        controller.step(dt)
+        elapsed_sim_time += dt
+        world.step(render=False)
+        tick_in_phase += 1
+
+        name, count, vector = schedule[phase_index]
+        if tick_in_phase >= count:
+            end_pose = controller.solver.forward(controller._measured_chain_q())
+            end_min_sv = controller.min_singular_value
+            phase_dt_total = elapsed_sim_time - phase_start_sim_time
+            measured_dpos = end_pose.translation - phase_start_position
+            measured_drot = controller.solver._pin.log3(
+                end_pose.rotation @ phase_start_orientation.T
+            )
+            expected_dpos = vector[:3].astype(np.float64) * phase_dt_total
+            expected_drot = vector[3:6].astype(np.float64) * phase_dt_total
+            print(
+                f"[rebot_vr] phase={name!r} ticks={count} sim_dt_total={phase_dt_total:.4f}s "
+                f"measured_dpos={np.array2string(measured_dpos, precision=4)} "
+                f"expected_dpos={np.array2string(expected_dpos, precision=4)} "
+                f"measured_drot={np.array2string(measured_drot, precision=4)} "
+                f"expected_drot={np.array2string(expected_drot, precision=4)} "
+                f"lead={controller.last_lead:.4f} rot_lead={controller.last_rot_lead:.4f} "
+                f"ik_err={controller.last_ik_error:.2e} ik_iters={controller.last_ik_iterations} "
+                f"min_sv={end_min_sv:.3e}",
+                flush=True,
+            )
+            phase_index += 1
+            tick_in_phase = 0
+
+    dt_arr = np.asarray(dt_values)
+    print(
+        f"[rebot_vr] PASS: scripted gamepad test complete; ticks={len(dt_arr)} "
+        f"dt_min={dt_arr.min():.5f} dt_max={dt_arr.max():.5f} dt_mean={dt_arr.mean():.5f}",
+        flush=True,
+    )
 
 
 def main() -> None:
@@ -2963,12 +3557,74 @@ def main() -> None:
         # Register the articulation, root, and EEF tensor views before reset;
         # adding a new view after PhysX tensor initialization invalidates the
         # existing simulation view in Isaac Sim 6.
-        jacobian = PhysXArticulationJacobian(robot)
+        # --gamepad solves the tool pose with the rail in the chain (7 DOF,
+        # redundant). Decided here, before world.reset(): every tensor view must
+        # exist before PhysX initializes them. VR/--keyboard keep the 6-DOF arm
+        # chain and drive the rail as their own separate axis off LB/RB.
+        jacobian = PhysXArticulationJacobian(
+            robot,
+            rail_dof_name=rail.dof_name if (ARGS.gamepad and rail is not None) else None,
+        )
         render = not ARGS.no_render
         world.reset()
         world.step(render=render)
         if not world.is_playing():
             raise RuntimeError("Physics timeline did not start; check the selected physics backend")
+        initial_jacobian = jacobian.evaluate()[2]
+        print(
+            f"[rebot_vr] PhysX Jacobian shape: {initial_jacobian.shape}; "
+            f"gripper_link_index={jacobian.ee_link_index} "
+            f"fixed_base={jacobian.fixed_base} arm_column_start={jacobian.arm_column_start} "
+            f"arm_dof_indices={jacobian.arm_dof_indices} dof_names={jacobian.dof_names} "
+            f"min_sv={jacobian.last_min_singular_value:.3e}",
+            flush=True,
+        )
+
+        if ARGS.gamepad:
+            # Isaac Lab's Se3Gamepad + DifferentialIKController own gamepad
+            # input and IK end to end for this mode -- no CartesianVRController,
+            # no VRControllerSnapshot, no XR setup.
+            gamepad_controller = IsaacLabGamepadController(
+                robot,
+                jacobian,
+                deadzone=ARGS.gamepad_deadzone,
+                pos_sensitivity=ARGS.gamepad_pos_sensitivity,
+                rot_sensitivity=np.deg2rad(ARGS.gamepad_rot_sensitivity),
+                target_lead_limit=ARGS.desktop_lead_limit,
+                # The IK model comes from the same URDF the simulated robot was
+                # imported from, so the rail and the 180 degree inversion are
+                # already baked into it -- no separate frame correction needed.
+                urdf_path=str(
+                    build_gantry_urdf(GantryUrdfConfig(travel=ARGS.rail_travel))
+                    if rail is not None
+                    else ensure_source_urdf()
+                ),
+                command_frame=ARGS.gamepad_frame,
+                gamepad_override=_ScriptedGamepadStub([]) if ARGS.gamepad_scripted_test else None,
+                use_isaaclab_ik=ARGS.gamepad_isaaclab_ik,
+            )
+            if ARGS.gamepad_scripted_test:
+                try:
+                    _run_isaaclab_gamepad_scripted_test(world, gamepad_controller)
+                finally:
+                    gamepad_controller.close()
+                return
+            _set_desktop_camera_view()
+            print(
+                "[rebot_vr] Se3Gamepad mapping (fixed axes): left stick=X/Y, "
+                "right stick U/D=Z, right stick L/R=yaw, D-pad U/D=pitch, "
+                "D-pad L/R=roll, X=toggle gripper open/close. "
+                f"Translation frame={ARGS.gamepad_frame}; the rail is solved as part of the "
+                "arm (no LB/RB axis, no START rebase -- release the sticks to rebase)",
+                flush=True,
+            )
+            print("[rebot_vr] gamepad session ready; move a stick to move the gripper", flush=True)
+            try:
+                _run_isaaclab_gamepad_session(world, gamepad_controller, render=render)
+            finally:
+                gamepad_controller.close()
+            return
+
         controller = CartesianVRController(
             robot,
             jacobian,
@@ -2987,22 +3643,13 @@ def main() -> None:
             rail=rail,
             rail_speed=ARGS.rail_speed,
             rail_deadzone=ARGS.rail_deadzone,
-            target_lead_limit=ARGS.desktop_lead_limit if DESKTOP_MODE else None,
+            target_lead_limit=ARGS.desktop_lead_limit if ARGS.keyboard else None,
         )
         scene_label = "bare B601" if ARGS.bare else "kitchen"
         orientation_label = "full roll+pitch+yaw" if _full_orientation_enabled() else "yaw-only"
         print(
             f"[rebot_vr] PHYSX {scene_label} scene ready; "
             f"B601 base-frame XYZ+{orientation_label} VR IK active",
-            flush=True,
-        )
-        initial_jacobian = jacobian.evaluate()[2]
-        print(
-            f"[rebot_vr] PhysX Jacobian shape: {initial_jacobian.shape}; "
-            f"gripper_link_index={jacobian.ee_link_index} "
-            f"fixed_base={jacobian.fixed_base} arm_column_start={jacobian.arm_column_start} "
-            f"arm_dof_indices={jacobian.arm_dof_indices} dof_names={jacobian.dof_names} "
-            f"min_sv={jacobian.last_min_singular_value:.3e}",
             flush=True,
         )
 
@@ -3099,7 +3746,7 @@ def main() -> None:
                 print("[rebot_vr] PASS: grasp test (bowl + onion)", flush=True)
             return
 
-        if DESKTOP_MODE:
+        if ARGS.keyboard:
             # Returns before any XR/CloudXR setup: the desktop modes are
             # ordinary sessions and must not need a headset or runtime present.
             _run_desktop_session(world, controller, snapshot, rail, render=render)

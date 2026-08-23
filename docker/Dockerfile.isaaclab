@@ -1,0 +1,67 @@
+# Adds Isaac Lab (pinned release) on top of x-base.
+# build-essential/cmake/git are already present in x-base.
+#
+# Installed against the Isaac Sim binary already in the image rather than via
+# `pip install isaacsim`: the base image *is* an Isaac Sim install, so Isaac
+# Lab's documented binary flow (symlink _isaac_sim, then ./isaaclab.sh --install)
+# is the one that applies. The pip flow would pull a second, conflicting copy.
+#
+# See .env.isaaclab for why this pins the 3.0.0 line and not `main` -- `main`
+# targets Isaac Sim 4.5/5.0/5.1, and this repo is on 6.0.1.
+
+ARG DOCKER_NAME_SUFFIX=""
+FROM x-base${DOCKER_NAME_SUFFIX} AS isaaclab
+
+USER root
+
+# Isaac Lab's installer and several of its dependencies expect these.
+ARG DOCKER_ISAACLAB_PATH_ARG
+ENV ISAACLAB_PATH=${DOCKER_ISAACLAB_PATH_ARG}
+ENV ISAACSIM_PATH=${ISAACSIM_ROOT_PATH}
+ENV ISAACSIM_PYTHON_EXE=${ISAACSIM_ROOT_PATH}/python.sh
+
+# cmake/git come from x-base; these are the extras Isaac Lab's dependency tree
+# needs that a plain Isaac Sim image does not already carry.
+RUN --mount=type=cache,target=/var/cache/apt \
+    apt-get update && apt-get install -y --no-install-recommends \
+    libgl1 \
+    libglu1-mesa \
+    libsm6 \
+    libxext6 \
+    libxrender1 \
+    rsync \
+    unzip && \
+    apt-get -y autoremove && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Shallow-clone the pinned tag. --branch takes a tag as well as a branch, so
+# this stays a single-commit fetch rather than a full history download.
+ARG ISAACLAB_REF_ARG
+RUN git clone --depth 1 --branch ${ISAACLAB_REF_ARG} \
+    https://github.com/isaac-sim/IsaacLab.git ${ISAACLAB_PATH}
+
+# The symlink Isaac Lab resolves Isaac Sim through. Its scripts look for
+# _isaac_sim next to isaaclab.sh specifically; ISAACSIM_PATH alone is not enough.
+RUN ln -sfn ${ISAACSIM_ROOT_PATH} ${ISAACLAB_PATH}/_isaac_sim
+
+# Installs Isaac Lab's own packages plus the selected learning framework into
+# Isaac Sim's Python. Isaac Lab pulls its own CUDA-matched torch here; unlike
+# Dockerfile.curobo there is no pre-existing torch in x-base to conflict with,
+# so no bundled copy has to be removed first.
+ARG ISAACLAB_INSTALL_TARGET_ARG
+RUN --mount=type=cache,target=${DOCKER_USER_HOME}/.cache/pip \
+    cd ${ISAACLAB_PATH} && \
+    ./isaaclab.sh --install ${ISAACLAB_INSTALL_TARGET_ARG}
+
+# Known collateral damage, measured: Isaac Lab pins pin-pink==3.1.0, which drops
+# the NoSolutionFound exception that Isaac Sim's own isaacsim.robot_motion.pink
+# extension imports, so that extension no longer loads in this image
+# ("cannot import name 'NoSolutionFound' from 'pink.exceptions'"). Nothing in
+# this repo uses it, and the teleop scene builds and passes its headless checks
+# regardless -- but it is the concrete reason this is a SEPARATE image built
+# FROM x-base rather than packages added into the base image. The base profile
+# keeps a working Pink extension.
+#
+# Fail the build rather than ship an image where Isaac Lab does not import.
+RUN ${ISAACSIM_ROOT_PATH}/python.sh -c "import isaaclab; print('isaaclab', isaaclab.__version__)"
+
+WORKDIR ${DOCKER_X_PATH}

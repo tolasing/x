@@ -28,7 +28,6 @@ from vr_teleop_math import (  # noqa: E402
     euler_zyx_from_quaternion,
     franka_full_orientation_target,
     franka_yaw_target_orientation,
-    gamepad_virtual_hand_axes,
     gripper_from_trigger,
     integrate_rail_target,
     integrate_virtual_hand,
@@ -734,60 +733,6 @@ def test_virtual_hand_rejects_invalid_inputs():
         _hand(position=(0.0, 0.0))
     with pytest.raises(ValueError, match="must be positive"):
         _wrist(angular_speed=0.0)
-
-
-def test_gamepad_axes_match_the_existing_script_layout():
-    # Left stick is base X/Y, triggers are base Z, right stick X is yaw --
-    # the same layout scripts/rebot_gamepad_teleop.py already uses, so the two
-    # entrypoints feel identical in the hand.
-    forward, _ = gamepad_virtual_hand_axes(GamepadCommand(left_up=1.0))
-    assert np.allclose(forward, [1.0, 0.0, 0.0])
-    back, _ = gamepad_virtual_hand_axes(GamepadCommand(left_down=1.0))
-    assert np.allclose(back, [-1.0, 0.0, 0.0])
-    # Stick right is base +Y, inherited from the existing script even though the
-    # documented convention calls +Y physically left.
-    right, _ = gamepad_virtual_hand_axes(GamepadCommand(left_right=1.0))
-    assert np.allclose(right, [0.0, 1.0, 0.0])
-    up, _ = gamepad_virtual_hand_axes(GamepadCommand(right_trigger=1.0))
-    assert np.allclose(up, [0.0, 0.0, 1.0])
-    down, _ = gamepad_virtual_hand_axes(GamepadCommand(left_trigger=1.0))
-    assert np.allclose(down, [0.0, 0.0, -1.0])
-    _, yaw = gamepad_virtual_hand_axes(GamepadCommand(right_right=1.0))
-    assert np.isclose(yaw[2], 1.0)
-    _, yaw_back = gamepad_virtual_hand_axes(GamepadCommand(right_left=1.0))
-    assert np.isclose(yaw_back[2], -1.0)
-
-
-def test_gamepad_maps_all_three_rotation_axes():
-    # Right stick alone cannot cover a 3-DOF wrist, so roll goes to the D-pad.
-    _, pitch = gamepad_virtual_hand_axes(GamepadCommand(right_down=1.0))
-    _, roll = gamepad_virtual_hand_axes(GamepadCommand(dpad_right=1.0))
-    assert np.allclose(pitch, [0.0, 1.0, 0.0])
-    assert np.allclose(roll, [1.0, 0.0, 0.0])
-    _, none = gamepad_virtual_hand_axes(GamepadCommand())
-    assert np.allclose(none, np.zeros(3))
-
-
-def test_gamepad_axes_apply_the_deadzone_and_cancel_opposed_inputs():
-    drift, _ = gamepad_virtual_hand_axes(GamepadCommand(left_up=0.1), deadzone=0.18)
-    assert np.allclose(drift, np.zeros(3))
-    # Opposed inputs cancel before the deadzone is applied, so a stick pushed
-    # both ways (or both triggers held) is a hold, not a fight.
-    both, _ = gamepad_virtual_hand_axes(GamepadCommand(right_trigger=1.0, left_trigger=1.0))
-    assert np.allclose(both, np.zeros(3))
-
-
-def test_gamepad_centred_sticks_hold_the_virtual_hand_still():
-    # This is what makes "release to hold pose" work without a clutch button.
-    linear_axes, angular_axes = gamepad_virtual_hand_axes(GamepadCommand())
-    assert np.allclose(linear_axes, np.zeros(3))
-    assert np.allclose(angular_axes, np.zeros(3))
-    held = np.array([0.1, -0.2, 0.05])
-    for _ in range(50):
-        held = integrate_virtual_hand(
-            held, linear_axes=linear_axes, dt=0.016, linear_speed=0.25, workspace_radius=0.45,
-        )
-    assert np.allclose(held, [0.1, -0.2, 0.05])
 
 
 def test_shift_jacobian_reference_point_adds_the_lever_arm_term():
