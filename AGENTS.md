@@ -47,6 +47,35 @@ and normalizes a degenerate authored collision offset on the counter
 `_verify_fixture_stability()` regression check for this (verified: the sink
 drifts 0.057 m in 120 steps without the anchors and 0.000 m with them).
 
+The same non-bare path then dresses the counter as an Indian kitchen:
+`scripts/kitchen_props.py`'s `build_indian_props()` adds two procedurally
+generated stainless-steel thalis (0.280 m across, 0.35 kg, SDF collider) and
+two `Coffee_Mug_A01` references retinted red and brown, all resting on the
+countertop at z=0.9271. `--no-indian-props` skips them, which is how the
+canonical headless numbers are A/B'd (verified: every other `PASS:` line is
+numerically identical with and without the props).
+
+Two things about the props are load-bearing rather than cosmetic:
+
+* `KitchenPropsConfig` **rejects** a placement that overhangs the counter or
+  sits over the sink cutout. There is no ground plane in this scene, so a prop
+  that leaves the countertop does not land on the floor -- it falls forever.
+  A placement outside the rail's travel only warns; it is still valid scenery.
+* `Coffee_Mug_A01` ships a collider PhysX discards -- it asks for `sdf` via a
+  `custom` (unschematized) `physics:approximation` and never applies
+  `PhysicsMeshCollisionAPI`/`PhysxSDFMeshCollisionAPI`, so PhysX falls back to
+  a convex hull and logs two errors per scene open.
+  `_finalize_kitchen_props()` re-declares it, and also retints the mugs; both
+  jobs need `_deinstance_subtree()` first, and the retint is *verified back*
+  with `ComputeBoundMaterial()` because binding onto an instance proxy is a
+  silent no-op.
+
+`--headless --no-render` runs `_verify_props_at_rest()` for all four props:
+under 1 mm of drift over 120 steps, still above z=0.90, and still carrying
+`PhysicsRigidBodyAPI` (which is what would catch the mug's `Physics` variant
+set resolving to its `none` variant). Measured: ThaliA 0.000000, ThaliB
+0.000060, MugRed 0.000005, MugBrown 0.000147.
+
 Four separate defects made the gripper unable to hold anything; all are
 fixed, and all were measured live rather than derived from the URDF:
 
@@ -352,11 +381,77 @@ cd /workspace/x/reBot-Isaacsim/reBotArm_Isaacsim
 /workspace/x/reBot-Isaacsim/.venv/bin/python isaacsim_gamepad_ik_sender.py --probe --debug-input
 ```
 
+## Counter-wiping reachability sweep (Stage 0)
+
+```bash
+cd /workspace/x
+/isaac-sim/python.sh scripts/wipe_reach.py --cell 0.03 --mount-z 1.47 --y-limit 1.25
+```
+
+No Isaac Sim and no GPU -- it drives `PinocchioArmIK` against the derived gantry
+URDF directly, so it needs `robots/rebot_b601/gantry/` to already exist (run the
+teleop entrypoint once if it does not). Exits non-zero when a gate fails.
+
+Gates: >=95% of wipeable cells solved, median `min_sv` >= 0.10, and no solved
+cell under `SINGULARITY_FLOOR` (2e-3). Measured 2026-08-24 at `--mount-z 1.47`:
+**100% of 1328 cells, median `min_sv` 0.2067, worst 0.1027** -- all gates pass.
+
+Two things this sweep establishes that are easy to get wrong, both written up in
+CLAUDE.md:
+
+- The pad's face normal is tool-local **-Z** (side of the wrist), not the **-X**
+  reach axis. A pad hanging off the end cannot be held flat at counter height at
+  any mount that clears the counter.
+- Yaw is a **free** parameter and must be swept. Fixing it at 0 makes the same
+  counter report 0% reachable instead of 100%.
+
+At `--mount-z 1.80` (the shipped `OverhangConfig` default) the sweep reports
+**0% reachable**: the maximum mount height admitting a face-down wipe is 1.785 m.
+Wiping work must pass `--rail-mount-height 1.47`.
+
+`--restarts`, `--seed` and `--sv-target` control the multi-start search; the
+defaults are what the numbers above were measured with. `--yaws` overrides the
+swept yaws, and `--no-props` sweeps the bare counter.
+
+## Counter wiping (Stage 1)
+
+```bash
+cd /workspace/x
+/isaac-sim/python.sh scripts/rebot_vr_teleop.py --wipe-task --rail-mount-height 1.47 --cloudxr
+```
+
+`--wipe-task` mounts a compliant pad on the wrist and is **off by default**: it
+derives a different robot (an extra `sponge_joint` DOF, cached separately under
+`robots/rebot_b601/gantry_sponge/`), so the canonical checks keep loading exactly
+the robot they always have.
+
+It **requires `--rail-mount-height 1.47`** and refuses anything above ~1.785 m up
+front, with the reason, rather than letting the IK fail silently every tick. The
+pad's face can be held flat at most 0.7527 m below the mount; see the Stage-0
+sweep above. `--wipe-task` is also rejected with `--bare` -- there is no counter.
+
+The pad's drive target is pinned at 0 and must stay there. It is a passive spring:
+`F = k*q` off the measured `sponge_joint` value is simultaneously the operator's
+press readout, the coverage predicate's press gate, and the demo QA filter.
+Commanding compression makes the joint track the command instead of the contact
+and destroys all three.
+
+`--catch-plane` / `--no-catch-plane` adds a static floor at z=0, **on by default
+for the kitchen scene**. This scene ships with no ground plane anywhere, so
+anything knocked off the counter accelerates forever. A/B'd 2026-08-24: every
+canonical `PASS:` number is byte-identical with and without it -- counter/sink
+drift 0.000000, `ThaliA=0.000000 ThaliB=0.000060 MugRed=0.000005 MugBrown=0.000147`,
+`world_z_delta=7.102e-04`, `measured_joint_error=4.487e-03`. Nothing currently
+falls, so it is inert on the shipped scene and is there for what comes next.
+
+Verified headless at `--wipe-task --rail-mount-height 1.47`: `sponge_joint`
+imports as articulation DOF 9 of 10, and all five kitchen `PASS:` checks hold.
+
 ## Canonical validation
 
 ```bash
 cd /workspace/x
-/isaac-sim/python.sh -m py_compile scripts/gamepad_ik.py scripts/vr_teleop_math.py scripts/rebot_gamepad_teleop.py scripts/rebot_vr_teleop.py
+/isaac-sim/python.sh -m py_compile scripts/gamepad_ik.py scripts/vr_teleop_math.py scripts/kitchen_props.py scripts/rebot_gamepad_teleop.py scripts/rebot_vr_teleop.py
 bash -n scripts/launch_cloudxr.sh
 /isaac-sim/python.sh scripts/rebot_vr_teleop.py --bare --headless --no-render
 /isaac-sim/python.sh scripts/rebot_vr_teleop.py --headless --no-render
@@ -373,6 +468,11 @@ gripper fixes themselves were confirmed interactively in VR instead.
 When a normal development Python with the optional dependencies is present, also run:
 
 ```bash
-pytest -q tests/test_gamepad_ik.py
+pytest -q tests/test_gamepad_ik.py tests/test_kitchen_props.py tests/test_wipe_reach.py \
+  tests/test_wipe_tool.py tests/test_wipe_dirt.py tests/test_kitchen_floor.py tests/test_gantry_sponge.py
 ruff check scripts tests
 ```
+
+`tests/test_kitchen_props.py` needs no Isaac Sim and runs under
+`/isaac-sim/python.sh -m pytest` too, since the thali's geometry and every
+placement invariant are pure Python by design.

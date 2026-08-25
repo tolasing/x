@@ -41,16 +41,37 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from launch_rebot_b601 import ASSET_CHECKOUT, UPSTREAM_REVISION, ensure_robot_asset
+from wipe_tool import SpongeConfig, sponge_joint_element, sponge_link_element
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 URDF_RELATIVE_DIR = Path("urdf") / "reBot_B601_DM"
 SOURCE_URDF = ASSET_CHECKOUT / URDF_RELATIVE_DIR / "urdf" / "reBot_B601_DM.urdf"
 SOURCE_MESH_DIR = ASSET_CHECKOUT / URDF_RELATIVE_DIR / "meshes"
-DERIVED_DIR = REPO_ROOT / "robots" / "rebot_b601" / "gantry"
+# The plain gantry and the gantry-plus-wipe-pad are different robots with
+# different DOF counts, so they get different cache directories. Sharing one
+# would re-import on every launch that toggled --wipe-task, and worse, would let
+# a run pick up the other variant's USD and silently disagree with its own URDF.
+DERIVED_ROOT = REPO_ROOT / "robots" / "rebot_b601"
+DERIVED_DIR = DERIVED_ROOT / "gantry"
 DERIVED_URDF = DERIVED_DIR / "urdf" / "reBot_B601_Gantry.urdf"
 DERIVED_USD_DIR = DERIVED_DIR / "usd"
 
+
+def derived_dir(config: "GantryUrdfConfig | None" = None) -> Path:
+    """Cache directory for a given variant. Both stay under the gitignored tree."""
+    return DERIVED_ROOT / ("gantry_sponge" if config is not None and config.sponge is not None else "gantry")
+
+
+def derived_urdf(config: "GantryUrdfConfig | None" = None) -> Path:
+    return derived_dir(config) / "urdf" / "reBot_B601_Gantry.urdf"
+
+
+def derived_usd_dir(config: "GantryUrdfConfig | None" = None) -> Path:
+    return derived_dir(config) / "usd"
+
 MESH_URI_PREFIX = "package://reBot_B601_DM/meshes/"
+TOOL_LINK_NAME = "gripper_link"
+SPONGE_LINK_NAME = "sponge_link"
 RAIL_LINK_NAME = "rail_base"
 RAIL_JOINT_NAME = "rail_joint"
 BASE_LINK_NAME = "base_link"
@@ -68,6 +89,9 @@ class GantryUrdfConfig:
     plate_inertia: float = 0.01
     effort: float = 200.0
     max_velocity: float = 0.5
+    # None => the URDF is byte-identical to the one the canonical checks load, so
+    # --wipe-task can be added without perturbing any existing measurement.
+    sponge: SpongeConfig | None = None
 
 
 def ensure_source_urdf() -> Path:
@@ -182,23 +206,38 @@ def build_gantry_urdf(config: GantryUrdfConfig | None = None) -> Path:
     robot.set("name", "reBot_B601_Gantry")
     robot.insert(0, _rail_joint_element(config))
     robot.insert(0, _rail_link_element(config))
+    if config.sponge is not None:
+        # Appended, not inserted: the pad is a leaf below gripper_link, whereas the
+        # rail has to sit above base_link to become the URDF root. Baked in here
+        # rather than grafted onto the composed stage for the reason this module's
+        # docstring records -- a joint added from outside is either consumed as a
+        # fixed-base marker or yields a DOF omni.physx pins anyway, and it fails
+        # silently.
+        if robot.find(f"./link[@name='{TOOL_LINK_NAME}']") is None:
+            raise RuntimeError(f"{source} has no <link name='{TOOL_LINK_NAME}'> to mount the wipe pad on")
+        if robot.find(f"./link[@name='{SPONGE_LINK_NAME}']") is not None:
+            raise RuntimeError(f"{source} already defines a {SPONGE_LINK_NAME} link")
+        robot.append(sponge_link_element(config.sponge))
+        robot.append(sponge_joint_element(config.sponge))
 
-    DERIVED_URDF.parent.mkdir(parents=True, exist_ok=True)
+    target = derived_urdf(config)
+    target.parent.mkdir(parents=True, exist_ok=True)
     generated = ElementTree.tostring(robot, encoding="utf-8", xml_declaration=True)
     # Only touch the file when its content actually changes: build_gantry_usd
     # caches the import against this file's mtime, and an unconditional rewrite
     # would re-import the whole robot on every launch.
-    if DERIVED_URDF.is_file() and DERIVED_URDF.read_bytes() == generated:
-        print(f"[gantry] derived URDF unchanged: {DERIVED_URDF}", flush=True)
-        return DERIVED_URDF
-    DERIVED_URDF.write_bytes(generated)
+    if target.is_file() and target.read_bytes() == generated:
+        print(f"[gantry] derived URDF unchanged: {target}", flush=True)
+        return target
+    target.write_bytes(generated)
     print(
-        f"[gantry] derived URDF written: {DERIVED_URDF} "
+        f"[gantry] derived URDF written: {target} "
         f"({RAIL_LINK_NAME} -> {RAIL_JOINT_NAME} -> {BASE_LINK_NAME}, "
-        f"travel +/-{config.travel} m, {rewritten} mesh paths rewritten)",
+        f"travel +/-{config.travel} m, {rewritten} mesh paths rewritten"
+        f"{', wipe pad on ' + TOOL_LINK_NAME if config.sponge is not None else ''})",
         flush=True,
     )
-    return DERIVED_URDF
+    return target
 
 
 def build_gantry_usd(
@@ -220,21 +259,23 @@ def build_gantry_usd(
     """
     from isaacsim.asset.importer.urdf import URDFImporter, URDFImporterConfig
 
+    config = config or GantryUrdfConfig()
     urdf_path = build_gantry_urdf(config)
+    usd_dir = derived_usd_dir(config)
     # The importer never overwrites: pointed at a directory that already holds a
     # previous import it writes reBot_B601_Gantry_1, _2, ... So reuse a cached
     # import when it is newer than the URDF, and otherwise clear the directory
     # first -- without this every launch both re-imports and leaks a directory.
-    cached = DERIVED_USD_DIR / "reBot_B601_Gantry" / "reBot_B601_Gantry.usda"
+    cached = usd_dir / "reBot_B601_Gantry" / "reBot_B601_Gantry.usda"
     if cached.is_file() and cached.stat().st_mtime >= urdf_path.stat().st_mtime:
         print(f"[gantry] reusing cached derived USD: {cached}", flush=True)
         return str(cached)
-    if DERIVED_USD_DIR.exists():
-        shutil.rmtree(DERIVED_USD_DIR)
-    DERIVED_USD_DIR.mkdir(parents=True, exist_ok=True)
+    if usd_dir.exists():
+        shutil.rmtree(usd_dir)
+    usd_dir.mkdir(parents=True, exist_ok=True)
     import_config = URDFImporterConfig(
         urdf_path=str(urdf_path),
-        usd_path=str(DERIVED_USD_DIR),
+        usd_path=str(usd_dir),
         merge_fixed_joints=False,
         fix_base=True,
         allow_self_collision=False,

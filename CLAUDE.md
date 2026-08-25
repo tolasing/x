@@ -10,7 +10,9 @@ to establish and are easy to undo by accident. Don't duplicate AGENTS.md here.
 
 An NVIDIA Isaac Sim project built around the **Seeed reBot B601**, a small 6-DOF
 cobot with a parallel-jaw gripper, working in an authored kitchen scene
-(`assets/kitchen_scene.usd`: a counter, a sink, a bowl and an onion).
+(`assets/kitchen_scene.usd`: a counter, a sink, a bowl and an onion), dressed as an
+Indian kitchen at runtime with two steel thalis and a red and a brown coffee mug
+(`scripts/kitchen_props.py`).
 
 The B601 hangs **inverted from an overhead aluminium gantry** and **slides along
 a rail** above the counter. It is teleoperated three ways, all of which drive the
@@ -67,6 +69,13 @@ peak. Anything at or above **~1.84 m cannot reach the counter at all**, and
 `OverhangConfig.__post_init__` only rejects mounts at or *below* the countertop —
 it will not catch that for you. `--rail-mount-height` overrides it per run; 1.47
 restores the measured optimum.
+
+**That 1.80 default is incompatible with wiping, and not marginally.** A pad held
+face-down on the counter needs the tool 0.7679 m below a 1.80 m mount against a
+measured maximum of 0.7527 m, so the wipe pose has *no solution at all* — 0 of 504
+counter cells, against 100% at 1.47. `--wipe-task` therefore refuses any mount
+above ~1.785 m up front rather than letting the IK fail silently every tick. See
+"Wiping needs mount_z 1.47" below.
 
 ## The findings that cost the most
 
@@ -126,6 +135,146 @@ root's own axes, applied identically to the calibration snapshot and to every
 later pose. With an identity root rotation it is an exact no-op, so `--bare` is
 provably unchanged.
 
+### The wipe pad must hang off the *side* of the wrist, not the end
+
+Pointing the wrist down and reaching down draw on the same `joint2`/`joint3`
+range — both capped at an upper bound of 0 — so on this arm they trade off
+directly. Measured by sampling 500k–600k configurations of the derived gantry
+URDF (`scripts/wipe_reach.py`, and the analysis is reproducible from it):
+
+- The tool's **−X reach axis** can point straight down only at **world z ≥ 1.276**,
+  a third of a metre *above* the 0.9271 countertop. Down at wiping height the
+  best it manages is 0.679 alignment with vertical — about **47° off**, an
+  edge-digging pose, not a wipe.
+- Tool-local **±Z and ±Y reach 1.000** — dead vertical — at that same height.
+
+So a sponge hanging off the end of the wrist cannot wipe this counter at *any*
+mount height that also clears it. Mount the pad on the side instead, face normal
+along tool-local **−Z**: local Y is the finger-spread axis and local X is the
+reach axis, so Z is the free one. The required tool pose then collapses to a
+plain yaw about world Z, and `joint6` — which does not move the tool frame and is
+therefore useless to a hanging pad — becomes a real DOF that tilts the face.
+
+**Yaw is free, and treating it as fixed reads as "unreachable".** The pad is a
+rectangle, so any yaw that puts it flat is a valid wipe. The first version of the
+sweep demanded yaw 0 and reported **0% of the counter reachable**; sweeping yaw
+reports **100%**. 90° solves almost everywhere (1076 of 1328 cells), which also
+happens to be the yaw that runs the pad's length along the counter's long axis.
+
+**Seeding matters more than it looks.** Solutions here sit at joint values a
+hand-picked seed does not come near (`joint5` ≈ −1.5, `joint6` ≈ +2.6), and
+`PinocchioArmIK`'s backtracking line search correctly refuses a step that worsens
+the error — so a bad seed does not converge slowly, it **terminates immediately**.
+Use uniform random restarts inside the joint limits, and prefer the
+best-conditioned solution rather than the first: taking whichever turned up first
+was on its own enough to drag a cell to `min_sv` 0.0010, under `SINGULARITY_FLOOR`,
+while a 0.15 solution existed at the same cell.
+
+### The pad's spring is a force sensor, and its drive target must stay at 0
+
+`sponge_joint` is a prismatic DOF baked into the derived URDF below
+`gripper_link`, with a soft position drive (600 N/m, damping 15) whose **target is
+pinned at 0 forever**. It is a passive spring, not an actuator. That buys one
+measured number, `F = k*q`, doing three jobs at once: the press indicator the VR
+operator needs (there is no haptics on this path), the coverage predicate's press
+gate, and the per-episode demo QA filter.
+
+Commanding compression would make the joint track the command instead of the
+contact and `F = k*q` would stop measuring anything. Do not "just command more
+preload".
+
+**Verified on the imported robot, not assumed** — worth stating because CLAUDE.md
+already records two cases where authored physics silently failed to reach PhysX:
+
+- `sponge_joint` arrives as a real articulation DOF (index 9 of 10).
+- Its gravity equilibrium measures **0.000898 m** against a predicted
+  `mg/k = 0.000981` — ratio 0.915, so the authored 600 N/m is genuinely in PhysX.
+- It tracks a commanded target and returns to the gravity equilibrium when released.
+- Adding it leaves the arm chain **bit-identical**: same tool pose to six decimals,
+  `min_sv` delta exactly 0.
+
+**The nominal preload must sit inside the WIPING band, not on its edge.** With the
+LIGHT/WIPING boundary at `q_target`, two identical 10 mm presses classified
+differently on floating-point noise, so the operator's indicator flickered at
+exactly the press they aim for. `q_wipe_min = 0.006` moves the boundary below it.
+
+### The two robot variants need separate caches
+
+`--wipe-task` derives a *different robot* -- ten DOFs rather than nine. Sharing one
+cache directory would re-import on every launch that toggled the flag, and worse,
+would let a run load the other variant's USD while believing its own URDF.
+`gantry_robot.derived_dir()` splits them into `gantry/` and `gantry_sponge/`, both
+under the gitignored `robots/rebot_b601/`. With `--wipe-task` off the derived URDF
+is byte-identical to the one the canonical checks have always loaded.
+
+### Wiping needs mount_z 1.47; at 1.80 it is not merely worse, it is impossible
+
+The pad can be held face-down at most **0.7527 m below the mount**. Wiping height
+is `COUNTER_TOP_Z + 0.105` = 1.0321 m, so the **maximum mount height that admits a
+face-down wipe is 1.785 m** — the shipped 1.80 misses it by **15 mm**.
+
+Measured over the countertop at 0.03 m cells, tool-down pose at every cell:
+
+| `mount_z` | cells solved | median `min_sv` | worst `min_sv` |
+|---|---|---|---|
+| **1.47** | **100%** (1328/1328) | **0.2067** | 0.1027 |
+| 1.80 | **0%** (0/504) | — | — |
+
+This is why the mount question is load-bearing for wiping specifically rather
+than a conditioning preference: 1.80 m is not a degraded wipe, it is no wipe.
+
+**The rail's ±1.25 m travel does not bound the wipe region.** Swept over the full
+3.022 m counter (|y| ≤ 1.511), all 643 cells solve with the rail peaking at
+1.249 m — the arm's own reach covers the remaining 0.261 m at each end. Do not
+clip the wipeable region to rail travel.
+
+### The Indian props are generated, not vendored — and the mug ships broken
+
+Two survey results set `scripts/kitchen_props.py`'s whole shape. Both cost real time
+to establish and both look like something you could just look up:
+
+- **No physics-ready Indian thali exists in any simulation asset library.** RoboCasa
+  is an American kitchen by construction and draws its objects from Objaverse, so
+  that route is a ~30 GB registry pull, a text search over noisy annotations, a
+  GLB→USD conversion, and *then* authoring scale, mass, collider and physics
+  material by hand anyway. A thali is a surface of revolution, so it is generated
+  from a 2D lathe profile instead — pure Python, no `pxr`, unit-tested in
+  `tests/test_kitchen_props.py`. There is no Blender in the container and none is
+  wanted.
+- **Every `Coffee_Cup_*` in SimReady is a disposable paper takeaway cup.** All
+  fifteen of them (`wikidata curated_path = disposable_cup/paper_cup`), and
+  `Coffee_Cup_F01` authors its lid as a *second* rigid body that falls off.
+  `Coffee_Mug_A01` is the only genuine ceramic mug in the bucket, and it ships
+  purple — so both mugs are that one asset, retinted.
+
+**`Coffee_Mug_A01` ships a collider PhysX silently discards.** It asks for SDF
+collision via `custom token physics:approximation = "sdf"` but never applies
+`PhysicsMeshCollisionAPI`/`PhysxSDFMeshCollisionAPI` — an unschematized attribute
+PhysX never reads. It then refuses a triangle mesh on a dynamic body and falls back
+to a convex hull: a mug with no interior and no handle gap, plus two errors at every
+scene open. The scene's own bowl and onion author the identical intent *correctly*,
+which is what makes this an upstream slip rather than a choice.
+`_finalize_kitchen_props()` re-declares it properly. Do not assume a SimReady prop's
+authored physics is actually reaching PhysX — this is now the second way that has
+been false here, after the visual-only material binding.
+
+**The thali's wall is deliberately 5× too thick, and its mass is therefore
+explicit.** 3 mm against a real ~0.6 mm gauge, because a sub-millimetre shell gives
+PhysX degenerate collision geometry. The closed shell that generates measures
+221.5 cm³, which at steel's 7900 kg/m³ would be **1.75 kg** — five times a real
+0.28 m thali. `ThaliConfig.mass` pins it at 0.35 kg so the conditioning fix cannot
+leak into the dynamics. Never replace that with a density.
+
+Placement is along **Y at x ≈ 0.02**, and that is forced: at `mount_z` 1.80 m there
+is only 0.039 m of hang margin over the countertop, so the arm has almost no radial
+freedom off the rail line, while the rail itself travels ±1.25 m. Props off the
+counter do not land on the floor — there is no ground plane anywhere — so
+`KitchenPropsConfig` rejects any placement that overhangs the counter or sits over
+the sink cutout, and warns (but does not fail) for one outside the rail's travel.
+
+A thali is 0.28 m across against the gripper's measured 0.10 m usable opening, so it
+is a rim-grasp or push target, never a pick. The mug body at 0.081 m fits.
+
 ## Repo layout
 
 ### The active path
@@ -140,6 +289,28 @@ provably unchanged.
 - `scripts/overhang_rail.py` — the static gantry (posts, cantilevers, beam) and
   `OverhangConfig`. USD imports are function-local so the dataclasses can be
   imported before `SimulationApp` exists and unit-tested on plain Python.
+- `scripts/kitchen_props.py` — the Indian counter props: a procedural steel thali
+  (pure-Python lathe + revolve) and two retinted `Coffee_Mug_A01` references, with
+  the same function-local-`pxr` structure as `overhang_rail.py`. Authored into the
+  live stage from `_open_scene()`; `--no-indian-props` skips it. Covered by
+  `tests/test_kitchen_props.py`.
+- `scripts/wipe_tool.py` — the compliant wipe pad: `SpongeConfig`, the chamfered
+  box mesh, the stack-height and press-force algebra, `classify_contact`, and the
+  URDF emitters `gantry_robot` bakes in. Pure Python.
+- `scripts/wipe_dirt.py` — the dirt occupancy grid and the coverage predicate. The
+  grid is the state; the `PointInstancer` is only a view, so the visual can be
+  swapped later without touching the math. Pure Python.
+- `scripts/kitchen_floor.py` — the static catch plane at z=0 and the `FALL_Z`
+  watchdog helper, for a scene that otherwise has no ground plane anywhere.
+- `scripts/arm_ik.py` — `PinocchioArmIK`, split out of `rebot_vr_teleop.py` so it
+  can be used without a `SimulationApp`. Needs only numpy and pinocchio;
+  `pinocchio` is imported inside `__init__` for the same reason `overhang_rail`
+  keeps `pxr` function-local. Also exposes `frame_jacobian()`,
+  `min_singular_value()` and `controlled_limits`.
+- `scripts/wipe_reach.py` — the Stage-0 reachability sweep: solves a pad-flat
+  pose on a grid over the countertop and reports where it succeeds, how well
+  conditioned it is, and the reachable-cell mask that bounds where dirt may be
+  seeded. No Isaac Sim. Covered by `tests/test_wipe_reach.py`.
 - `scripts/rebot_vr_teleop.py` — the entrypoint: VR, `--gamepad`, `--keyboard`.
 - `scripts/gamepad_input.py` — carb.input adapter, shared with the gamepad script.
 - `scripts/gamepad_ik.py`, `scripts/vr_teleop_math.py` — pure math, no Isaac Sim,
@@ -178,7 +349,12 @@ factory-cell project. `examples/curobo_reference/` is **broken on 6.0.1** (the
   has already happened once here.
 - Devcontainers need the X11 block (xauth cookie, `/tmp/.X11-unix`, `DISPLAY`) or
   a GUI launch hangs in `omni.kit.renderer.core` waiting on a display connection.
-- Dev GPU: RTX PRO 4000 Blackwell (sm_120). `TORCH_CUDA_ARCH_LIST=12.0+PTX`.
+- Dev GPU: **RTX 5050 Laptop, 8 GB** (sm_120, driver 580.173.02) — read off
+  `nvidia-smi`, 2026-08-24. This line previously claimed an RTX PRO 4000
+  Blackwell (24 GB); the arch flag `TORCH_CUDA_ARCH_LIST=12.0+PTX` is right for
+  either, but the memory is not. 8 GB trains low-dim behaviour cloning fine and
+  image BC at 128² with small batches, and rules out finetuning a 3B-parameter
+  VLA locally — LoRA and 4-bit included. Check the card before planning around it.
 
 ## Isaac Lab
 

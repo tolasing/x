@@ -35,7 +35,10 @@ from pathlib import Path
 import numpy as np
 from isaacsim import SimulationApp
 
+from arm_ik import PinocchioArmIK
+from kitchen_floor import FALL_Z, FloorConfig, build_floor, fallen_bodies
 from overhang_rail import OverhangConfig
+from wipe_tool import SPONGE_JOINT_NAME, SpongeConfig, classify_contact, press_force_from_compression
 from vr_teleop_math import parse_export_env
 
 # Read while building the argument parser, i.e. before SimulationApp exists.
@@ -150,7 +153,16 @@ POSITION_DRIVE_GAINS = {
 # Only present on the gantry asset. Kept out of POSITION_DRIVE_GAINS above so
 # --bare, which has no rail, does not look for a joint that isn't there.
 RAIL_DRIVE_GAINS = (8000.0, 400.0)
-LINEAR_DRIVE_JOINTS = ("gripper_joint1", "gripper_joint2", "rail_joint")
+LINEAR_DRIVE_JOINTS = ("gripper_joint1", "gripper_joint2", "rail_joint", "sponge_joint")
+# The wipe pad is a passive spring, so its "gains" are the spring constant and
+# its damper -- not a tracking controller. Its drive target stays pinned at 0.
+SPONGE_DRIVE_GAINS = (SpongeConfig().stiffness, SpongeConfig().damping)
+# Measured over 500k sampled configurations of the derived URDF: the pad's
+# contact face can be held within 8 degrees of horizontal at most this far
+# below the mount. Wiping deeper than this is not merely poorly conditioned,
+# it has no solution -- which is why --wipe-task rejects mount heights above
+# roughly 1.785 m rather than letting the IK fail mysteriously every tick.
+MAX_FACE_DOWN_DROP_M = 0.7527
 
 
 def _parse_args() -> argparse.Namespace:
@@ -386,6 +398,38 @@ def _parse_args() -> argparse.Namespace:
         help="Half-length of the rail's travel either side of the counter's midpoint",
     )
     parser.add_argument(
+        "--wipe-task",
+        action="store_true",
+        help=(
+            "mount the compliant wipe pad on the wrist and seed dirt on the counter. "
+            "Uses a separate derived robot (an extra sponge_joint DOF), so it is off "
+            "by default and the canonical checks load the same robot as before. "
+            "Needs --rail-mount-height 1.47: at the shipped 1.80 the pad cannot be "
+            "held flat on the counter at all (see scripts/wipe_reach.py)."
+        ),
+    )
+    parser.add_argument(
+        "--catch-plane",
+        dest="catch_plane",
+        action="store_true",
+        default=None,
+        help="add a static floor at z=0 (default on for the kitchen scene, off for --bare)",
+    )
+    parser.add_argument(
+        "--no-catch-plane",
+        dest="catch_plane",
+        action="store_false",
+        help="leave the scene with no ground plane anywhere, as it ships",
+    )
+    parser.add_argument(
+        "--no-indian-props",
+        action="store_true",
+        help=(
+            "Skip the steel thalis and the red/brown coffee mugs on the countertop. Kept so the "
+            "canonical headless numbers can be compared against a run without them"
+        ),
+    )
+    parser.add_argument(
         "--grip-engage",
         type=float,
         default=0.55,
@@ -549,6 +593,13 @@ from isaacsim.core.api import World  # noqa: E402
 from isaacsim.core.experimental.prims import Articulation, RigidPrim  # noqa: E402
 from isaacsim.core.experimental.utils import bounds as bounds_utils  # noqa: E402
 from isaacsim.replicator.teleop import CoordinateSystem, TeleopCommand, TeleopManager  # noqa: E402
+from kitchen_props import (  # noqa: E402
+    MUG_COLLISION_APPROXIMATION,
+    KitchenPropsConfig,
+    PropsInfo,
+    apply_mesh_collision,
+    build_indian_props,
+)
 from launch_rebot_b601 import ensure_robot_asset  # noqa: E402
 from overhang_rail import RailInfo, build_gantry  # noqa: E402
 from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade  # noqa: E402
@@ -1086,135 +1137,6 @@ class KeyboardTeleopDriver:
             f"PGUP/PGDN=base +Z/-Z, ,/.=yaw, `=toggle motion clutch, "
             f"O/C=gripper open/close{rail}, B=rebase target to the measured EEF"
         )
-
-
-class PinocchioArmIK:
-    """Converged full-pose IK against the robot's own URDF, via Pinocchio.
-
-    This is the solver the upstream Seeed project uses for end-effector control
-    (`reBotArm_control_py.kinematics.solve_ik`, driven by its
-    `isaacsim_ik_sender.py`), ported to run in-process here instead of over its
-    UDP link. It differs from a differential Jacobian step in the ways that
-    actually mattered on this robot:
-
-    * **Backtracking line search.** A step is only accepted if it *reduces* the
-      pose error, halving up to four times otherwise. A single damped solve --
-      Isaac Lab's `DifferentialIKController.compute()` and this project's
-      `levenberg_marquardt_ik_step` alike -- applies its step unconditionally,
-      so on a hard configuration it can and did make the error worse every
-      tick. That is the failure mode this fixes.
-    * **Iterates to a tolerance** rather than a fixed small budget.
-    * **Adaptive damping**, `lam = damping * max(1, err * 10)`.
-    * **Clamps to joint limits every iteration**, so a saturated joint2/joint3
-      never has motion credited to it.
-
-    It also removes two whole classes of bug by construction. FK and the
-    Jacobian both come from one model rooted at the *fixed* ``rail_base``, so
-    the rail is a real, consistent DOF -- unlike the PhysX path, whose measured
-    pose is relative to ``base_link`` and therefore cannot see rail motion at
-    all while its Jacobian claims the rail moves the tool. And Pinocchio
-    reports the ``gripper_link`` *frame*, not its centre of mass, so the 0.114 m
-    COM correction `shift_jacobian_reference_point()` exists for is unnecessary
-    here.
-    """
-
-    def __init__(
-        self,
-        urdf_path: str,
-        controlled_dof_names: list[str],
-        *,
-        ee_frame: str = "gripper_link",
-        max_iter: int = 60,
-        tolerance: float = 1e-4,
-        step_size: float = 0.5,
-        damping: float = 1e-6,
-    ) -> None:
-        import pinocchio as pin
-
-        self._pin = pin
-        self.model = pin.buildModelFromUrdf(urdf_path)
-        self.data = self.model.createData()
-        if not self.model.existFrame(ee_frame):
-            raise RuntimeError(f"{urdf_path} has no frame {ee_frame!r}")
-        self.ee_frame_id = self.model.getFrameId(ee_frame)
-        # Resolve by name, never by index: the URDF's joint order happens to
-        # match the articulation's today, but nothing guarantees that.
-        model_joint_names = [self.model.names[i] for i in range(1, self.model.njoints)]
-        missing = [name for name in controlled_dof_names if name not in model_joint_names]
-        if missing:
-            raise RuntimeError(f"{urdf_path} is missing controlled joints {missing}: {model_joint_names}")
-        self.controlled_dof_names = list(controlled_dof_names)
-        self.q_indices = [model_joint_names.index(name) for name in controlled_dof_names]
-        self.max_iter = int(max_iter)
-        self.tolerance = float(tolerance)
-        self.step_size = float(step_size)
-        self.damping = float(damping)
-        self.lower = np.array(
-            [float(v) if np.isfinite(v) else 0.0 for v in self.model.lowerPositionLimit],
-            dtype=np.float64,
-        )
-        self.upper = np.array(
-            [float(v) if np.isfinite(v) else 0.0 for v in self.model.upperPositionLimit],
-            dtype=np.float64,
-        )
-        self.last_error = 0.0
-        self.last_iterations = 0
-        self.last_success = True
-
-    def _full_q(self, controlled_q: np.ndarray) -> np.ndarray:
-        q = self._pin.neutral(self.model)
-        for slot, value in zip(self.q_indices, controlled_q):
-            q[slot] = value
-        return q
-
-    def forward(self, controlled_q: np.ndarray):
-        """Tool pose as a pin.SE3 in the model root (fixed rail_base) frame."""
-        q = self._full_q(controlled_q)
-        self._pin.forwardKinematics(self.model, self.data, q)
-        self._pin.updateFramePlacements(self.model, self.data)
-        return self.data.oMf[self.ee_frame_id].copy()
-
-    def _error(self, q: np.ndarray, target) -> tuple[float, np.ndarray]:
-        self._pin.forwardKinematics(self.model, self.data, q)
-        self._pin.updateFramePlacements(self.model, self.data)
-        err = self._pin.log6(self.data.oMf[self.ee_frame_id].inverse() * target).vector
-        return float(np.linalg.norm(err)), err
-
-    def solve(self, target, seed_controlled_q: np.ndarray) -> np.ndarray:
-        """Joint angles reaching ``target``, warm-started from the measured pose."""
-        pin = self._pin
-        q = np.clip(self._full_q(seed_controlled_q), self.lower, self.upper)
-        prev_err, err = self._error(q, target)
-        iterations = 0
-        for iterations in range(1, self.max_iter + 1):
-            if prev_err < self.tolerance:
-                iterations -= 1
-                break
-            pin.computeJointJacobians(self.model, self.data, q)
-            jacobian = pin.getFrameJacobian(self.model, self.data, self.ee_frame_id, pin.LOCAL)
-            lam = self.damping * max(1.0, prev_err * 10.0)
-            jjt = jacobian @ jacobian.T
-            jjt[np.arange(6), np.arange(6)] += lam
-            dq = self.step_size * jacobian.T @ np.linalg.solve(jjt, err)
-            # Backtracking line search: only keep a step that actually reduced
-            # the error. This is the property a single damped solve lacks.
-            alpha = 1.0
-            for _ in range(4):
-                candidate = np.clip(pin.integrate(self.model, q, alpha * dq), self.lower, self.upper)
-                new_err, new_err_vec = self._error(candidate, target)
-                if new_err < prev_err:
-                    q, err, prev_err = candidate, new_err_vec, new_err
-                    break
-                alpha *= 0.5
-            else:
-                # Every halving still made it worse: this pose cannot be
-                # improved along this gradient, so stop rather than take a step
-                # that degrades it.
-                break
-        self.last_error = prev_err
-        self.last_iterations = iterations
-        self.last_success = prev_err < self.tolerance
-        return np.array([q[slot] for slot in self.q_indices], dtype=np.float64)
 
 
 class IsaacLabGamepadController:
@@ -1963,12 +1885,13 @@ class CartesianVRController:
         return self.arm_target, error
 
 
-def _open_scene(scene_path: Path, *, bare: bool = False) -> tuple[object, RailInfo | None]:
-    """Open the stage and, for the kitchen scene, build the overhead gantry.
+def _open_scene(scene_path: Path, *, bare: bool = False) -> tuple[object, RailInfo | None, PropsInfo | None]:
+    """Open the stage and, for the kitchen scene, build the gantry and the props.
 
-    Returns the stage plus the rail description, or ``None`` for ``--bare``:
-    that stage has no counter to hang a gantry over, and it is the documented
-    canonical VR path, so it keeps its original origin-mounted fixed base.
+    Returns the stage plus the rail and prop descriptions, both ``None`` for
+    ``--bare``: that stage has no counter to hang a gantry over or to stand props
+    on, and it is the documented canonical VR path, so it keeps its original
+    origin-mounted fixed base and stays empty.
     """
     if bare:
         from isaacsim.core.utils.stage import add_reference_to_stage
@@ -2005,7 +1928,7 @@ def _open_scene(scene_path: Path, *, bare: bool = False) -> tuple[object, RailIn
             simulation_app.update()
         if not stage.GetPrimAtPath(ROBOT_ROOT).IsValid():
             raise RuntimeError(f"Bare B601 asset did not compose at {ROBOT_ROOT}")
-        return stage, None
+        return stage, None, None
     if not scene_path.is_file():
         raise FileNotFoundError(f"Kitchen scene does not exist: {scene_path}")
     context = omni.usd.get_context()
@@ -2030,9 +1953,21 @@ def _open_scene(scene_path: Path, *, bare: bool = False) -> tuple[object, RailIn
     supplemental_dome.CreateIntensityAttr().Set(450.0)
     supplemental_dome.CreateColorAttr().Set(Gf.Vec3f(0.94, 0.96, 1.0))
     rail = _mount_gantry_robot(stage)
+    # Before World()/world.reset(), like everything else authored onto this stage:
+    # a physics tensor view created after PhysX initializes them is invalidated.
+    if ARGS.catch_plane is not False:
+        floor_path = build_floor(stage, FloorConfig())
+        print(
+            f"[rebot_vr] catch plane authored at {floor_path} (static collider, top z=0.0); "
+            "this scene otherwise has no ground plane anywhere",
+            flush=True,
+        )
+    props = None
+    if not ARGS.no_indian_props:
+        props = build_indian_props(stage, KitchenPropsConfig(rail_travel=ARGS.rail_travel))
     for _ in range(4):
         simulation_app.update()
-    return stage, rail
+    return stage, rail, props
 
 
 def _use_gantry_paths(rail: RailInfo) -> None:
@@ -2076,7 +2011,9 @@ def _mount_gantry_robot(stage: object) -> RailInfo:
 
     from isaacsim.core.utils.stage import add_reference_to_stage
 
-    usd_path = build_gantry_usd(GantryUrdfConfig(travel=config.travel))
+    usd_path = build_gantry_usd(
+        GantryUrdfConfig(travel=config.travel, sponge=SpongeConfig() if ARGS.wipe_task else None)
+    )
     add_reference_to_stage(usd_path=usd_path, prim_path=GANTRY_ROBOT_ROOT)
     for _ in range(4):
         simulation_app.update()
@@ -2090,10 +2027,16 @@ def _mount_gantry_robot(stage: object) -> RailInfo:
     return rail
 
 
-def _configure_position_drives(stage: object, rail: RailInfo | None = None) -> None:
+def _configure_position_drives(
+    stage: object, rail: RailInfo | None = None, sponge: SpongeConfig | None = None
+) -> None:
     gains = dict(POSITION_DRIVE_GAINS)
     if rail is not None:
         gains[rail.dof_name] = RAIL_DRIVE_GAINS
+    if sponge is not None:
+        # Added conditionally: this function raises on a missing joint, and
+        # sponge_joint does not exist on --bare or without --wipe-task.
+        gains[SPONGE_JOINT_NAME] = (sponge.stiffness, sponge.damping)
     for joint_name, (stiffness, damping) in gains.items():
         prim = stage.GetPrimAtPath(f"{ROBOT_ROOT}/Physics/{joint_name}")
         if not prim or not prim.IsValid():
@@ -2104,6 +2047,13 @@ def _configure_position_drives(stage: object, rail: RailInfo | None = None) -> N
             drive = UsdPhysics.DriveAPI.Apply(prim, drive_type)
         drive.CreateStiffnessAttr().Set(float(stiffness))
         drive.CreateDampingAttr().Set(float(damping))
+        if sponge is not None and joint_name == SPONGE_JOINT_NAME:
+            # Cap the force the spring can exert, and pin the target at rest. The
+            # pad is never commanded: F = k*q only measures contact while the
+            # target stays at 0, and "just command more compression" would destroy
+            # exactly the signal the press indicator and coverage gate read.
+            drive.CreateMaxForceAttr().Set(float(sponge.max_force))
+            drive.CreateTargetPositionAttr().Set(0.0)
 
 
 def _fix_counter_collision_offsets(stage: object) -> None:
@@ -2169,7 +2119,75 @@ def _bind_physics_material(stage: object, collider_prim: object, material_prim: 
     )
 
 
-def _configure_contact_materials(stage: object) -> None:
+def _finalize_kitchen_props(stage: object, props: PropsInfo) -> None:
+    """Recolour the two SimReady mugs, and repair the collider they ship broken.
+
+    Both jobs live here because both need the prim de-instanced first:
+    ``Coffee_Mug_A01``'s mesh is authored ``instanceable = true`` behind a reference
+    to ``/Instances/Mesh_218``, and USD silently refuses to author any opinion on an
+    instance proxy.
+
+    *Retint*: the mug ships purple, so "one red and one brown" needs an override
+    either way. ``strongerThanDescendants`` is what lets a binding on the prop root
+    beat the one authored inside the asset.
+
+    *Collider*: the asset asks for SDF collision but authors
+    ``custom token physics:approximation = "sdf"`` and never applies
+    ``PhysicsMeshCollisionAPI``/``PhysxSDFMeshCollisionAPI``, so PhysX ignores the
+    request, rejects a triangle mesh on a dynamic body and falls back to a convex
+    hull -- a mug with no interior and no handle gap, plus two errors at every scene
+    open. The scene's own bowl and onion author the same intent correctly, which is
+    what marks this as an upstream slip. Re-declaring it properly is the fix.
+    """
+    for root_path, material_path in props.mug_tint_bindings:
+        _deinstance_subtree(stage, root_path)
+        prim = stage.GetPrimAtPath(root_path)
+        if not prim or not prim.IsValid():
+            raise RuntimeError(f"Missing kitchen prop to retint: {root_path}")
+        material_prim = stage.GetPrimAtPath(material_path)
+        if not material_prim or not material_prim.IsValid():
+            raise RuntimeError(f"Missing kitchen prop material: {material_path}")
+        UsdShade.MaterialBindingAPI.Apply(prim)
+        UsdShade.MaterialBindingAPI(prim).Bind(
+            UsdShade.Material(material_prim),
+            bindingStrength=UsdShade.Tokens.strongerThanDescendants,
+        )
+        # Binding onto an instance proxy is a silent no-op, and a retint that did
+        # not take looks exactly like one that did until you open the viewport --
+        # so resolve it back rather than trusting the Bind() call returned.
+        for mesh in Usd.PrimRange(prim):
+            if not mesh.IsA(UsdGeom.Mesh):
+                continue
+            bound = UsdShade.MaterialBindingAPI(mesh).ComputeBoundMaterial()[0]
+            if not bound or bound.GetPath() != Sdf.Path(material_path):
+                raise RuntimeError(
+                    f"Retint did not take on {mesh.GetPath()}: resolved to "
+                    f"{bound.GetPath() if bound else None}, expected {material_path}"
+                )
+
+    repaired: list[str] = []
+    for name, root_path in props.simready_prop_paths.items():
+        _deinstance_subtree(stage, root_path)
+        root_prim = stage.GetPrimAtPath(root_path)
+        if not root_prim or not root_prim.IsValid():
+            raise RuntimeError(f"Missing kitchen prop: {root_path}")
+        for prim in Usd.PrimRange(root_prim):
+            if not prim.HasAPI(UsdPhysics.CollisionAPI) or not prim.IsA(UsdGeom.Mesh):
+                continue
+            if prim.HasAPI(UsdPhysics.MeshCollisionAPI):
+                continue
+            apply_mesh_collision(prim, MUG_COLLISION_APPROXIMATION)
+            repaired.append(f"{name}/{prim.GetName()}")
+    print(
+        f"[rebot_vr] retinted {len(props.mug_tint_bindings)} kitchen prop(s) "
+        f"({', '.join(path.rsplit('/', 1)[-1] for path, _ in props.mug_tint_bindings)}); "
+        f"repaired {len(repaired)} unschematized collider(s) to "
+        f"{MUG_COLLISION_APPROXIMATION}: {', '.join(repaired) or 'none'}",
+        flush=True,
+    )
+
+
+def _configure_contact_materials(stage: object, props: PropsInfo | None = None) -> None:
     """Give the fingers a real friction material, and bind each graspable
     object's own authored one to its collider.
 
@@ -2212,7 +2230,14 @@ def _configure_contact_materials(stage: object) -> None:
         flush=True,
     )
 
-    for object_name, object_path in GRASP_OBJECT_PATHS.items():
+    # The thalis bind their own steel physics material to their colliders at author
+    # time, so only the vendored SimReady props need this fix-up. Kept out of
+    # GRASP_OBJECT_PATHS itself: that dict also drives --grasp-test, which AGENTS.md
+    # records as unfinished and failing, and this is not the place to change it.
+    simready_props = dict(GRASP_OBJECT_PATHS)
+    if props is not None:
+        simready_props.update(props.simready_prop_paths)
+    for object_name, object_path in simready_props.items():
         object_prim = stage.GetPrimAtPath(object_path)
         if not object_prim or not object_prim.IsValid():
             continue
@@ -2319,6 +2344,60 @@ def _verify_fixture_stability(world: object, *, steps: int = 120, tolerance_m: f
         f"sink_drift={sink_drift:.6f}",
         flush=True,
     )
+
+
+def _verify_props_at_rest(
+    stage: object,
+    world: object,
+    props: PropsInfo,
+    *,
+    steps: int = 120,
+    tolerance_m: float = 0.001,
+    floor_z: float = 0.90,
+) -> None:
+    """Headless regression check: the Indian props must sit still on the counter.
+
+    Three separate failure modes, each measured rather than inferred:
+
+    * a prop that is not actually a rigid body -- ``Coffee_Mug_A01`` gates its
+      physics behind a ``Physics`` variant set whose other variant is ``none``, so
+      a composition change could silently leave the mugs collision-free;
+    * a prop that falls through or off the counter. There is no ground plane
+      anywhere in this scene, so "fell" means "is still falling", which is why the
+      check is against an absolute Z floor and not just displacement;
+    * a prop that creeps or jitters, which is what a bad collider approximation or
+      an unbound physics material looks like.
+    """
+    tracked: list[tuple[str, object]] = []
+    for name, body_path in props.body_paths.items():
+        prim = stage.GetPrimAtPath(body_path)
+        if not prim or not prim.IsValid():
+            raise RuntimeError(f"Kitchen prop body is missing: {body_path}")
+        if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            raise RuntimeError(f"Kitchen prop {name} is not a rigid body: {body_path}")
+        tracked.append((name, RigidPrim(body_path)))
+
+    before = {name: np.asarray(rigid.get_world_poses()[0].numpy()[0], dtype=np.float64) for name, rigid in tracked}
+    for _ in range(steps):
+        if not simulation_app.is_running():
+            raise RuntimeError("Isaac Sim stopped during the kitchen prop rest check")
+        world.step(render=False)
+
+    drifts: list[str] = []
+    for name, rigid in tracked:
+        after = np.asarray(rigid.get_world_poses()[0].numpy()[0], dtype=np.float64)
+        drift = float(np.linalg.norm(after - before[name]))
+        if after[2] < floor_z:
+            raise RuntimeError(
+                f"Kitchen prop {name} fell to z={after[2]:.4f} m (below {floor_z} m). This scene has no "
+                "ground plane, so it will keep falling -- check its placement against the counter bounds"
+            )
+        if drift > tolerance_m:
+            raise RuntimeError(
+                f"Kitchen prop {name} drifted {drift:.6f} m over {steps} steps (tolerance {tolerance_m} m)"
+            )
+        drifts.append(f"{name}={drift:.6f}")
+    print(f"[rebot_vr] PASS: props at rest {' '.join(drifts)}", flush=True)
 
 
 def _rail_test_snapshot(stick_x: float) -> VRControllerSnapshot:
@@ -2527,7 +2606,31 @@ def _full_orientation_enabled() -> bool:
     return bool(ARGS.full_orientation)
 
 
+def _wipe_task_mount_is_reachable(mount_z: float) -> bool:
+    """Can the pad be held flat on the counter from this mount height?
+
+    Measured by sampling the derived URDF: the pad's face can be held horizontal
+    at most 0.7527 m below the mount, and wiping height is COUNTER_TOP_Z plus the
+    pad stack less its preload. See scripts/wipe_reach.py and CLAUDE.md.
+    """
+    from overhang_rail import COUNTER_TOP_Z
+
+    sponge = SpongeConfig()
+    required_drop = COUNTER_TOP_Z + sponge.stack_height - sponge.q_target
+    return (mount_z - required_drop) <= MAX_FACE_DOWN_DROP_M
+
+
 def _validate_args() -> None:
+    if ARGS.wipe_task:
+        if ARGS.bare:
+            raise ValueError("--wipe-task needs the kitchen scene: there is no counter to wipe on --bare")
+        if not _wipe_task_mount_is_reachable(ARGS.rail_mount_height):
+            raise ValueError(
+                f"--wipe-task cannot work at --rail-mount-height {ARGS.rail_mount_height}: the pad's face can "
+                f"be held flat at most {MAX_FACE_DOWN_DROP_M} m below the mount, and this counter needs more "
+                "than that. Pointing the wrist down and reaching down compete for the same joint2/joint3 range. "
+                "Use --rail-mount-height 1.47 (the measured optimum); anything above ~1.785 has no solution."
+            )
     if ARGS.render_every < 1 or ARGS.control_every < 1 or ARGS.refresh_every < 1:
         raise ValueError("--render-every, --control-every, and --refresh-every must be at least 1")
     if ARGS.position_scale <= 0.0 or ARGS.rotation_scale <= 0.0:
@@ -3542,11 +3645,13 @@ def main() -> None:
 
         if not SimulationManager.switch_physics_engine("physx", verbose=True):
             raise RuntimeError("Could not switch Isaac Sim to PhysX")
-        stage, rail = _open_scene(ARGS.scene, bare=ARGS.bare)
-        _configure_position_drives(stage, rail)
+        stage, rail, props = _open_scene(ARGS.scene, bare=ARGS.bare)
+        _configure_position_drives(stage, rail, SpongeConfig() if ARGS.wipe_task else None)
         if not ARGS.bare:
             _fix_counter_collision_offsets(stage)
-            _configure_contact_materials(stage)
+            _configure_contact_materials(stage, props)
+            if props is not None:
+                _finalize_kitchen_props(stage, props)
             _log_counter_sink_bbox_overlap(stage)
             _anchor_fixture_to_world(stage, COUNTER_BODY_PATH, "/CounterWithSink/CounterFixedBaseJoint")
             _anchor_fixture_to_world(stage, SINK_BODY_PATH, "/CounterWithSink/SinkFixedBaseJoint")
@@ -3727,6 +3832,8 @@ def main() -> None:
                 )
             if not ARGS.bare:
                 _verify_fixture_stability(world)
+                if props is not None:
+                    _verify_props_at_rest(stage, world, props)
                 if rail is not None:
                     _verify_overhang_rail(controller, jacobian, world, rail)
                     _verify_inverted_control_frame(controller, jacobian, world)
