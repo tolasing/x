@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Project-specific context for **x**.
+Project-specific context for **x**, branch `cabling`.
 
 `AGENTS.md` is the operational doc — how to run each path, and the safety rules.
 This file is the *why*: what the project is, and the findings that were expensive
@@ -9,75 +9,248 @@ to establish and are easy to undo by accident. Don't duplicate AGENTS.md here.
 ## What this repo is
 
 An NVIDIA Isaac Sim project built around the **Seeed reBot B601**, a small 6-DOF
-cobot with a parallel-jaw gripper, working in an authored kitchen scene
-(`assets/kitchen_scene.usd`: a counter, a sink, a bowl and an onion), dressed as an
-Indian kitchen at runtime with two steel thalis and a red and a brown coffee mug
-(`scripts/kitchen_props.py`).
+cobot with a parallel-jaw gripper, doing **cable routing and wiring for Mefron's
+assembly line**. The scene is a work bench: an Isaac SimReady packing table, the
+B601 standing on a linear rail along its back edge, and a manipulable wire lying
+on the surface.
 
-The B601 hangs **inverted from an overhead aluminium gantry** and **slides along
-a rail** above the counter. It is teleoperated three ways, all of which drive the
-same controller: a Meta Quest over CloudXR, a gamepad, and the keyboard.
+The B601 is teleoperated three ways, all of which drive the same controller: a
+Meta Quest over CloudXR, a gamepad, and the keyboard.
 
 **There is no physical B601 hardware.** Everything targets Isaac Sim only. Treat
 all sim behaviour — contact dynamics, drive response, grasping — as illustrative,
 not validated against real hardware.
 
 Pinned: Isaac Sim **6.0.1**, Python **3.12**, PhysX backend (Newton exists on the
-gamepad script behind `--physics-engine newton`, but the VR/gantry path is
+gamepad script behind `--physics-engine newton`, but the VR/bench path is
 PhysX-only and has no Newton code path at all).
 
-## Why the robot is on a gantry
+### What the sibling repo does and does not give you
 
-The B601 originally sat *on* the countertop at `(0.0037, 0.660, 0.9271)`. That
-cost it most of its own work surface and ran into a hard kinematic limit:
-`joint2` and `joint3` are both capped at an **upper bound of 0**, so the
-"fold in low and close" configurations do not exist and the arm cannot descend to
-countertop height within ~0.29 m of its own base. The onion sits 0.25 m away and
-was simply unreachable.
+The task context comes from **`tolasing/isaac-cobot`** (public): the Mantra
+fingerprint-scanner assembly — `PCB Assembly`, `main holder`, `screen`,
+`backpanel support`, with JST 2.54 / USB-A / RJ45 / barrel-jack connectors on the
+PCB — sitting on Isaac packing tables on a factory floor.
 
-Hanging it from above removes that, and the rail extends the workspace along the
-counter's 3.02 m length instead of the ~0.45 m reachable from one fixed base.
+**It contains no cable or wiring code.** It is the earlier Dobot CR5 / Franka +
+cuRobo project. Everything about the wire here was built from scratch. Don't go
+looking there for a rope implementation; there isn't one.
 
-### Measured reachability — use these numbers, don't re-derive from link lengths
+The `assets/mefron/*.usd` files that used to live in this repo were **unusable**
+and are gone: `packing_table.usd` referenced a `props/` subdirectory that was
+never committed (absent from `isaac-cobot` too), `mefron.usd` payloaded the
+gitignored `assets/factory/Factory.usd`, and both are authored in **centimetres**
+against this repo's metres.
 
-Exact forward kinematics over 609k sampled configurations of the derived URDF
-(`joint1` is axisymmetric, and `joint6` rotates about the axis the tool sits on,
-so neither moves the tool — only `joint2..joint5` matter):
+## Why the robot stands on a rail on the bench
 
-- **max radial reach 0.793 m**
-- **max hang 0.912 m below the mount**, 0.368 m above it
+The B601 has a hard kinematic limit that shapes every layout decision: **`joint2`
+and `joint3` are both capped at an upper bound of 0**, so the "fold in low and
+close" configurations do not exist and the arm cannot descend to its own base
+plane within ~0.29 m.
 
-Both are far larger than the ~0.51 m the link offsets suggest. Reachability was
-never the constraint here; **conditioning** is. Sweeping mount height against the
-0.9271 m countertop:
+Standing it upright on a **linear slide along the table's back edge** solves that
+by placing the dead zone *behind* the robot, over the table's back edge, with the
+whole work area in front of it inside the reachable annulus. The rail then covers
+the table's 2.47 m length, which one fixed base could not.
 
-| `mount_z` | drop | configs reaching `r<=0.40` | median `min_sv` |
-|---|---|---|---|
-| 1.287 | 0.36 | 44% | 0.131 |
-| 1.407 | 0.48 | 52% | 0.158 |
-| **1.470** | **0.54** | **57%** | **0.165** ← peak |
-| 1.567 | 0.64 | 79% | 0.148 |
+Keeping the rail also keeps the arm **redundant**. `rail_joint` is a driven DOF
+of the same chain as `joint1..joint6` and it moves the tool, so `--gamepad`
+solves a 7-DOF chain against a 6-DOF task and retains a null space. Solving only
+`joint1..joint6` would make the task square on an arm that already lives against
+its joint caps.
 
-1.47 m put the counter at 60% of maximum drop: past the folded-in crowding of a
-low mount, well short of the fully-extended singular edge.
+### Measured bench geometry — use these numbers, don't re-derive them
 
-**`OverhangConfig.mount_z` is now 1.80 m, raised by request — deliberately off
-that measured optimum.** The counter sits 0.873 m below the mount against the
-0.912 m maximum hang, leaving **0.039 m of margin**, so the arm works close to
-full extension over the countertop and `min_sv` falls well short of the 0.165
-peak. Anything at or above **~1.84 m cannot reach the counter at all**, and
-`OverhangConfig.__post_init__` only rejects mounts at or *below* the countertop —
-it will not catch that for you. `--rail-mount-height` overrides it per run; 1.47
-restores the measured optimum.
+The work table is NVIDIA's Isaac SimReady heavy-duty packing table prop, measured
+on the composed stage with `UsdGeom.BBoxCache` and confirmed by fifteen probe
+cubes dropped across the surface (all settled to the same value to five decimals):
 
-**That 1.80 default is incompatible with wiping, and not marginally.** A pad held
-face-down on the counter needs the tool 0.7679 m below a 1.80 m mount against a
-measured maximum of 0.7527 m, so the wipe pose has *no solution at all* — 0 of 504
-counter cells, against 100% at 1.47. `--wipe-task` therefore refuses any mount
-above ~1.785 m up front rather than letting the IK fail silently every tick. See
-"Wiping needs mount_z 1.47" below.
+| quantity | value |
+|---|---|
+| length (world Y after the 90° yaw) | 2.4736 m |
+| depth (world X) | 0.7620 m |
+| work-surface Z | **0.99405 m** |
+| rail line (`rail_x`) | −0.28 m |
+| mounting plane (`mount_z`) | 1.05105 m = 0.99405 + 0.012 plate + 0.045 beam |
+| rail travel | ±0.85 m |
+
+`mount_z` is *derived*, not chosen: the rail beam rests on the tabletop and the
+carriage plate rides on top of it. The tabletop then sits 0.057 m below the
+mounting plane.
+
+**Final certification** (`bench_reach.py --cell 0.04`): **840 of 840 cells of the
+work surface solve a grasp pose**, median `min_sv` 0.1876, worst 0.1001, zero
+cells under `SINGULARITY_FLOOR`.
 
 ## The findings that cost the most
+
+### The reach axis cannot point down at bench height, and the mount flip does not fix it
+
+This is the single most important thing in this file, and it was predicted wrong
+before it was measured.
+
+The kitchen build hung the B601 **inverted** from a gantry and found that a wipe
+pad on the end of the wrist could not lie flat on the counter: the tool's −X
+reach axis managed only **0.679** toward vertical at working height, and could
+only point straight down at world z ≥ 1.276 — a third of a metre *above* its work
+surface. Pointing the wrist along the reach axis and reaching out draw on the
+same `joint2`/`joint3` range.
+
+The prediction here was that standing the robot upright would reverse that
+coupling, since reaching down would now move those joints away from the cap.
+**It does not.** Sampling 400k configurations of the derived bench URDF, best
+alignment of each tool axis with world *down*, by tool height relative to the
+mounting plane:
+
+| tool z (rel. mount) | −X (reach axis) | −Z and ±Y |
+|---|---|---|
+| −0.20 … −0.10 | 0.006 | 1.000 |
+| −0.05 … 0.00 | 0.325 | 1.000 |
+| +0.00 … +0.10 | 0.586 | 1.000 |
+| +0.30 … +0.60 | **1.000** | 1.000 |
+
+Same structure, same number, other way up: the reach axis only comes level with
+vertical **0.3 m above the mount**, on a bench the robot is standing on. A
+top-down grid solved **0 of 16** sampled cells at *every* carriage height tried,
+and the first mount-height sweep reported 0% everywhere, which is what surfaced it.
+
+The fix is the wipe pad's lesson adapted. There the answer was to remount the
+tool on the *side* of the wrist so the free axis did the work. Jaws cannot be
+remounted, so here the **approach** moves instead: hold the hand flat with local
+−Z down — an axis that reaches 1.000 at bench height — and come in **level**,
+jaws spreading horizontally across the wire. Measured on the same cells: **16 of
+16, median `min_sv` 0.1499**.
+
+`bench_reach.pinch_tool_rotation()` is that pose. Do not "simplify" it back to a
+top-down grasp.
+
+### Mount height has a cliff, not a falloff, and the config must gate on it
+
+Sweeping carriage height against a grid of the work surface, in the side-approach
+pose:
+
+| drop below mount | cells solved | median `min_sv` |
+|---|---|---|
+| 0.020 | 100% | 0.1647 |
+| **0.060** | **100%** | **0.1483** ← shipped default (0.057) |
+| 0.100 | 100% | 0.1510 |
+| 0.110 | 100% | 0.1404 ← last working height |
+| **0.120** | **0%** | — ← cliff |
+| 0.160 … 0.340 | 0% | — |
+
+110 mm works everywhere and 120 mm works nowhere. `BenchRailConfig.__post_init__`
+rejects anything past `MAX_WORKING_DROP_M = 0.110`.
+
+Two separate numbers live here and they are nowhere near each other. The tool can
+physically get **0.363 m** below the mount (`MAX_REACH_BELOW_MOUNT_M`, sampled) —
+and that figure *does* mirror the gantry's measured 0.368 m of travel above its
+inverted mount exactly, so the envelope mirrors for **position**. It is
+*orientation* that does not. Gating on the reach envelope would admit every
+config in the dead band, where everything composes, nothing errors, and no cell
+ever solves. CLAUDE.md already recorded that the gantry's own validator "will not
+catch that for you"; this one does.
+
+### PhysX silently discards a collider below its minimum contact offset
+
+The rope demo this project's cable follows is authored in **centimetres**, where
+its contact offset of `2.0` means **0.02 m**. Converting that to 0.002 was an
+off-by-ten, and the failure mode is vicious: the capsules composed cleanly,
+reported as rigid bodies with colliders, passed every authored-state assertion —
+and fell straight through the table, the floor and everything else, 219 m down
+after 400 steps of pure free-fall. No error, no warning.
+
+Measured, identical capsules otherwise:
+
+| contact offset | result |
+|---|---|
+| none authored | lands correctly |
+| 0.002, 0.004 | **collider discarded, free-falls** |
+| 0.008, 0.012, 0.020 | lands correctly |
+
+`CableConfig` rejects anything under `MIN_CONTACT_OFFSET_M = 0.008`. Contact
+offset is only where contact *generation* begins — rest offset is where bodies
+come to rest — so a contact offset several times the segment radius does not lift
+the cable off the bench.
+
+### A centimetre-authored asset double-scales its collider
+
+The bare packing-table prop is authored `metersPerUnit = 0.01` and carries **zero
+physics APIs** on any of its 15 prims. Referenced into a metre stage with the
+explicit 0.01 scale its dressed parent uses, it *renders* with its top at
+0.99405 — correct — while a raycast finds its collider at **0.00994**, a
+hundredth of that. The physics parser converts the layer's `metersPerUnit` itself
+and then applies the authored scale on top; Hydra applies only the authored scale.
+
+All three placements that could plausibly work were measured — `CollisionAPI` on
+the referencing prim, and `MeshCollisionAPI` with `boundingCube` or `convexHull`
+on the leaf meshes — and every one produced the same 100×-small collider, with a
+dropped cube falling through the table and landing on the tiny one at the origin.
+
+So the referenced asset is **visual only** and `bench_scene.py` authors its own
+static collider slab from the measured extents. Do not try to "fix" the mesh
+collider; it cannot be made to line up.
+
+(Upstream's own collision authoring asks for its approximation through a bare
+`physics:approximation` custom token with no `MeshCollisionAPI` behind it — the
+same unschematized-attribute shape as the `Coffee_Mug_A01` bug the kitchen build
+found, an attribute PhysX never reads. Third instance of authored physics
+silently not reaching PhysX in this project.)
+
+### The gripper bottoms out 40 mm above the bench, and that sizes the connector
+
+IK is not the constraint on grasp height — `bench_reach` certifies the whole
+surface reachable from 4 mm to 100 mm above it, median `min_sv` 0.145…0.176. The
+**gripper body** is. Commanding the tool to a ladder of heights over the bench and
+reading where it stopped tracking:
+
+| commanded above bench | measured stall |
+|---|---|
+| 0.070 … 0.040 | tracks, ≤ 3 mm |
+| 0.035 | +3 mm |
+| 0.030 | +9 mm |
+| 0.020 | +25 mm |
+| 0.010 | +37 mm |
+
+`cable.GRIPPER_BENCH_CLEARANCE_M = 0.040`. Anything the arm is expected to pinch
+must present grabbable material at roughly that height, which is what sizes
+`ConnectorConfig`. Two earlier sizings both failed in the composed scene:
+
+- **14 mm, lying flat.** Entirely under the jaws. The scripted grasp solved its
+  IK, drove to the pose, closed on air, lifted nothing.
+- **80 mm tall on a 30 × 20 mm footprint.** Tall enough, and it **tipped over**
+  before the arm arrived — settled at 20 mm instead of 40, dragging the cable's
+  end with it.
+
+The shipped boot is 55 × 45 × 70 mm (aspect ~1.5, stable) with its grasp band at
+44 mm, and `ConnectorConfig.__post_init__` rejects both failure modes by name.
+
+### The jaws are not at the tool frame
+
+The fingers extend along tool-local **−X**, with their midpoint
+`GRIPPER_FINGER_OFFSET_M` (0.042 m) out along it. In the side-approach pose that
+axis is **horizontal**, so aiming `gripper_link` at the connector put the fingers
+42 mm *past* it and they closed on air.
+
+This is the same class of mistake as referencing a Jacobian to a link's centre of
+mass and its pose to the link origin: two points on one rigid body, 0.1 m apart,
+silently substituted for each other. Note also that the offset being horizontal
+means it does **not** enter the tool's target *height* — `bench_reach`'s
+`tool_standoff` is the connector's grasp band, not a finger offset.
+
+### The rail limit the solver obeys lives in the URDF, not in the config
+
+`BenchRailConfig.travel` is scene geometry. `PinocchioArmIK` reads the rail's
+joint limit from the **derived URDF**, which `bench_robot.py` bakes at build
+time. Raising travel in the config alone changes nothing at all, and the failure
+is silent: the sweep simply never uses the travel it was told about.
+
+Measured, and this is how it was found: at ±0.55 the grid solved **93.1%** (58 of
+840 cells failing, all at the table's far ends) with the rail excursion pinned at
+exactly 0.550. Raising `BenchRailConfig.travel` to 0.85 changed the result by
+**zero cells** — same 93.1%, same 0.550 excursion — until the URDF was
+re-derived, at which point it went to **100%** with excursion 0.850.
+`DEFAULT_RAIL_TRAVEL` in `bench_rail.py` is now the single source both read.
 
 ### PhysX Jacobians are referenced to the link centre of mass
 
@@ -103,10 +276,11 @@ safe on a robot with a real tool offset.
 `levenberg_marquardt_ik_step` advanced its running pose estimate by the raw
 solve, not the delta left after joint-limit clamping. When a joint saturates,
 subsequent iterations then solve against a pose the robot is not in. Because
-`joint2`/`joint3` cap at 0 and an inverted mount rides those limits constantly,
-this made the arm walk itself down onto the countertop with the operator touching
+`joint2`/`joint3` cap at 0 and this arm rides those limits on any mount, this
+made the arm walk itself down into its work surface with the operator touching
 nothing. On a discriminating two-joint case the old code achieved 50% of the
-commanded motion; corrected, 100%. Static-target drift went from ~170 mm to 0.0 mm.
+commanded motion; corrected, 100%. Static-target drift went from ~170 mm to
+0.0 mm, and `_verify_upright_control_frame` still asserts that 0.0 every run.
 
 ### Velocity input needs an anti-windup leash; absolute tracking does not
 
@@ -125,211 +299,92 @@ keeps up the lead is ~0.003 m, so it never interferes.
 on purpose: a tracked hand is an absolute pose the operator can see and
 physically move back, which is exactly the feedback a stick lacks.
 
-### An inverted mount breaks the "no root rotation" assumption
+### The upright mount makes `controller_pose_to_root()` a provable no-op
 
 `openxr_pose_to_base()` deliberately applies no robot-root rotation, which is
-correct only while the root's world orientation is identity. Inverted, root `+Z`
-is world `-Z`: raising the controller would drive the tool *down* and wrist yaw
-would be mirrored. `controller_pose_to_root()` re-expresses the controller in the
-root's own axes, applied identically to the calibration snapshot and to every
-later pose. With an identity root rotation it is an exact no-op, so `--bare` is
-provably unchanged.
+correct only while the root's world orientation is identity. The gantry broke
+that: inverted, root +Z was world −Z, so raising the controller drove the tool
+*down* and wrist yaw was mirrored. `controller_pose_to_root()` exists for that.
 
-### The wipe pad must hang off the *side* of the wrist, not the end
+On the bench the rail joint's origin is identity, `base_link`'s world quaternion
+measures exactly `(1, 0, 0, 0)`, and the function is an exact no-op. It is kept,
+called, and asserted inert — it is the guard that would fire immediately if that
+joint origin ever picked up a rotation again.
 
-Pointing the wrist down and reaching down draw on the same `joint2`/`joint3`
-range — both capped at an upper bound of 0 — so on this arm they trade off
-directly. Measured by sampling 500k–600k configurations of the derived gantry
-URDF (`scripts/wipe_reach.py`, and the analysis is reproducible from it):
+### The cable is free rigid bodies plus joints — never an articulation
 
-- The tool's **−X reach axis** can point straight down only at **world z ≥ 1.276**,
-  a third of a metre *above* the 0.9271 countertop. Down at wiping height the
-  best it manages is 0.679 alignment with vertical — about **47° off**, an
-  edge-digging pose, not a wipe.
-- Tool-local **±Z and ±Y reach 1.000** — dead vertical — at that same height.
+No `PhysicsArticulationRootAPI` goes anywhere near it, and `verify_cable_physics()`
+raises if one appears. `bench_robot.py`'s docstring records `omni.physx` selecting
+and pinning an articulation root regardless of authoring order, joint order, or
+which prim carries the API; a second articulation beside the robot's own invites
+exactly that fight.
 
-So a sponge hanging off the end of the wrist cannot wipe this counter at *any*
-mount height that also clears it. Mount the pad on the side instead, face normal
-along tool-local **−Z**: local Y is the finger-spread axis and local X is the
-reach axis, so Z is the free one. The required tool pose then collapses to a
-plain yaw about world Z, and `joint6` — which does not move the tool frame and is
-therefore useless to a hanging pad — becomes a real DOF that tilts the face.
+Adjacent capsules overlap by one radius on purpose — that is what keeps a bent
+cable looking continuous instead of beading — so their pairwise collision **must**
+be off or PhysX shoves them apart. `physics:collisionEnabled` defaults to false on
+a joint, but it is authored explicitly: this project does not rely on unstated
+defaults for physics that has to reach PhysX.
 
-**Yaw is free, and treating it as fixed reads as "unreachable".** The pad is a
-rectangle, so any yaw that puts it flat is a valid wipe. The first version of the
-sweep demanded yaw 0 and reported **0% of the counter reachable**; sweeping yaw
-reports **100%**. 90° solves almost everywhere (1076 of 1328 cells), which also
-happens to be the yaw that runs the pad's length along the counter's long axis.
+### The cable's mass is explicit and deliberately heavy
 
-**Seeding matters more than it looks.** Solutions here sit at joint values a
-hand-picked seed does not come near (`joint5` ≈ −1.5, `joint6` ≈ +2.6), and
-`PinocchioArmIK`'s backtracking line search correctly refuses a step that worsens
-the error — so a bad seed does not converge slowly, it **terminates immediately**.
-Use uniform random restarts inside the joint limits, and prefer the
-best-conditioned solution rather than the first: taking whichever turned up first
-was on its own enough to drag a cell to `min_sv` 0.0010, under `SINGULARITY_FLOOR`,
-while a 0.15 solution existed at the same cell.
+A real 0.5 m cable of this diameter is 30–40 g, i.e. ~2 g per segment, which
+against a ~2 kg arm is a mass ratio PhysX solves badly — the jaws jitter on
+contact. `CableConfig.segment_mass` is 4 g, ~92 g for the whole assembly. Same
+trade the kitchen thali made when its wall had to be 5× over gauge for stable
+collision and its mass was then pinned rather than derived. **Never replace it
+with a density**, which would silently reintroduce the problem the moment the
+geometry changed.
 
-### The pad's spring is a force sensor, and its drive target must stay at 0
-
-`sponge_joint` is a prismatic DOF baked into the derived URDF below
-`gripper_link`, with a soft position drive (600 N/m, damping 15) whose **target is
-pinned at 0 forever**. It is a passive spring, not an actuator. That buys one
-measured number, `F = k*q`, doing three jobs at once: the press indicator the VR
-operator needs (there is no haptics on this path), the coverage predicate's press
-gate, and the per-episode demo QA filter.
-
-Commanding compression would make the joint track the command instead of the
-contact and `F = k*q` would stop measuring anything. Do not "just command more
-preload".
-
-**Verified on the imported robot, not assumed** — worth stating because CLAUDE.md
-already records two cases where authored physics silently failed to reach PhysX:
-
-- `sponge_joint` arrives as a real articulation DOF (index 9 of 10).
-- Its gravity equilibrium measures **0.000898 m** against a predicted
-  `mg/k = 0.000981` — ratio 0.915, so the authored 600 N/m is genuinely in PhysX.
-- It tracks a commanded target and returns to the gravity equilibrium when released.
-- Adding it leaves the arm chain **bit-identical**: same tool pose to six decimals,
-  `min_sv` delta exactly 0.
-
-**The nominal preload must sit inside the WIPING band, not on its edge.** With the
-LIGHT/WIPING boundary at `q_target`, two identical 10 mm presses classified
-differently on floating-point noise, so the operator's indicator flickered at
-exactly the press they aim for. `q_wipe_min = 0.006` moves the boundary below it.
-
-### The two robot variants need separate caches
-
-`--wipe-task` derives a *different robot* -- ten DOFs rather than nine. Sharing one
-cache directory would re-import on every launch that toggled the flag, and worse,
-would let a run load the other variant's USD while believing its own URDF.
-`gantry_robot.derived_dir()` splits them into `gantry/` and `gantry_sponge/`, both
-under the gitignored `robots/rebot_b601/`. With `--wipe-task` off the derived URDF
-is byte-identical to the one the canonical checks have always loaded.
-
-### Wiping needs mount_z 1.47; at 1.80 it is not merely worse, it is impossible
-
-The pad can be held face-down at most **0.7527 m below the mount**. Wiping height
-is `COUNTER_TOP_Z + 0.105` = 1.0321 m, so the **maximum mount height that admits a
-face-down wipe is 1.785 m** — the shipped 1.80 misses it by **15 mm**.
-
-Measured over the countertop at 0.03 m cells, tool-down pose at every cell:
-
-| `mount_z` | cells solved | median `min_sv` | worst `min_sv` |
-|---|---|---|---|
-| **1.47** | **100%** (1328/1328) | **0.2067** | 0.1027 |
-| 1.80 | **0%** (0/504) | — | — |
-
-This is why the mount question is load-bearing for wiping specifically rather
-than a conditioning preference: 1.80 m is not a degraded wipe, it is no wipe.
-
-**The rail's ±1.25 m travel does not bound the wipe region.** Swept over the full
-3.022 m counter (|y| ≤ 1.511), all 643 cells solve with the rail peaking at
-1.249 m — the arm's own reach covers the remaining 0.261 m at each end. Do not
-clip the wipeable region to rail travel.
-
-### The Indian props are generated, not vendored — and the mug ships broken
-
-Two survey results set `scripts/kitchen_props.py`'s whole shape. Both cost real time
-to establish and both look like something you could just look up:
-
-- **No physics-ready Indian thali exists in any simulation asset library.** RoboCasa
-  is an American kitchen by construction and draws its objects from Objaverse, so
-  that route is a ~30 GB registry pull, a text search over noisy annotations, a
-  GLB→USD conversion, and *then* authoring scale, mass, collider and physics
-  material by hand anyway. A thali is a surface of revolution, so it is generated
-  from a 2D lathe profile instead — pure Python, no `pxr`, unit-tested in
-  `tests/test_kitchen_props.py`. There is no Blender in the container and none is
-  wanted.
-- **Every `Coffee_Cup_*` in SimReady is a disposable paper takeaway cup.** All
-  fifteen of them (`wikidata curated_path = disposable_cup/paper_cup`), and
-  `Coffee_Cup_F01` authors its lid as a *second* rigid body that falls off.
-  `Coffee_Mug_A01` is the only genuine ceramic mug in the bucket, and it ships
-  purple — so both mugs are that one asset, retinted.
-
-**`Coffee_Mug_A01` ships a collider PhysX silently discards.** It asks for SDF
-collision via `custom token physics:approximation = "sdf"` but never applies
-`PhysicsMeshCollisionAPI`/`PhysxSDFMeshCollisionAPI` — an unschematized attribute
-PhysX never reads. It then refuses a triangle mesh on a dynamic body and falls back
-to a convex hull: a mug with no interior and no handle gap, plus two errors at every
-scene open. The scene's own bowl and onion author the identical intent *correctly*,
-which is what makes this an upstream slip rather than a choice.
-`_finalize_kitchen_props()` re-declares it properly. Do not assume a SimReady prop's
-authored physics is actually reaching PhysX — this is now the second way that has
-been false here, after the visual-only material binding.
-
-**The thali's wall is deliberately 5× too thick, and its mass is therefore
-explicit.** 3 mm against a real ~0.6 mm gauge, because a sub-millimetre shell gives
-PhysX degenerate collision geometry. The closed shell that generates measures
-221.5 cm³, which at steel's 7900 kg/m³ would be **1.75 kg** — five times a real
-0.28 m thali. `ThaliConfig.mass` pins it at 0.35 kg so the conditioning fix cannot
-leak into the dynamics. Never replace that with a density.
-
-Placement is along **Y at x ≈ 0.02**, and that is forced: at `mount_z` 1.80 m there
-is only 0.039 m of hang margin over the countertop, so the arm has almost no radial
-freedom off the rail line, while the rail itself travels ±1.25 m. Props off the
-counter do not land on the floor — there is no ground plane anywhere — so
-`KitchenPropsConfig` rejects any placement that overhangs the counter or sits over
-the sink cutout, and warns (but does not fail) for one outside the rail's travel.
-
-A thali is 0.28 m across against the gripper's measured 0.10 m usable opening, so it
-is a rim-grasp or push target, never a pick. The mug body at 0.081 m fits.
+Measured on the composed scene: the cable settles to a median segment height
+**0.57 mm** from the predicted resting height, with an end-to-end span 0.985 of
+its authored length, and nothing trips `FALL_Z`.
 
 ## Repo layout
 
-### The active path
-
-- `assets/kitchen_scene.usd` — authored scene. Counter and Sink are vendored
-  SimReady fixtures with **no ground plane anywhere**, anchored at runtime.
-- `scripts/gantry_robot.py` — derives the rail-mounted robot: fetches the pinned
+- `scripts/bench_scene.py` — the work table: fetch-on-first-use of the Isaac
+  packing-table prop into a gitignored cache, the 90° yaw that puts its long axis
+  on world Y, and the static collider slab. `WorkTableConfig` is pure Python.
+- `scripts/bench_robot.py` — derives the rail-mounted robot: fetches the pinned
   upstream URDF, inserts a `rail_base` link and a prismatic `rail_joint` above
-  `base_link` (the 180° inversion lives in that joint's origin), re-imports.
-  Result: 9 DOFs with `rail_joint` at index 0. Cached in the gitignored
-  `robots/rebot_b601/gantry/`.
-- `scripts/overhang_rail.py` — the static gantry (posts, cantilevers, beam) and
-  `OverhangConfig`. USD imports are function-local so the dataclasses can be
+  `base_link`, re-imports. Result: 9 DOFs with `rail_joint` at index 0. Cached in
+  the gitignored `robots/rebot_b601/bench/`.
+- `scripts/bench_rail.py` — the static rail hardware (beam, end stops) and
+  `BenchRailConfig`. USD imports are function-local so the dataclasses can be
   imported before `SimulationApp` exists and unit-tested on plain Python.
-- `scripts/kitchen_props.py` — the Indian counter props: a procedural steel thali
-  (pure-Python lathe + revolve) and two retinted `Coffee_Mug_A01` references, with
-  the same function-local-`pxr` structure as `overhang_rail.py`. Authored into the
-  live stage from `_open_scene()`; `--no-indian-props` skips it. Covered by
-  `tests/test_kitchen_props.py`.
-- `scripts/wipe_tool.py` — the compliant wipe pad: `SpongeConfig`, the chamfered
-  box mesh, the stack-height and press-force algebra, `classify_contact`, and the
-  URDF emitters `gantry_robot` bakes in. Pure Python.
-- `scripts/wipe_dirt.py` — the dirt occupancy grid and the coverage predicate. The
-  grid is the state; the `PointInstancer` is only a view, so the visual can be
-  swapped later without touching the math. Pure Python.
-- `scripts/kitchen_floor.py` — the static catch plane at z=0 and the `FALL_Z`
+- `scripts/cable.py` — the wire: `CableConfig`, `ConnectorConfig`, the capsule
+  chain and its D6 joints, and `verify_cable_physics()`. Pure Python plus
+  function-local `pxr`. Covered by `tests/test_cable.py`.
+- `scripts/bench_floor.py` — the static catch plane at z=0 and the `FALL_Z`
   watchdog helper, for a scene that otherwise has no ground plane anywhere.
-- `scripts/arm_ik.py` — `PinocchioArmIK`, split out of `rebot_vr_teleop.py` so it
-  can be used without a `SimulationApp`. Needs only numpy and pinocchio;
-  `pinocchio` is imported inside `__init__` for the same reason `overhang_rail`
-  keeps `pxr` function-local. Also exposes `frame_jacobian()`,
+- `scripts/arm_ik.py` — `PinocchioArmIK`, usable without a `SimulationApp`. Needs
+  only numpy and pinocchio. Also exposes `frame_jacobian()`,
   `min_singular_value()` and `controlled_limits`.
-- `scripts/wipe_reach.py` — the Stage-0 reachability sweep: solves a pad-flat
-  pose on a grid over the countertop and reports where it succeeds, how well
-  conditioned it is, and the reachable-cell mask that bounds where dirt may be
-  seeded. No Isaac Sim. Covered by `tests/test_wipe_reach.py`.
+- `scripts/bench_reach.py` — the Stage-0 reachability sweep: solves the
+  side-approach grasp pose on a grid over the work surface and reports where it
+  succeeds, how well conditioned it is, and the reachable-cell mask that bounds
+  where the cable may be seeded. `--sweep-mount-height` produces the cliff table
+  above. No Isaac Sim. Covered by `tests/test_bench_reach.py`.
 - `scripts/rebot_vr_teleop.py` — the entrypoint: VR, `--gamepad`, `--keyboard`.
+  Builds the whole scene at runtime; there is no authored `.usd`.
 - `scripts/gamepad_input.py` — carb.input adapter, shared with the gamepad script.
 - `scripts/gamepad_ik.py`, `scripts/vr_teleop_math.py` — pure math, no Isaac Sim,
   covered by `tests/test_gamepad_ik.py`.
-- `scripts/rebot_gamepad_teleop.py` — separate counter-mounted gamepad path.
-
-### Legacy — present but not part of the active path
-
-`robots/cr5/`, `configs/curobo/`, `configs/scene/table_layout.yaml`,
-`scripts/build_scene.py`, `scripts/import_cr5.py`, `scripts/motion_gen_teleop.py`,
-`examples/curobo_reference/`, `assets/factory/`, the Newton smoke tests, and the
-`base`/`curobo` Docker profiles. These are from an earlier Dobot CR5 + cuRobo
-factory-cell project. `examples/curobo_reference/` is **broken on 6.0.1** (the
-`omni.isaac.*` namespace no longer exists) and was deliberately left that way.
+- `scripts/rebot_gamepad_teleop.py` — separate robot-only gamepad path, carried
+  over unchanged. Never touches the bench scene.
+- `mantra scanner/` — the SolidWorks CAD source for the Mefron scanner assembly
+  and its PCB connectors. Reference material, not loaded by anything yet.
+- `scripts/arctos_asset.py`, `scripts/arctos_robot.py`, `scripts/arctos_probe.py`,
+  `scripts/arctos_scene.py`, `scripts/arctos_sim_check.py` — the Arctos work cell
+  (branch `arctos` only): fetch the pinned upstream description, repair its URDF,
+  measure the kinematics with Pinocchio, build the arm a bench to stand on, and
+  verify in Isaac Sim that it reaches into it. No rail and no cable. Independent of
+  the B601 stack in both directions — nothing above imports them. Covered by
+  `tests/test_arctos_robot.py` and `tests/test_arctos_scene.py`.
 
 ## Conventions
 
 - **Resolve DOFs and links by name, never by hardcoded index.** `rail_joint`
-  lands at DOF 0 on the gantry robot and does not exist on `--bare`, so the arm
+  lands at DOF 0 on the bench robot and does not exist on `--bare`, so the arm
   is at indices 1..6 in one and 0..5 in the other. Both are exercised by the
   canonical headless checks.
 - The rail must be **baked into the URDF**, not grafted onto a composed stage.
@@ -340,21 +395,28 @@ factory-cell project. `examples/curobo_reference/` is **broken on 6.0.1** (the
   `PhysicsArticulationRootAPI`. Runtime USD writes never reach PhysX, and
   `PhysicsArticulationRootAPI` cannot be removed without removing
   `NewtonArticulationRootAPI` **first** — it declares the physics one as a
-  built-in. All four were tried and measured; see `gantry_robot.py`'s docstring.
+  built-in. All four were tried and measured; see `bench_robot.py`'s docstring.
+- **Everything physics-related must be authored before `World()`/`world.reset()`.**
+  A physics tensor view created after PhysX initializes them is invalidated.
+- **Verify authored physics on the composed stage.** This project has now found
+  *four* separate cases where it silently never reached PhysX: a visual-only
+  material binding, `Coffee_Mug_A01`'s unschematized SDF collider, the
+  double-scaled table collider, and the discarded sub-minimum contact offset.
 - Pin every external dependency: Isaac Sim (`docker/.env.base`), the upstream
-  reBot revision (`scripts/launch_rebot_b601.py`), cuRobo (`docker/.env.curobo`),
-  Isaac Lab (`docker/.env.isaaclab`).
+  reBot revision (`scripts/launch_rebot_b601.py`), Isaac Lab (`docker/.env.isaaclab`).
 - **Docker image tags are global on this machine, not branch-scoped.** Suffix
   them with the Isaac Sim pin (`x-base-601`); a tag collision between branches
   has already happened once here.
 - Devcontainers need the X11 block (xauth cookie, `/tmp/.X11-unix`, `DISPLAY`) or
   a GUI launch hangs in `omni.kit.renderer.core` waiting on a display connection.
 - Dev GPU: **RTX 5050 Laptop, 8 GB** (sm_120, driver 580.173.02) — read off
-  `nvidia-smi`, 2026-08-24. This line previously claimed an RTX PRO 4000
-  Blackwell (24 GB); the arch flag `TORCH_CUDA_ARCH_LIST=12.0+PTX` is right for
-  either, but the memory is not. 8 GB trains low-dim behaviour cloning fine and
-  image BC at 128² with small batches, and rules out finetuning a 3B-parameter
-  VLA locally — LoRA and 4-bit included. Check the card before planning around it.
+  `nvidia-smi`, 2026-08-24. 8 GB trains low-dim behaviour cloning fine and image
+  BC at 128² with small batches, and rules out finetuning a 3B-parameter VLA
+  locally — LoRA and 4-bit included. Check the card before planning around it.
+- `git-lfs` is **not installed** in this container, and nothing is LFS-tracked any
+  more. Large vendor assets are gitignored and fetched on first use instead, the
+  way `launch_rebot_b601.ensure_robot_asset()` and
+  `bench_scene.ensure_table_asset()` both do.
 
 ## Isaac Lab
 
@@ -379,33 +441,27 @@ Installed against the existing `/isaac-sim` binary (symlink `_isaac_sim`, then
 `./isaaclab.sh --install robomimic`), not via pip, since the container already
 has Isaac Sim.
 
-Verified on this hardware: Isaac Lab **6.1.14** (tag `v3.0.0-beta2.patch1`)
-installs and imports against Isaac Sim 6.0.1 / Python 3.12 with CUDA available,
-and `isaaclab.devices` exposes `Se3Gamepad`/`Se3Keyboard`/`Se3SpaceMouse`. With it
-installed, both canonical headless checks still produce **identical** numbers.
-
 **One measured side effect, and the reason the profile is a separate image:**
 Isaac Lab pins `pin-pink==3.1.0`, which drops the `NoSolutionFound` exception
 that Isaac Sim's own `isaacsim.robot_motion.pink` extension imports — so that
-extension stops loading wherever Isaac Lab is installed. Nothing here uses it and
-the scene is unaffected, but it means Isaac Lab must not be added to the base
-image: `Dockerfile.isaaclab` builds `FROM x-base` so the base profile keeps a
-working Pink extension. It also installs its own `torch` (2.10.0+cu128),
-`usd-core` and a newer numpy into Isaac Sim's Python.
+extension stops loading wherever Isaac Lab is installed. It logs an `ImportError`
+at every startup; nothing here uses it and the scene is unaffected, but it means
+Isaac Lab must not be added to the base image: `Dockerfile.isaaclab` builds
+`FROM x-base` so the base profile keeps a working Pink extension. It also
+installs its own `torch` (2.10.0+cu128), `usd-core` and a newer numpy into Isaac
+Sim's Python.
 
 **`--gamepad` takes its input from Isaac Lab and its IK from upstream Seeed; VR
 and keyboard are unchanged, by choice.** Input is
-`isaaclab.devices.Se3Gamepad`, replacing `GamepadTeleopDriver`/
-`gamepad_virtual_hand_axes` for that mode. The arm solve is `PinocchioArmIK`
-(`scripts/rebot_vr_teleop.py`), a port of the upstream project's
-`reBotArm_control_py.kinematics.solve_ik` — the solver behind its
-`isaacsim_ik_sender.py` — running in-process rather than over that project's UDP
-link. `isaaclab.controllers.DifferentialIKController` is still available behind
+`isaaclab.devices.Se3Gamepad`. The arm solve is `PinocchioArmIK`, a port of the
+upstream project's `reBotArm_control_py.kinematics.solve_ik` running in-process
+rather than over that project's UDP link.
+`isaaclab.controllers.DifferentialIKController` is still available behind
 `--gamepad-isaaclab-ik`, but is **not** the default; see below.
 
 ### Why not Isaac Lab's differential IK here
 
-Measured on the inverted gantry, driving pitch while translating:
+Measured on the rail-mounted arm, driving pitch while translating:
 
 | solver | pitch | position | `min_sv` | outcome |
 |---|---|---|---|---|
@@ -420,24 +476,26 @@ times otherwise — plus iteration to a tolerance and per-iteration joint-limit
 clamping. On an arm that lives against `joint2`/`joint3`'s upper-bound-of-0 caps
 that difference is the whole ballgame. Two further notes, both load-bearing:
 
-- Its model is built from **this repo's own derived gantry URDF**, so the rail
-  and the 180° inversion are already in it. FK and Jacobian come from one model
-  rooted at the *fixed* `rail_base`. The PhysX path cannot do this: its measured
-  pose is relative to `base_link`, which **rides the rail**, so a rail-inclusive
-  PhysX Jacobian claims the rail moves the tool while the measured pose cannot
-  see it — the solver pushes the rail, sees nothing, and pushes harder.
+- Its model is built from **this repo's own derived bench URDF**, so the rail is
+  already in it. FK and Jacobian come from one model rooted at the *fixed*
+  `rail_base`. The PhysX path cannot do this: its measured pose is relative to
+  `base_link`, which **rides the rail**, so a rail-inclusive PhysX Jacobian claims
+  the rail moves the tool while the measured pose cannot see it — the solver
+  pushes the rail, sees nothing, and pushes harder.
 - Pinocchio reports the `gripper_link` **frame**, not its centre of mass, so the
   0.114 m COM correction `shift_jacobian_reference_point()` exists for is simply
   unnecessary on this path.
 
-### The rail is an arm joint, not scenery
+### Seeding matters more than it looks
 
-`rail_joint` is a driven DOF of the same kinematic chain as `joint1..joint6`, and
-it moves the tool. Solving only `joint1..joint6` makes the 6-DOF task square with
-no null space — fatal on a mount already riding its caps. `--gamepad` therefore
-solves the **7-DOF** chain and commands the rail as part of the arm; there is no
-LB/RB rail axis and no START rebase in this mode, because `Se3Gamepad` has no
-such controls in its fixed layout.
+Solutions on this arm sit at joint values a hand-picked seed does not come near,
+and `PinocchioArmIK`'s backtracking line search correctly refuses a step that
+worsens the error — so a bad seed does not converge slowly, it **terminates
+immediately**. `bench_reach.sweep()` uses uniform random restarts inside the joint
+limits, warm-started from the previous cell along a serpentine path, and prefers
+the **best-conditioned** solution rather than the first: on the kitchen sweep,
+taking whichever turned up first was on its own enough to drag a cell to `min_sv`
+0.0010, under `SINGULARITY_FLOOR`, while a 0.15 solution existed at the same cell.
 
 ### Anti-windup still applies, and is not optional
 
@@ -447,23 +505,364 @@ orientation both. Releasing the sticks re-bases it onto the measured pose, and a
 Without that last part the arm locks up: the line search correctly refuses to
 worsen the error, while the target keeps accumulating against the leash cap, so
 every further stick push adds to something already unreachable and the operator
-cannot steer out. VR and `--keyboard` keep their own leash, clutch, rail and
-rebase button for the same underlying reason — both drive a genuinely
-accumulated/tracked absolute target.
+cannot steer out.
 
 ### Stick axes follow the tool
 
 `--gamepad-frame` defaults to `tool-yaw`: translation is expressed in the tool's
 heading about the vertical, so forward keeps meaning forward after the arm is
-rotated. Rotations stay about the base axes — a wrist that redefines its own
-rotation axes as it turns is much harder to aim. The heading is taken from
-whichever of the tool's X/Y axes retains more horizontal component. Using X
-alone was a real bug: gamepad pitch rotates about root Y, which tilts X out of
-horizontal until at 90° its horizontal length is exactly 0 (measured
-1.000 → 0.866 → 0.500 → 0.000 over a 0..90° sweep), the heading went undefined,
-and the axes silently snapped back to base — so the mapping worked at the home
-pose and broke the moment the tool pointed up or down. `base` and `tool` are the
-other two options. The migration worth doing next is the recording pipeline.
+rotated. Rotations stay about the base axes. The heading is taken from whichever
+of the tool's X/Y axes retains more horizontal component. Using X alone was a real
+bug: gamepad pitch rotates about root Y, which tilts X out of horizontal until at
+90° its horizontal length is exactly 0 (measured 1.000 → 0.866 → 0.500 → 0.000
+over a 0..90° sweep), the heading went undefined, and the axes silently snapped
+back to base. `base` and `tool` are the other two options.
 
-`--gamepad` now requires the `x-isaaclab` Docker profile specifically — Isaac
-Lab isn't installed on the plain `x-base` profile VR/`--keyboard` still run on.
+`--gamepad` requires the `x-isaaclab` Docker profile specifically — Isaac Lab
+isn't installed on the plain `x-base` profile VR/`--keyboard` still run on.
+
+## Arctos feasibility (branch `arctos`)
+
+The B601 costs **Rs 2.29 lakh**, so this branch evaluates a cheaper arm and then
+builds it a working cell. The
+[Arctos](https://arctosrobotics.com/) is an open-source 3D-printed 6-axis arm --
+600 mm reach, 2 kg payload, ~10 kg, **$326-500 in parts**, roughly a fifth the
+price -- and `Arctos-Robotics/ROS` (MIT) ships a URDF and STL meshes.
+
+**Nothing here touches the B601 bench stack.** It is five new `scripts/arctos_*.py`
+files, two test modules, and a `.gitignore` block. The B601 canonical headless
+check still reports its four documented PASS lines at their recorded values.
+
+**There is no cable in this cell and no rail.** The task here is the arm, not the
+wiring job the B601 was built for.
+
+**Verdict: it imports, it drives, and it reaches every point of its work zone to
+within 3 mm.** On the axis that has cost this project the most -- whether the tool
+can point at the bench -- it is strictly better than the B601. What is left is
+assumption, not obstacle: the joint limits are guesses, and they are the one thing
+worth confirming against real hardware before trusting any number here.
+
+### Upstream's description cannot be used as delivered
+
+Four defects, all measured against the pinned revision, all repaired by
+`scripts/arctos_robot.py`:
+
+1. **`arctos.urdf` is not valid XML.** Two concatenated `<?xml?>...</robot>`
+   documents, each with a stray extra `</robot>`, with the 10 links and 9 joints
+   defined **four times** across 2006 lines. urdfdom, Pinocchio and the Isaac
+   importer all reject it. `arctos_urdf.xacro` beside it *is* clean -- 281 lines,
+   one `<robot>`, each link and joint once -- and its only xacro features are three
+   `<xacro:include>` elements. Dropping those leaves a valid URDF, so this repo
+   needs **no ROS and no `xacro` binary**: `ElementTree` parses the file directly
+   because `xmlns:xacro` is declared on the root.
+   `tests/test_arctos_robot.py` asserts the flattened file still fails to parse.
+2. **Every arm joint is `type="continuous"`** -- upstream publishes no position
+   limits anywhere. This breaks `PinocchioArmIK` *structurally*, not numerically:
+   Pinocchio models a continuous joint as `JointModelRUBZ` with `nq=2, nv=1`, while
+   `arm_ik.PinocchioArmIK._full_q()` indexes `q` by joint ordinal and `__init__`
+   reads finite limits to clamp against. Converting to bounded `revolute` is what
+   makes `nq == nv` and lets this project's existing solver run unmodified. That is
+   the reason for the conversion, not tidiness.
+3. **The masses are 3.9x too heavy.** Upstream's links total **38.60 kg** for an
+   arm the vendor sells as **10 kg** -- a SolidWorks export at the wrong density,
+   with the inertia tensors wrong by the same factor because they came from the
+   same bad density over the same geometry. So **one** uniform scale (**0.2591**)
+   on mass *and* inertia is the exactly-right correction: geometry and centres of
+   mass are untouched and stay consistent. Deliberately not a density override, for
+   the reason recorded against `CableConfig.segment_mass`.
+4. **Its transmissions name joints that do not exist** (`"Revolute 21"`,
+   `"Slider 28"` -- with spaces, matching nothing in the model). Harmless, since
+   transmissions are dropped, but a fair measure of how much of upstream's
+   description is machine-generated and unchecked.
+
+### The top-down grasp exists on this arm
+
+This is the headline, and it is the exact question that was predicted wrong twice
+on the B601. Best alignment of the tool's **reach/approach axis** with world down,
+400k sampled configurations each, heights relative to the mounting plane:
+
+| tool z (rel. mount) | B601 reach axis (-X) | Arctos approach axis |
+|---|---|---|
+| -0.20 ... -0.10 | 0.006 | **1.000** |
+| -0.05 ... 0.00 | 0.325 | **1.000** |
+| +0.00 ... +0.10 | 0.586 | **1.000** |
+| +0.30 ... +0.60 | 1.000 | 1.000 |
+
+The B601's defining constraint -- `joint2`/`joint3` capped at an upper bound of 0,
+so pointing the wrist along the reach axis and reaching out draw on the same range,
+which forced the whole side-approach `pinch_tool_rotation()` design and survived
+the mount flip -- **is simply absent here**. Both grasps are available at bench
+height: top-down 1.000, level (flat hand) 1.000.
+
+Solving a height x radius grid of real grasp poses with `PinocchioArmIK`, 12
+restarts, best-conditioned solution kept:
+
+| tool z (rel. base) | top-down solved | median `min_sv` | level solved | median `min_sv` |
+|---|---|---|---|---|
+| -0.06 | 75% | 0.0600 | 75% | 0.1098 |
+| -0.02 | 92% | 0.0576 | 75% | 0.1097 |
+| **+0.02 ... +0.25** | **100%** | 0.0693..0.1116 | **100%** | 0.1145..0.1384 |
+
+Zero cells under `SINGULARITY_FLOOR` in either. The level approach is consistently
+better conditioned (overall median 0.1143 against 0.0815), which is worth knowing
+but is a preference, not a constraint -- unlike on the B601, where it was the only
+option that existed.
+
+The failures are all at 0.45 m radius *below* the base plane, and that is the real
+asymmetry: **the Arctos reaches only 0.1403 m below its own base**, against the
+B601's 0.363 m below its mount. A table-mounted Arctos works *above* the surface it
+is bolted to, so this does not bite -- but it rules out the B601's rail-carriage
+geometry, where the mount sits 57 mm above the work surface and the arm reaches
+down past it.
+
+### Reach envelope, and the gripper's own axes
+
+Sampled inside the assumed limits, relative to `base_link`: max radial reach
+**0.5839 m** (vendor claims 0.600 m), max height **+0.8520 m**, max depth
+**-0.1403 m**.
+
+The jaws are not at the tool frame here either, and `arctos_probe.gripper_frame()`
+measures rather than assumes it -- the B601 lesson applied before it could cost
+anything. Fingers extend along tool-local **-Y** (11.0 deg off, because the finger
+midpoint carries a 7.7 mm sideways offset that is *not* part of the approach
+direction and is orthogonalised out), jaws spread along **-Z**, finger midpoint
+**0.0407 m** out. Almost exactly the B601's 0.042 m, on a different axis.
+
+There is **no spherical wrist**: `joint4`/`joint5`/`joint6` axes do not intersect
+(0.127 m and 0.052 m offsets), so no closed-form IK exists. Irrelevant here --
+`PinocchioArmIK` is numerical already.
+
+### It imports and drives
+
+`scripts/arctos_sim_check.py --headless --no-render`, all measured off the live
+articulation rather than trusted:
+
+- 8 DOFs, `joint1..joint6, jaw1, jaw2`, all resolved by name;
+- the repaired joint limits **reached PhysX** -- all six match the derived URDF;
+- the mass correction **reached PhysX** -- link masses sum to **10.0000 kg**, not
+  upstream's 38.60;
+- base drift **0.000000 m** (`fix_base` took), worst arm-joint sag **0.0019 rad**
+  holding the home pose at stiffness 2000 / damping 100;
+- drives track a commanded pose to **0.0016 rad** worst-case.
+
+Both PhysX read-backs are there because this project has now found *five* cases of
+authored physics silently never reaching PhysX. These two are exactly that shape --
+a rewritten joint type and a rescaled mass, either of which could compose cleanly
+and reach nothing.
+
+### Three traps the spike hit
+
+- **The importer puts `PhysicsArticulationRootAPI` on the intermediate `Geometry`
+  scope, not on `base_link`.** `Articulation("<root>/Geometry/base_link")` then
+  fails deep inside pxr with `Path.IsValidPathString(NoneType)`, which names
+  neither the prim nor the problem, and `simulation_app.close()` turns the raised
+  exception into **exit code 0**. `find_articulation_root()` searches for the API
+  rather than guessing a path.
+- **`simulation_app.close()` drops buffered stdout.** Every PASS line from a
+  completed run vanished, leaving a silent exit-0 that looked like an early return.
+  `sys.stdout.reconfigure(line_buffering=True)` fixes it; a file-based trace is
+  what found it.
+- **The URDF importer names its output after the URDF *file stem*, not the
+  `<robot name>` attribute.** Caching against `ROBOT_NAME` meant the cache never
+  hit and every run re-imported 18 MB of mesh.
+
+### The work cell: bolted flat, no rail, no cable
+
+The B601 needs a rail because it cannot descend to its own base plane. The Arctos
+does not, so its cell is the simple one the hardware is sold for: the arm bolted
+flat to the work surface, reaching **above** the plane it stands on. Its meagre
+0.1403 m of reach *below* its base stops mattering, because nothing it works on is
+down there.
+
+`scripts/arctos_scene.py` builds it on the same Isaac packing table the bench uses.
+
+**The mount is measured, not chosen.** Gridding the tabletop at a 0.040 m grasp
+height for a range of mount positions:
+
+| mount x | reachable x | reachable y |
+|---|---|---|
+| -0.30 | -0.35 .. +0.13 | -0.49 .. +0.47 |
+| -0.20 | -0.35 .. +0.25 | -0.49 .. +0.47 |
+| **-0.10** | **-0.35 .. +0.37** | **-0.49 .. +0.47** |
+| 0.00 | -0.35 .. +0.37 | -0.49 .. +0.47 |
+
+`-0.10` is the furthest-back mount that still covers the table's full 0.762 m
+depth; every mount behind it loses the front edge. Quote the working **area**, not
+a percentage: the table is 2.4736 m long and this arm reaches 0.58 m, so "31.8% of
+the table" says more about the table than about the arm.
+
+`WORK_ZONE_X`/`WORK_ZONE_Y` bound that area, and a **bounding box is not the
+reachable set** -- it is an annulus about the arm, and the box's far corners sit
+0.679 m from the mount against a 0.5839 m reach. `in_work_zone()` applies the
+radius as well, and a test asserts all four corners are rejected. A box-only test
+hands out every one of them.
+
+### The gripper bottoms out at 80 mm, and that is twice the B601's figure
+
+Same experiment `CLAUDE.md` records for the B601 -- command the tool to a ladder of
+heights over the surface and read where it stops tracking. IK is not the
+constraint; every height here solves at `min_sv` 0.05..0.14. The **gripper body**
+is:
+
+| commanded above surface | top-down measured | level measured |
+|---|---|---|
+| 0.140 … 0.080 | tracks, < 1 mm | tracks, < 1 mm |
+| 0.070 | **stalls at 0.0771** | tracks, < 1 mm |
+| 0.060 … 0.020 | stalls at 0.0771 | **stalls at 0.0669** |
+
+So `GRIPPER_BENCH_CLEARANCE_TOPDOWN_M = 0.080` and `..._LEVEL_M = 0.070`, against
+the B601's **0.040**. The Arctos gripper is much bulkier relative to its own tool
+frame, and anything it is expected to pinch has to present grabbable material at
+roughly twice the height.
+
+### Top-down is not merely available here — it is the only one that works
+
+The free-space sweep says both grasps solve at bench height. The **composed scene**
+says otherwise, and this is the reason the scene check exists:
+
+| approach | grasp height | work-zone points reached |
+|---|---|---|
+| top-down | 0.090 m | **5 of 5, worst 3.0 mm** |
+| level | 0.080 m | 2 of 5 (worst 188 mm) |
+| level | 0.200 m | 5 of 5, worst 2.6 mm |
+| level | 0.300 m | 5 of 5, worst 2.4 mm |
+
+Level works perfectly 0.2 m up and fails at the bench, so it is height-dependent:
+coming in horizontally at working height puts the arm's own links through the
+surface it is bolted to. Solving in free space and reaching in PhysX are different
+claims, and only the second one matters.
+
+This is the exact mirror of the B601. That arm **cannot point down**, so it must
+approach level. This one **must point down**, because approaching level drives its
+elbow into its own bench. Opposite robots, opposite answers, and neither is
+guessable from the other.
+
+### The trap that faked three different bugs
+
+The reach check first reported 300-400 mm errors, and the cause was none of the
+things it looked like. The solver was innocent throughout -- its own FK sat
+**0.01-0.05 mm** from every target. Raising the effort limit from 20 to 60 N m
+changed nothing, so it was not torque. What it actually was: the URDF's **assumed
+1.0 rad/s velocity limit** means a 4 rad slew takes over four seconds, and the
+check was measuring after three. Measure a still-moving arm and it reads exactly
+like a failed solve.
+
+Report FK error, joint error and tool error separately, always. Any one of them
+alone points at the wrong culprit. `--reach-steps` defaults to 1500 for this
+reason and must stay generous.
+
+### The arm rendered as a see-through smear, for two separate reasons
+
+Both were missing data, neither was the renderer or the lighting, and the first
+diagnosis found only the second of them. Fix both.
+
+#### 1. Dropping `materials.xacro` made every surface black and invisible
+
+Upstream's three `<xacro:include>` elements are **not** equivalent, and this
+module originally treated them as if they were. ``arctos_urdf.trans`` is ROS
+``transmission_interface`` wiring and ``arctos_urdf.gazebo`` is a Gazebo plugin --
+neither is wanted. But ``materials.xacro`` holds the only **definitions** of the
+two materials that every `<visual>` in the model references by name.
+
+Dropping it left ten bare `<material name="paint_metallic_blue_2"/>` references
+resolving to nothing, and the importer turned those into:
+
+    color3f inputs:diffuseColor = (0, 0, 0)
+    float   inputs:opacity      = 0
+
+**Black and fully transparent**, with no error at any stage. The arm renders as a
+smear you look straight through into its own interior, which reads as a broken or
+low-resolution mesh and sends the diagnosis a long way from the fault. Inlining the
+include gives `diffuseColor = (0.5647, ...)` -- the URDF's 0.7765 sRGB in linear --
+and `opacity = 1`.
+
+This is the fifth case in this project of authored appearance or physics silently
+never reaching the runtime, and the first one that was self-inflicted.
+`_check_materials_are_defined()` now raises on a dangling reference, on a
+zero-alpha material, and on a malformed rgba, because a dangling material is
+silent in USD and has to be made loud somewhere.
+
+#### 2. The STL import authors no shading normals at all
+
+Read off the imported geometry:
+
+| mesh | points | faces | normals | subdivisionScheme |
+|---|---|---|---|---|
+| `base_link` | 24683 | 49804 | **0** | `none` |
+| `Link_1_1` | 74956 | 150056 | **0** | `none` |
+
+Every mesh, zero normals. STL only ever stores a per-facet normal and no shared
+vertices; the converter welds the vertices and drops the facet normals. Nothing
+is wrong with the geometry -- the full triangle count survives and subdivision is
+correctly off -- but with no normals authored, Hydra falls back to smooth
+vertex-averaged ones, which smears shading straight across every hard edge of a
+machined part.
+
+`arctos_robot.author_face_normals()` computes them on import, with a crease angle
+rather than flat-shading everything: smooth on the finely tessellated cylinders,
+the face's own normal at a sharp edge. Authored `faceVarying`, because that is the
+only interpolation that can hold two different normals at one shared vertex --
+which is precisely what a hard edge is.
+
+**Two traps in doing that, both hit:**
+
+- **The file the importer returns is a 1.2 KB stub over payloads.** Traversing it
+  finds no meshes at all -- the first attempt reported "normals authored on 0
+  meshes" and looked like it had worked. The points live in
+  `payloads/geometries.usd`, and writing through the composed stage would author
+  overs into the stub instead. Edit that layer directly, and raise if it yields no
+  meshes rather than silently doing nothing.
+- **Weight by the angle each face subtends at the vertex, never by area.** Area
+  weighting double-counts a flat face that happens to be split into two triangles
+  -- which is every quadrilateral in a CAD export. On a unit cube it pulls the
+  averaged normal to `normalize((-1, -1, 2))`, only 35 degrees off the face it
+  belongs to, inside a 40 degree crease angle, so the corner smooths and the cube
+  renders with rounded edges. Measured on the real meshes the difference is large:
+  `Link_6_1`, a small flat plate, went from 50% to **100%** flat-shaded and
+  `Link_2_1` from 17% to 33%. `crease_normals()` is pure numpy for exactly this
+  reason, and a cube-is-100%-hard test is the regression guard.
+
+Note `crease_degrees` is measured from the corner's averaged normal to the face's
+own, roughly **half** the dihedral angle, so the default 40 creases at about 80
+degrees between faces.
+
+The geometry payload grows 6 MB to 19 MB, which is fine for a gitignored build
+artifact. Physics is untouched: points and face indices are not modified, and the
+work-cell check reports the same 3.0 mm worst reach error either way.
+
+### What is still assumed
+
+- **The joint limits.** Upstream publishes none and there is no physical arm.
+  `arctos_robot.JOINT_LIMITS_DEG` holds conservative symmetric guesses (J1 +-180,
+  J2/J3 +-120, J4 +-180, J5 +-110, J6 +-180 deg), and **every number in this
+  section rests on them**. One dataclass, so correcting them re-derives everything
+  downstream -- but until they are confirmed, the reach envelope, the mount choice
+  and every sweep table are provisional.
+- **The effort and velocity limits**, for the same reason. 20 N m turned out not
+  to be the binding constraint, but that is a measurement of this scene, not a
+  statement about the hardware.
+- **The gripper opens 30 mm total** (`jaw1`/`jaw2`, 0-0.015 m each). Nothing in
+  this cell needs it yet, but it is a hard ceiling on what this arm can ever pinch,
+  and it is small.
+
+Also unmeasured, and cheap to forget: this is a **3D-printed arm with stepper
+drives**. The 2 kg payload and the drive stiffness that holds the home pose to
+0.0019 rad in sim say nothing about backlash, belt compliance or print-layer flex
+on real hardware -- none of which exists in the URDF at all.
+
+## Known unfinished
+
+`--cable-test` is a scripted side-approach pinch and lift on the cable's end
+connector. **It does not pass**, and it is deliberately not part of canonical
+validation — the same status the kitchen build's `--grasp-test` had.
+
+What works: the arm solves the lateral grasp pose, drives to it within 0.012 rad,
+and holds it. The scene around it is sound. What does not: the jaws close on the
+boot and do not retain it, so the lift carries nothing. Two candidates remain,
+neither yet measured — the closing force at this stiffness against a 30 g body,
+and the exact finger-pad geometry, since the pads sit well inboard of the finger
+link origins that `GRIPPER_FINGER_OFFSET_M` is measured between.
+
+It is kept because it already found two real bugs, both now fixed and both
+recorded above: the jaws not being at the tool frame, and the gripper's 40 mm
+bench clearance.
