@@ -1,404 +1,80 @@
-# x — reBot B601 kitchen gamepad path
+# x — reBot B601 cable-routing bench
 
-The active branch uses Isaac Sim 6.0.1 with the PhysX backend by default and the authored
-scene [`assets/kitchen_scene.usd`](assets/kitchen_scene.usd). The embedded
-Seeed reBot B601 is controlled interactively from a USB/Xbox-style gamepad by
-incremental Cartesian commands solved through a damped-least-squares geometric
-Jacobian IK controller. Newton remains available with `--physics-engine newton`
-when its contact model is required. XR and cuRobo are separate legacy paths and
-are not required here. The teleoperation entrypoint restores the B601's missing
-position-drive stiffness/damping at startup so the arm does not collapse under
-gravity, and releasing the sticks holds the current pose. A 0.18 default axis
-deadzone filters controller drift.
+Isaac Sim **6.0.1**, PhysX, Python **3.12**.
 
-Run inside the Isaac Sim container:
+A Seeed **reBot B601** cobot doing **cable routing and wiring for Mefron's
+assembly line**, teleoperated three ways — Meta Quest over CloudXR, gamepad, and
+keyboard — all driving the same controller.
+
+The scene is a work bench, built from a fresh stage at runtime:
+
+- an Isaac SimReady heavy-duty packing table, 2.4736 × 0.7620 m, work surface at
+  **z = 0.99405 m**;
+- the B601 standing **upright on a linear rail** along the table's back edge, its
+  mounting plane at `(-0.28, 0, 1.05105)`, sliding ±0.85 m along the table's
+  long axis;
+- a **manipulable wire** — 18 rigid capsule segments joined by D6 joints, 0.508 m
+  long, 8 mm diameter, with a moulded connector boot at each end;
+- a static catch plane at z = 0, because nothing else in the scene is ground.
+
+There is no physical B601 hardware. Everything targets Isaac Sim only; treat all
+sim behaviour as illustrative, not validated against hardware.
+
+## Why upright on a rail
+
+`joint2` and `joint3` are both capped at an **upper bound of 0**, so the B601
+cannot descend to its own base plane within ~0.29 m. Standing it on a slide along
+the table's back edge puts that dead zone behind the robot and the whole work
+area in front of it, and the rail covers the table's 2.47 m length that one fixed
+base could not. Keeping the rail also keeps the arm redundant: `--gamepad` solves
+the full 7-DOF chain against a 6-DOF task.
+
+**A top-down grasp does not exist on this arm at bench height.** The tool's reach
+axis manages only 0.344 toward vertical there, and only comes level with vertical
+0.3 m *above* its own mount. The grasp is a **lateral approach with the hand held
+flat**. This is measured, it is load-bearing, and `CLAUDE.md` explains it at
+length — read that before changing the grasp pose.
+
+Certified reachability: **840 of 840 work-surface cells solve**, median `min_sv`
+0.1876.
+
+## Quickstart
 
 ```bash
-/isaac-sim/python.sh scripts/rebot_gamepad_teleop.py
+# Reopen this repo in the `.devcontainer/x` container, then run inside it:
+/isaac-sim/python.sh scripts/rebot_vr_teleop.py --keyboard
 ```
 
-To select Newton explicitly:
+The B601 asset and the packing table are both fetched and cached on first launch.
 
-```bash
-/isaac-sim/python.sh scripts/rebot_gamepad_teleop.py --physics-engine newton
-```
-
-If the controller is detected but appears idle, add `--debug-input`; it prints
-the gamepad identity, sampled axis values, and the resulting IK target motion:
-
-```bash
-/isaac-sim/python.sh scripts/rebot_gamepad_teleop.py \
-  --debug-input
-```
-
-Run the deterministic keyboard-equivalent motion check headlessly:
-
-```bash
-/isaac-sim/python.sh scripts/rebot_gamepad_teleop.py --headless --no-render \
-  --physics-engine physx --keyboard-test
-```
-
-The controller drives the B601 end-effector pose through geometric Jacobian IK.
-Gamepad commands are expressed in the fixed B601 base frame and then converted
-to world coordinates for the Jacobian solve. The viewport camera has no effect
-on control directions, and the mapping remains stable if the robot is placed
-with a different world rotation:
-
-- left stick up/down: base-frame `+X/-X`
-- left stick right/left: base-frame `+Y/-Y`
-- triggers: base-frame `+Z/-Z`
-- right stick: pitch/yaw
-- shoulders: roll
-- A/B: close/open both fingers
-- Start: reset the Cartesian target
-
-Use
-`--headless --no-render` only for a startup/IK check; a gamepad requires the
-normal Kit app window.
-
-The older CR5/cuRobo files remain in the repository as inactive legacy assets;
-they are not imported by this entrypoint.
-
-## Meta Quest/OpenXR teleoperation
-
-Isaac Sim's installed `isaacsim.replicator.teleop` extension can provide
-OpenXR controller poses to a separate B601 adapter. The current VR path is
-live teleoperation only; it does not create HDF5 episodes yet.
-
-The VR host must have a Meta Quest connected through an active OpenXR runtime
-(for example Quest Link/Air Link), a working display/XR session, and GPU/XR
-device access from the container. The existing devcontainer exposes the
-desktop display and GPU, but headset passthrough still needs to be configured
-on the host; no headset is required for the headless smoke check.
-
-Start CloudXR in one terminal, then start the XR-aware entrypoint in a second
-terminal. The `--cloudxr` flag automatically loads the `cloudxr.env` file
-generated by the first command before Isaac Sim/OpenXR initializes:
+### VR
 
 ```bash
 # terminal 1
 /workspace/x/scripts/launch_cloudxr.sh
-
-# terminal 2 (XR-only; no local Kit viewport)
-/isaac-sim/python.sh scripts/rebot_vr_teleop.py --bare --cloudxr
-
-# optional local viewport for debugging
-/isaac-sim/python.sh scripts/rebot_vr_teleop.py --bare --cloudxr --desktop
+# terminal 2
+/isaac-sim/python.sh scripts/rebot_vr_teleop.py --cloudxr
 ```
 
-The launcher applies the Isaac Sim WebRTC `libPoco.so` workaround required by
-the current container; it also keeps working if the malformed CloudXR wheel
-copy is restored by an Isaac Sim update. Direct `python.sh -m isaacteleop.cloudxr`
-will only work after that library has been repaired in the current container.
-If CloudXR is already running, a repeated launch safely reuses it. Use
-`/workspace/x/scripts/launch_cloudxr.sh --restart --accept-eula` to replace an
-orphaned instance, or `.../launch_cloudxr.sh --stop` to shut it down.
-
-The default env file is `~/.cloudxr/run/cloudxr.env`; override it with
-`--cloudxr-install-dir` or `--cloudxr-env`. Manual sourcing is also supported:
-`source ~/.cloudxr/run/cloudxr.env` before launching the script.
-
-For this Isaac Sim 6.0.1 image (`isaacteleop` 1.0.193 / CloudXR runtime
-6.1.0), use the matching CloudXR.js client rather than the moving `stable`
-client. Open this URL in the Quest browser:
-
-```text
-https://nvidia.github.io/IsaacTeleop/client/release-1.0.x/
-```
-
-Before pressing **Connect**, set **Profile** to `Custom` and choose
-**Video Codec → H.264**. The 1.0 client does not select H.264 from a URL query;
-the default AV1 setting can show `Connected` while delivering a black view
-with this runtime. Reconnect after changing the codec.
-
-The canonical VR path uses `--bare`: it references only the official B601
-asset into a minimal PhysX stage with an XR-visible light and no kitchen
-geometry. The bare-stage overlay anchors the upstream floating articulation to
-world so gravity cannot move the whole robot while the clutch is released. At
-startup, keep the headset approximately level and face forward.
-The live headset pose is calibrated into a front-right diagonal view with the
-virtual eyes at `(0.70, 0.70, 0.50)` m, looking at `(0.00, 0.00, 0.25)`.
-Only anchor yaw is applied, so headset roll or pitch can never tilt the XR
-world. Override these points with `--xr-eye-position X Y Z` and
-`--xr-look-at X Y Z`. The old `--xr-anchor-position X Y Z` is retained only as
-a deprecated fixed-anchor override.
-
-The right controller drives the B601 end-effector through in-process
-Franka-style differential IK, solved with a multi-iteration
-Levenberg-Marquardt solver (up to 20 damped-least-squares iterations per
-step against one PhysX Jacobian read) instead of a single DLS step, so large
-or fast rotations converge within a step instead of lagging behind. The VR
-path uses the PhysX articulation Jacobian in B601 root coordinates; it is
-not the forked Pinocchio/UDP joint sender. Translation is always full XYZ.
-Orientation defaults to robot-base yaw only, so wrist roll/pitch cannot
-couple into unwanted arm motion; pass `--full-orientation` to track the
-grip's full roll+pitch+yaw instead (a deliberate opt-in, since yaw-only
-exists specifically to prevent that coupling). The Quest mapping is:
-
-- hold right grip/squeeze: engage EEF motion and rebase without a jump;
-- release right grip: immediately hold the measured arm pose;
-- right controller grip pose: EEF base-frame XYZ plus orientation (yaw only
-  by default, full roll+pitch+yaw with `--full-orientation`);
-- right trigger: proportional gripper close/open;
-- left stick X: slide the robot along the overhead gantry rail (kitchen scene
-  only; proportional speed, independent of the motion clutch);
-- left Y: rebase/reset the target to the measured EEF;
-- invalid or stale tracking: disengage and hold; reacquisition rebases first.
-
-## Gamepad mode (no headset)
-
-The primary way to drive the robot without the Quest. Same scene, same IK, same
-clutch/gripper/rail — a USB/Xbox-style controller instead of the headset:
+### Gamepad — needs the `x-isaaclab` profile
 
 ```bash
 /isaac-sim/python.sh scripts/rebot_vr_teleop.py --gamepad
 ```
 
-| Control | Action |
-|---|---|
-| left stick U/D | base `+X`/`-X` (forward / back) |
-| left stick L/R | base `+Y`/`-Y` |
-| `LT` / `RT` | base `-Z`/`+Z` (down / up) |
-| right stick L/R | wrist **yaw** |
-| right stick U/D | wrist **pitch** |
-| D-pad L/R | wrist **roll** |
-| `LB` / `RB` | slide along the gantry rail |
-| `A` / `B` | gripper close / open |
-| `START` | rebase the target to the measured EEF |
-
-The gamepad tracks **full roll+pitch+yaw** by default. Yaw-only is the right
-default for a headset — it stops an unintended wrist tilt coupling into arm
-motion — but a stick axis is never unintended, and a gantry tool that cannot
-angle itself at the work is close to useless. `--gamepad-yaw-only` restores it.
-
-The layout matches [`scripts/rebot_gamepad_teleop.py`](scripts/rebot_gamepad_teleop.py),
-and both entrypoints now share one `GamepadInput` adapter
-([scripts/gamepad_input.py](scripts/gamepad_input.py)) rather than two copies.
-
-**There is no clutch button** — the arm is always live. The sticks self-centre,
-so releasing them leaves the target unchanged and the arm holds its pose, which
-is what a clutch would otherwise be for. `START` rebases if the virtual hand
-drifts against the `--workspace-radius` limit.
-
-**Anti-windup.** A stick is a *velocity* input, but the controller slaves the
-tool to an *absolute* target. Without a leash the two diverge the moment the arm
-cannot follow — unreachable pose, joint limit, singularity — and every further
-nudge compounds it, with nothing on screen telling you how far the target has
-drifted. Measured holding a stick into an unreachable direction: the target ran
-0.558 m ahead of the arm and stayed there. `--desktop-lead-limit` (default
-0.12 m) caps that at 0.091 m, and the arm recovers as soon as you push back.
-While the arm keeps up the lead is ~0.003 m, so the leash never interferes.
-
-Tuning: `--gamepad-speed` (m/s at full deflection), `--gamepad-yaw-speed`
-(deg/s) and `--gamepad-deadzone` (default 0.18, matching the other script).
-Incompatible with `--cloudxr`, `--no-render` and `--keyboard`.
-
-Gamepad is preferred over keyboard for two concrete reasons: gamepad input
-collides with **no** Kit GUI hotkeys (the keyboard layout had to dodge eight of
-them), and the sticks are analog, so deflection sets speed instead of every key
-being full-rate.
-
-## Keyboard mode (fallback, no headset)
-
-A fallback for when no controller is around; prefer `--gamepad` above.
-`--keyboard` opens the same scene in a normal Kit window on this machine and drives the
-identical control path — same IK, same clutch, same gripper, same rail — from
-the keyboard:
-
-```bash
-/isaac-sim/python.sh scripts/rebot_vr_teleop.py --keyboard
-```
-
-| Key | Action |
-|---|---|
-| `Up`/`Down` | base `+X`/`-X` (forward / back) |
-| `Left`/`Right` | base `+Y`/`-Y` (left / right) |
-| `PgUp`/`PgDn` | base `+Z`/`-Z` (up / down) |
-| `,`/`.` | wrist yaw |
-| `` ` `` (backtick) | toggle the motion clutch (engage rebases without a jump) |
-| `O`/`C` | gripper open / close |
-| `[`/`]` | slide along the gantry rail |
-| `B` | rebase the target to the measured EEF |
-
-Speeds are `--keyboard-speed` (m/s) and `--keyboard-yaw-speed` (deg/s). It
-works with `--bare` too, and is incompatible with `--cloudxr`/`--no-render`.
-
-This is a setup-and-checking convenience; VR remains the path for training.
-Internally it is only a second producer of the same `VRControllerSnapshot` the
-OpenXR path fills, so there is no parallel control path to keep in sync — held
-keys integrate a *virtual hand* pose that stands in for a tracked grip pose.
-
-Every key above was checked against Kit's live hotkey registry, because the
-obvious layout is unusable: `W`/`S`/`R`/`Q`/`E` are the move/snap/scale/select/
-rotate gizmos, `F` focuses the selected prim, `SPACE` is the toolbar's
-play/pause and `TAB` opens quick search — so a movement key also drove the GUI.
-The layout is a single dict in `KeyboardTeleopDriver` if you still want to
-change it, and on startup the session also unbinds (for that session only, never
-saved to your preferences) any Kit hotkey that shares one of its keys.
-
-## Overhead gantry (kitchen scene)
-
-In the kitchen scene the B601 no longer sits on the countertop. It hangs
-**inverted** from an aluminium-profile gantry — two uprights behind the counter
-at `x=-0.45`, cantilever brackets reaching over it, and a rail beam along the
-counter's long axis (world Y) — and slides along that beam under left-stick
-control. Mounting plane defaults to `z=1.47` with ±1.25 m of travel; tune with `--rail-mount-height`,
-`--rail-travel`, `--rail-speed`, `--rail-deadzone`.
-
-This fixes the reach problem recorded below: the arm cannot descend to
-countertop height within ~0.29 m of its own base, which made the onion
-unreachable. Approaching from above removes that dead zone, and the rail
-extends the workspace across the counter's whole 3.02 m length instead of the
-~0.45 m reachable from one fixed base.
-
-### Reachability and why the rail sits at 1.47 m
-
-Exact forward kinematics over 609k sampled configurations of the derived URDF
-(`joint1` is axisymmetric, and `joint6` rotates about the axis the tool sits on,
-so neither moves the tool) gives:
-
-- **max radial reach 0.793 m**
-- **max hang 0.912 m below the mount**, or 0.368 m above it
-
-Both are far larger than the ~0.51 m the link offsets suggest, so reachability
-was never the constraint — conditioning is. Sweeping mount height against the
-0.9271 m countertop:
-
-| `mount_z` | drop | configs reaching `r<=0.40` | median `min_sv` |
-|---|---|---|---|
-| 1.287 | 0.36 | 44% | 0.131 |
-| 1.407 | 0.48 | 52% | 0.158 |
-| **1.467** | **0.54** | **57%** | **0.165** |
-| 1.567 | 0.64 | 79% | 0.148 |
-
-1.47 m puts the counter at 60% of maximum drop: past the folded-in crowding of a
-low mount, well short of the fully-extended singular edge, at peak
-manipulability over the counter's half-width.
-
-**The rail is a real articulation DOF, and getting it there required a derived
-asset.** `scripts/gantry_robot.py` fetches the pinned upstream URDF, inserts a
-`rail_base` link and a prismatic `rail_joint` above `base_link` (the 180°
-inversion lives in that joint's origin), and re-imports it, producing a 9-DOF
-robot whose rail is `dof_names[0]`. It is cached under
-`robots/rebot_b601/gantry/` and re-derived only when the URDF changes. Bolting
-a joint onto the vendored USD from outside does **not** work — a joint from
-world to any link of that articulation is consumed as a fixed-base marker with
-its type ignored, and `omni.physx` pins `base_link` as the root regardless of
-authoring order, joint order, or which prim carries `PhysicsArticulationRootAPI`.
-See `scripts/gantry_robot.py`'s module docstring for the full account.
-
-`--bare` is unaffected: it still loads the plain upstream asset, upright at the
-origin, as an 8-DOF floating articulation.
-
-At clutch engagement, the grip and EEF orientations are calibrated as the
-fixed reference for tracking. In the default yaw-only mode, only the grip's
-aligned yaw about B601 base Z is tracked, extracted from the grip's own
-rotation delta since calibration (not by decomposing absolute grip/EEF
-orientations into Euler angles and subtracting, which leaks roll/pitch into
-the extracted yaw whenever the calibrated EEF pitch is non-zero); calibrated
-EEF roll and pitch remain fixed. There is no manual controller axis
-permutation. `--rotation-scale` scales the tracked rotation (yaw only by
-default, the full rotation angle with `--full-orientation`). A released
-clutch latches one measured joint pose and keeps commanding it; it does not
-continuously follow gravity or tracking drift.
-
-If the log says `OpenXR: Connected` but reports `right_snapshots=0`, close and
-reopen the Quest CloudXR client so it reconnects its controller data stream,
-then rerun the VR entrypoint. The adapter reports these tracking counters at
-calibration timeout.
-
-Translation is applied through fixed B601 base axes, not the viewport or XR
-camera: physical forward is base `+X`, physical left is base `+Y`, and physical
-up is base `+Z` (with the opposite motions producing the negative axes). Raw
-OpenXR displacement is converted to those axes exactly once, and the EEF pose,
-target, PhysX Jacobian, position error, and axis-angle orientation error all
-remain in the robot-root frame. The B601 asset is a floating-base
-articulation, so the solver skips its six free-base Jacobian columns and
-selects the six arm-joint columns. Defaults include a 1.5 mm translation
-deadband, a 0.5° rotation deadband, and grip hysteresis at 0.55 engage / 0.45
-release. These, position/rotation scales,
-workspace radius, camera points, and stale timeout are exposed as command-line
-flags. `--debug-input` prints grip/clutch state, raw and base deltas, base-frame
-target and errors, minimum singular value, and IK error.
-
-Run the scene/IK hold smoke check without a headset:
-
-```bash
-/isaac-sim/python.sh scripts/rebot_vr_teleop.py --headless --no-render
-```
-
-Against the kitchen scene, this also verifies the counter and sink no longer
-drift/vibrate (`_verify_fixture_stability()` -- both are anchored to world
-with a `UsdPhysics.FixedJoint` at scene-open time, since neither was
-previously joined to anything).
-
-There is also an unfinished `--grasp-test` flag that scripts an
-approach/close/lift against the onion and bowl. **It does not pass and is
-not part of canonical validation.** Its scripted scaffolding is what fails,
-not the robot: it teleports an object between the open fingers, and a
-weightless object is pushed clear by the first finger to touch it. Driving
-the arm to the props for real is blocked separately, because they sit closer
-to the robot base than it can descend to at countertop height. Grasping is
-verified interactively in VR for now.
-
-Robot-only headless check:
+### Headless checks
 
 ```bash
 /isaac-sim/python.sh scripts/rebot_vr_teleop.py --bare --headless --no-render
+/isaac-sim/python.sh scripts/rebot_vr_teleop.py --headless --no-render
 ```
 
-The robot-only check also injects a `+1 cm` base-Z target and fails if either
-the linearized PhysX command or measured EEF movement goes downward.
-
-Robot-only CloudXR test (XR-only):
+### Reachability sweep — no Isaac Sim needed
 
 ```bash
-/isaac-sim/python.sh scripts/rebot_vr_teleop.py --bare --cloudxr
+/isaac-sim/python.sh scripts/bench_reach.py --cell 0.04 --restarts 12
+/isaac-sim/python.sh scripts/bench_reach.py --sweep-mount-height
 ```
-
-Add `--desktop` when you need the laptop Kit viewport for diagnostics. Live XR
-mode always renders; `--no-render` is reserved for the headless smoke check.
-
-## Isaac Lab profile
-
-A third Docker profile adds [Isaac Lab](https://isaac-sim.github.io/IsaacLab/)
-on top of the working base image, for the imitation-learning and
-demonstration-recording pipeline:
-
-```bash
-python docker/container.py build isaaclab --suffix 601
-python docker/container.py start isaaclab --suffix 601
-python docker/container.py enter isaaclab --suffix 601
-# inside:
-cd /opt/IsaacLab && ./isaaclab.sh -p scripts/tutorials/00_sim/create_empty.py
-```
-
-It is built `FROM` the base image, so it is a strict superset and the verified
-6.0.1 teleop image is untouched.
-
-**Pin the right branch.** Isaac Lab's version support is easy to get wrong,
-because the docs contradict themselves — the docs site's `/main/` badge says
-Isaac Sim 6.0.1 while its pip-install page still pins `isaacsim==5.1.0`. The
-repo's own README table is authoritative:
-
-| Isaac Lab | Isaac Sim |
-|---|---|
-| `v3.0.0*`, `release/3.0.0-beta2`, `develop` | **6.0.0 / 6.0.1** ← this repo |
-| `main`, `v2.3.X` | 4.5 / 5.0 / 5.1 |
-
-So `main` is the **wrong** branch here. `docker/.env.isaaclab` pins
-`v3.0.0-beta2.patch1`, whose `pyproject.toml` requires Python `>=3.12,<3.13`,
-matching Isaac Sim 6.0.1's Python 3.12 (5.x is Python 3.11).
-
-Installed against the Isaac Sim binary already in the image (symlink
-`_isaac_sim`, then `./isaaclab.sh --install robomimic`) rather than via
-`pip install isaacsim`, which would pull a second conflicting copy.
-`ISAACLAB_INSTALL_TARGET` in `.env.isaaclab` selects the frameworks —
-`robomimic` for imitation learning; `all` adds the RL frameworks and a lot of
-image size.
-
-The teleop paths themselves have **not** been migrated onto Isaac Lab and still
-run on the plain base profile.
 
 ## Prerequisites
 
@@ -406,44 +82,35 @@ run on the plain base profile.
 - (Optional) [VS Code](https://code.visualstudio.com/) with the
   [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers)
 
-## Quickstart
-
-The active devcontainer builds one plain Isaac Sim 6.0.1 image with Newton;
-cuRobo is retained only as an inactive legacy Dockerfile.
-
-```bash
-# Reopen this repo in the `.devcontainer/x` container, then run inside it
-/isaac-sim/python.sh scripts/rebot_gamepad_teleop.py
-```
-
-The legacy `docker/container.py` profiles and CR5/cuRobo scripts remain
-available for historical experiments but are not part of the gamepad path.
-
-Open this repo in VS Code and use "Reopen in Container" with `.devcontainer/x`.
-
 ## Workspace layout
 
 | Path | What it is |
 |---|---|
-| `assets/kitchen_scene.usd` | Authored kitchen environment with the embedded reBot B601 |
-| `scripts/rebot_gamepad_teleop.py` | PhysX/Newton Cartesian gamepad teleoperation entrypoint |
-| `scripts/rebot_vr_teleop.py` | Meta Quest/OpenXR B601 teleoperation entrypoint |
-| `scripts/gantry_robot.py` | Derives the rail-mounted B601 (URDF surgery + re-import) |
-| `scripts/overhang_rail.py` | Aluminium gantry frame geometry and rail configuration |
-| `scripts/gamepad_input.py` | Shared carb.input gamepad adapter (both teleop entrypoints) |
-| `scripts/gamepad_ik.py` | Pure deadzone, quaternion, and damped-IK math |
-| `scripts/vr_teleop_math.py` | Pure VR calibration, pose mapping, and safety helpers |
-| `docker/` | Plain Isaac Sim image and inactive legacy cuRobo Dockerfile |
-| `.devcontainer/x/` | Primary devcontainer and single plain Isaac Sim image workflow |
-| `robots/cr5/`, `configs/curobo/` | Inactive legacy CR5/cuRobo assets |
-| `data/waypoints/` | Recorded waypoints (joint-space JSON) |
-| `tests/` | Pure-Python checks for configs/waypoints (no Isaac Sim required) |
+| `scripts/rebot_vr_teleop.py` | The entrypoint: VR, `--gamepad`, `--keyboard`. Builds the scene at runtime |
+| `scripts/bench_scene.py` | The work table: fetch-on-first-use, orientation, static collider |
+| `scripts/bench_robot.py` | Derives the rail-mounted B601 (URDF surgery + re-import) |
+| `scripts/bench_rail.py` | Rail hardware geometry and `BenchRailConfig` |
+| `scripts/cable.py` | The wire: capsule chain, D6 joints, connector boots |
+| `scripts/bench_reach.py` | Stage-0 reachability sweep and the mount-height cliff table |
+| `scripts/bench_floor.py` | Static catch plane and the `FALL_Z` watchdog |
+| `scripts/arm_ik.py` | `PinocchioArmIK` — converged full-pose IK, no `SimulationApp` needed |
+| `scripts/gamepad_ik.py`, `scripts/vr_teleop_math.py` | Pure math: deadzones, quaternions, calibration, leash |
+| `scripts/gamepad_input.py` | Shared carb.input gamepad adapter |
+| `scripts/rebot_gamepad_teleop.py` | Separate robot-only gamepad path (has a Newton backend) |
+| `scripts/waypoints.py` | Joint-space waypoint serialisation — kept for the recording pipeline |
+| `assets/bench/` | Packing-table cache (gitignored) + `SOURCE.md` provenance |
+| `mantra scanner/` | SolidWorks CAD for the Mefron scanner assembly and its PCB connectors |
+| `docker/`, `.devcontainer/x/` | Isaac Sim base image and Isaac Lab profile |
+| `tests/` | Pure-Python checks — no Isaac Sim in the process, by design |
 
 ## Development
 
 ```bash
-pip install .[dev]
-ruff check .
-ruff format --check .
-pytest
+/isaac-sim/python.sh -m pytest -q tests/     # 184 tests
+ruff check scripts tests                      # not installed in-container
 ```
+
+`AGENTS.md` is the operational doc — how to run each path and the safety rules.
+`CLAUDE.md` is the *why*: the findings that were expensive to establish and are
+easy to undo by accident. Read it before changing the grasp pose, the mount
+height, the rail travel, or any PhysX offset.

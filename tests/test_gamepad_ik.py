@@ -18,7 +18,7 @@ from gamepad_ik import (  # noqa: E402
     se3_error_local,
     shift_jacobian_reference_point,
 )
-from overhang_rail import MOUNT_FLIP_QUAT_WXYZ, OverhangConfig  # noqa: E402
+from bench_rail import MOUNT_QUAT_WXYZ, BenchRailConfig  # noqa: E402
 from vr_teleop_math import (  # noqa: E402
     OPENXR_TO_BASE_ROTATION,
     apply_pose_deadbands,
@@ -574,31 +574,27 @@ def test_controller_pose_to_root_is_a_no_op_for_an_unrotated_mount():
     assert np.allclose(mapped_orientation, orientation)
 
 
-def test_controller_pose_to_root_keeps_up_meaning_up_on_an_inverted_mount():
-    # The gantry hangs the B601 upside down, so the root's own +Z points at
-    # world -Z. Physical "up" must still command the EEF upward in world terms,
-    # which in root coordinates means a *negative* Z component.
-    up_in_root, _ = controller_pose_to_root(
-        [0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0], MOUNT_FLIP_QUAT_WXYZ
-    )
-    assert np.allclose(up_in_root, [0.0, 0.0, -1.0])
-    # +X (physical forward) survives a 180-degree flip about X; +Y mirrors.
-    forward_in_root, _ = controller_pose_to_root(
-        [1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], MOUNT_FLIP_QUAT_WXYZ
-    )
-    left_in_root, _ = controller_pose_to_root(
-        [0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0], MOUNT_FLIP_QUAT_WXYZ
-    )
-    assert np.allclose(forward_in_root, [1.0, 0.0, 0.0])
-    assert np.allclose(left_in_root, [0.0, -1.0, 0.0])
+def test_controller_pose_to_root_is_a_no_op_on_the_upright_bench_mount():
+    """The bench stands the B601 upright, so the root's world rotation is
+    identity and this conversion has nothing to do.
+
+    The gantry needed it: inverted, root +Z was world -Z, so raising the
+    controller drove the tool *down* and wrist yaw was mirrored. Keeping the
+    call and asserting it is inert is the guard that would fire immediately if
+    the rail joint's origin ever picked up a rotation again.
+    """
+    assert MOUNT_QUAT_WXYZ == (1.0, 0.0, 0.0, 0.0)
+    for axis in ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]):
+        mapped, _ = controller_pose_to_root(axis, [1.0, 0.0, 0.0, 0.0], MOUNT_QUAT_WXYZ)
+        assert np.allclose(mapped, axis)
 
 
-def test_inverted_mount_calibration_moves_the_eef_up_for_an_upward_controller():
+def test_upright_mount_calibration_moves_the_eef_up_for_an_upward_controller():
     # End to end through the real calibration path: convert both the calibration
     # snapshot and the moved pose, and confirm the resulting root-frame target
-    # is one that raises the EEF in world terms.
+    # raises the EEF. Upright, root Z is world Z, so it simply rises.
     calibration_position, calibration_orientation = controller_pose_to_root(
-        [0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], MOUNT_FLIP_QUAT_WXYZ
+        [0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], MOUNT_QUAT_WXYZ
     )
     calibration = make_calibration(
         controller_position=calibration_position,
@@ -607,11 +603,10 @@ def test_inverted_mount_calibration_moves_the_eef_up_for_an_upward_controller():
         eef_orientation=[1.0, 0.0, 0.0, 0.0],
     )
     moved_position, moved_orientation = controller_pose_to_root(
-        [0.0, 0.0, 0.05], [1.0, 0.0, 0.0, 0.0], MOUNT_FLIP_QUAT_WXYZ
+        [0.0, 0.0, 0.05], [1.0, 0.0, 0.0, 0.0], MOUNT_QUAT_WXYZ
     )
     target, _, _ = target_from_controller(calibration, moved_position, moved_orientation)
-    # Root -Z is world +Z under the flip, so the target must descend in root Z.
-    assert np.isclose(target[2], 0.15)
+    assert np.isclose(target[2], 0.25)
 
 
 def test_rail_target_integrates_velocity_and_respects_deadzone_and_limits():
@@ -638,21 +633,25 @@ def test_rail_target_holds_position_when_the_stick_is_centred():
     assert held == 0.42
 
 
-def test_overhang_config_rejects_geometry_that_would_not_physically_work():
-    # Default configuration must satisfy its own invariants.
-    config = OverhangConfig()
-    assert config.beam_z > config.mount_z
-    assert config.post_height > config.beam_z
-    assert np.isclose(config.bracket_length, config.rail_x - config.post_x)
+def test_bench_rail_config_rejects_geometry_that_would_not_physically_work():
+    config = BenchRailConfig()
+    # The beam rests on the tabletop and the carriage rides on top of it.
+    assert config.beam_z < config.mount_z
+    assert np.isclose(config.beam_bottom_z, config.table_top_z)
 
-    with pytest.raises(ValueError, match="clearance to the posts"):
-        OverhangConfig(travel=1.45)
-    with pytest.raises(ValueError, match="below the countertop"):
-        OverhangConfig(mount_z=0.9)
-    with pytest.raises(ValueError, match="inside the counter"):
-        OverhangConfig(post_x=0.0)
+    with pytest.raises(ValueError, match="at or below the tabletop"):
+        BenchRailConfig(mount_z=0.9)
+    # The bound the gantry's own config never had: past the measured drop at
+    # which the arm can still hold a grasp pose, everything composes and no cell
+    # ever solves.
+    with pytest.raises(ValueError, match="still hold a grasp pose"):
+        BenchRailConfig(mount_z=config.table_top_z + 0.20)
+    with pytest.raises(ValueError, match="off the table"):
+        BenchRailConfig(travel=1.30)
+    with pytest.raises(ValueError, match="overhangs the table"):
+        BenchRailConfig(rail_x=-0.40)
     with pytest.raises(ValueError, match="slide speed must be positive"):
-        OverhangConfig(max_speed=0.0)
+        BenchRailConfig(max_speed=0.0)
 
 
 def _hand(position=(0.0, 0.0, 0.0), **kwargs):
@@ -713,7 +712,7 @@ def test_virtual_wrist_accumulates_without_wrapping():
 
 
 def test_virtual_wrist_drives_all_three_axes_independently():
-    # The gamepad needs roll and pitch as well as yaw: a gantry tool that cannot
+    # The gamepad needs roll and pitch as well as yaw: a bench tool that cannot
     # angle itself at the work is most of what "cannot control the EEF" meant.
     roll = _wrist(angular_axes=[1.0, 0.0, 0.0])
     pitch = _wrist(angular_axes=[0.0, 1.0, 0.0])

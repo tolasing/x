@@ -19,7 +19,7 @@ For a scene/IK smoke check without OpenXR hardware::
 
     /isaac-sim/python.sh scripts/rebot_vr_teleop.py --bare --headless --no-render
 
-For a robot-only VR test (no kitchen scene)::
+For a robot-only VR test (no bench scene)::
 
     /isaac-sim/python.sh scripts/rebot_vr_teleop.py --bare --cloudxr
 """
@@ -36,25 +36,26 @@ import numpy as np
 from isaacsim import SimulationApp
 
 from arm_ik import PinocchioArmIK
-from kitchen_floor import FALL_Z, FloorConfig, build_floor, fallen_bodies
-from overhang_rail import OverhangConfig
-from wipe_tool import SPONGE_JOINT_NAME, SpongeConfig, classify_contact, press_force_from_compression
+from bench_floor import FALL_Z, FloorConfig, build_floor, fallen_bodies
+from bench_rail import BenchRailConfig
+from cable import CableConfig
 from vr_teleop_math import parse_export_env
 
 # Read while building the argument parser, i.e. before SimulationApp exists.
-# ``overhang_rail`` keeps its USD imports function-local precisely so this is safe.
-OVERHANG_DEFAULTS = OverhangConfig()
+# ``bench_rail``, ``bench_scene`` and ``cable`` all keep their USD imports
+# function-local precisely so this is safe.
+BENCH_DEFAULTS = BenchRailConfig()
+CABLE_DEFAULTS = CableConfig()
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_SCENE = REPO_ROOT / "assets" / "kitchen_scene.usd"
-# Paths for the *authored* B601, used as-is by --bare. The kitchen scene now
-# swaps that prim out for the rail-mounted asset derived by gantry_robot.py,
-# whose link hierarchy differs (base_link hangs under a rail_base root link), so
-# _open_scene rebinds these three globals for that path -- see _use_gantry_paths.
-ROBOT_ROOT = "/CounterWithSink/reBot_B601_DM"
+# Paths for the *authored* B601, used as-is by --bare. The bench scene swaps
+# that prim out for the rail-mounted asset derived by bench_robot.py, whose link
+# hierarchy differs (base_link sits under a rail_base root link), so _open_scene
+# rebinds these three globals for that path -- see _use_bench_paths.
+ROBOT_ROOT = "/World/reBot_B601_DM"
 ARTICULATION_ROOT = f"{ROBOT_ROOT}/Geometry/base_link"
 ARTICULATION_VIEW_PATH = ARTICULATION_ROOT
-GANTRY_ROBOT_ROOT = "/CounterWithSink/B601Gantry"
+BENCH_ROBOT_ROOT = "/World/B601Bench"
 ARM_DOFS = [f"joint{i}" for i in range(1, 7)]
 GRIPPER_DOFS = ["gripper_joint1", "gripper_joint2"]
 # Smallest EEF-Jacobian singular value the --gamepad controller will command at
@@ -66,39 +67,20 @@ GRIPPER_DOFS = ["gripper_joint1", "gripper_joint2"]
 # of magnitude below the worst healthy value observed.
 SINGULARITY_FLOOR = 2e-3
 
-# The kitchen scene's Counter/Sink are both authored as free dynamic bodies
-# (the Counter a floating PhysicsArticulationRootAPI, the Sink a fully free
-# PhysicsRigidBodyAPI) with no joint to world and no ground plane anywhere in
-# the composition -- see _anchor_fixture_to_world(). An unsuffixed USD
-# `references` arc grafts the referenced asset's RootNode children directly
-# onto the referencing prim (its own root name is discarded), the same
-# behavior ARTICULATION_ROOT above already relies on -- there is no extra
-# "/RootNode/" path segment for either fixture.
-COUNTER_PATH = "/CounterWithSink/Counter"
-SINK_PATH = "/CounterWithSink/Sink"
-COUNTER_BODY_PATH = f"{COUNTER_PATH}/Geometry/body_01_obj_00"
-SINK_BODY_PATH = f"{SINK_PATH}/Geometry/fixture_sinkBasin_01_obj_00"
+# Where the cable is seeded on the bench. Both numbers come from
+# bench_reach.py's measured reachable mask, not from taste: it reports the
+# solvable region as x[-0.201,+0.319] y[-1.177,+1.183], and a cable laid along
+# world Y at x=0.10 sits inside that with room either side. The rail carries the
+# length, so only the X offset from the rail line really matters.
+CABLE_START_X = 0.10
+CABLE_DIRECTION = (0.0, 1.0, 0.0)
 
-# Objects on the counter for --grasp-test. "Fruit" in the original bug
-# report refers to this onion -- it is the only food prop in the scene.
-GRASP_OBJECT_PATHS = {
-    "onion": "/CounterWithSink/sm_food_produce_onion_a01_01",
-    "bowl": "/CounterWithSink/sm_kitchenware_bowl_h01_01",
-}
-# The bodies that actually carry PhysicsRigidBodyAPI. Never point a RigidPrim
-# at the outer Xform instead: RigidPrim applies RigidBodyAPI to whatever it is
-# given, which would nest a second, collider-less rigid body inside the real
-# one (PhysX then reports a negative mass and substitutes a sphere inertia).
-GRASP_BODY_PATHS = {
-    "onion": f"{GRASP_OBJECT_PATHS['onion']}/Geometry/sm_food_produce_onion_a01_obj_00",
-    "bowl": f"{GRASP_OBJECT_PATHS['bowl']}/Geometry/sm_kitchenware_bowl_h01_obj_00",
-}
 GRIPPER_LINK_PATH = f"{ARTICULATION_ROOT}/link1/link2/link3/link4/link5/link6/gripper_link"
 # The B601's finger colliders have no physics material bound at all, so PhysX
 # falls back to its default and the fingers slide off anything they hold.
 # Real parallel-jaw fingers have rubber/urethane pads; these values are in
 # that range (illustrative, not measured against B601 hardware).
-GRIPPER_PAD_MATERIAL_PATH = "/CounterWithSink/B601GripperPadPhysicsMaterial"
+GRIPPER_PAD_MATERIAL_PATH = "/World/B601GripperPadPhysicsMaterial"
 GRIPPER_PAD_STATIC_FRICTION = 1.2
 GRIPPER_PAD_DYNAMIC_FRICTION = 1.1
 # Measured live at the home pose by commanding the fingers open/closed and
@@ -121,18 +103,17 @@ GRIPPER_USABLE_OPENING_M = 0.10
 MIN_REACH_RADIUS_M = 0.30
 
 # Default XR view anchors, front-right-diagonal-looking-down at the robot.
-# The bare stage references the B601 asset directly at the world origin, so
-# a near-ground-level eye height works there. The kitchen scene's B601 now
-# hangs inverted from the overhead gantry (see scripts/overhang_rail.py) with
-# its base at world (0.0, 0.0, 1.47) at rail zero, rather than sitting on the
-# counter at (0.0, 0.66, 0.93) as it used to -- so the kitchen view is aimed
-# between the countertop (z=0.927) and the mounting plane, from in front of
-# the counter's forward edge (x=0.341). These defaults are only used when
-# --xr-eye-position/--xr-look-at are not passed explicitly.
+# The bare stage references the B601 asset directly at the world origin, so a
+# near-ground-level eye height works there. The bench scene stands the B601
+# upright on a rail along the work table's back edge (see scripts/bench_rail.py)
+# with its mounting plane at world (-0.28, 0.0, 1.051) at rail zero, so the
+# bench view is aimed at the work surface (z=0.994) from in front of the table's
+# forward edge (x=+0.381) and slightly above the robot's own shoulder. These
+# defaults are only used when --xr-eye-position/--xr-look-at are not passed.
 BARE_XR_EYE_POSITION = (0.70, 0.70, 0.50)
 BARE_XR_LOOK_AT = (0.00, 0.00, 0.25)
-KITCHEN_XR_EYE_POSITION = (0.90, 0.90, 1.90)
-KITCHEN_XR_LOOK_AT = (0.00, 0.00, 1.20)
+BENCH_XR_EYE_POSITION = (0.95, 0.55, 1.45)
+BENCH_XR_LOOK_AT = (0.10, 0.00, 1.00)
 
 POSITION_DRIVE_GAINS = {
     "joint1": (300.0, 30.0),
@@ -150,28 +131,21 @@ POSITION_DRIVE_GAINS = {
     "gripper_joint1": (2000.0, 60.0),
     "gripper_joint2": (2000.0, 60.0),
 }
-# Only present on the gantry asset. Kept out of POSITION_DRIVE_GAINS above so
+# Only present on the bench asset. Kept out of POSITION_DRIVE_GAINS above so
 # --bare, which has no rail, does not look for a joint that isn't there.
-RAIL_DRIVE_GAINS = (8000.0, 400.0)
-LINEAR_DRIVE_JOINTS = ("gripper_joint1", "gripper_joint2", "rail_joint", "sponge_joint")
-# The wipe pad is a passive spring, so its "gains" are the spring constant and
-# its damper -- not a tracking controller. Its drive target stays pinned at 0.
-SPONGE_DRIVE_GAINS = (SpongeConfig().stiffness, SpongeConfig().damping)
-# Measured over 500k sampled configurations of the derived URDF: the pad's
-# contact face can be held within 8 degrees of horizontal at most this far
-# below the mount. Wiping deeper than this is not merely poorly conditioned,
-# it has no solution -- which is why --wipe-task rejects mount heights above
-# roughly 1.785 m rather than letting the IK fail mysteriously every tick.
-MAX_FACE_DOWN_DROP_M = 0.7527
+RAIL_DRIVE_GAINS = (BENCH_DEFAULTS.drive_stiffness, BENCH_DEFAULTS.drive_damping)
+LINEAR_DRIVE_JOINTS = ("gripper_joint1", "gripper_joint2", "rail_joint")
 
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scene", type=Path, default=DEFAULT_SCENE)
     parser.add_argument(
         "--bare",
         action="store_true",
-        help="Load only the official B601 robot asset into a minimal empty stage (ignore --scene)",
+        help=(
+            "Load only the official B601 robot asset into a minimal empty stage: no work "
+            "table, no rail, no cable. The fastest smoke check of the IK and control path"
+        ),
     )
     parser.add_argument(
         "--xr-anchor-position",
@@ -189,8 +163,8 @@ def _parse_args() -> argparse.Namespace:
         metavar=("X", "Y", "Z"),
         help=(
             "Desired virtual eye position after live headset calibration. Defaults to "
-            f"{BARE_XR_EYE_POSITION} for --bare or {KITCHEN_XR_EYE_POSITION} for the "
-            "kitchen scene (world Z is above the counter, looking down at it)"
+            f"{BARE_XR_EYE_POSITION} for --bare or {BENCH_XR_EYE_POSITION} for the "
+            "bench scene (world Z is above the work surface, looking down at it)"
         ),
     )
     parser.add_argument(
@@ -201,7 +175,7 @@ def _parse_args() -> argparse.Namespace:
         metavar=("X", "Y", "Z"),
         help=(
             "World point faced by the yaw-only calibrated XR view. Defaults to "
-            f"{BARE_XR_LOOK_AT} for --bare or {KITCHEN_XR_LOOK_AT} for the kitchen scene"
+            f"{BARE_XR_LOOK_AT} for --bare or {BENCH_XR_LOOK_AT} for the bench scene"
         ),
     )
     parser.add_argument(
@@ -369,43 +343,36 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--rail-speed",
         type=float,
-        default=OVERHANG_DEFAULTS.max_speed,
+        default=BENCH_DEFAULTS.max_speed,
         metavar="MPS",
-        help="Full-deflection slide speed of the B601 along the overhead gantry rail",
+        help="Full-deflection slide speed of the B601 along the bench rail",
     )
     parser.add_argument(
         "--rail-deadzone",
         type=float,
-        default=OVERHANG_DEFAULTS.deadzone,
+        default=BENCH_DEFAULTS.deadzone,
         metavar="VALUE",
         help="Left-thumbstick X deadzone below which the rail does not move",
     )
     parser.add_argument(
         "--rail-mount-height",
         type=float,
-        default=OVERHANG_DEFAULTS.mount_z,
+        default=BENCH_DEFAULTS.mount_z,
         metavar="M",
         help=(
-            "World Z of the inverted B601's mounting plane on the gantry. Lower brings the "
-            "gripper closer to the countertop but shrinks the lateral working cone"
+            "World Z of the upright B601's mounting plane on the bench rail. Measured cliff: "
+            "the arm works the whole surface while the table is at most 0.110 m below this, "
+            "and none of it at 0.120 m (see scripts/bench_reach.py --sweep-mount-height)"
         ),
     )
     parser.add_argument(
         "--rail-travel",
         type=float,
-        default=OVERHANG_DEFAULTS.travel,
+        default=BENCH_DEFAULTS.travel,
         metavar="M",
-        help="Half-length of the rail's travel either side of the counter's midpoint",
-    )
-    parser.add_argument(
-        "--wipe-task",
-        action="store_true",
         help=(
-            "mount the compliant wipe pad on the wrist and seed dirt on the counter. "
-            "Uses a separate derived robot (an extra sponge_joint DOF), so it is off "
-            "by default and the canonical checks load the same robot as before. "
-            "Needs --rail-mount-height 1.47: at the shipped 1.80 the pad cannot be "
-            "held flat on the counter at all (see scripts/wipe_reach.py)."
+            "Half-length of the rail's travel either side of the table's midpoint. Baked into "
+            "the derived URDF, so changing it re-imports the robot"
         ),
     )
     parser.add_argument(
@@ -413,21 +380,13 @@ def _parse_args() -> argparse.Namespace:
         dest="catch_plane",
         action="store_true",
         default=None,
-        help="add a static floor at z=0 (default on for the kitchen scene, off for --bare)",
+        help="add a static floor at z=0 (default on for the bench scene, off for --bare)",
     )
     parser.add_argument(
         "--no-catch-plane",
         dest="catch_plane",
         action="store_false",
         help="leave the scene with no ground plane anywhere, as it ships",
-    )
-    parser.add_argument(
-        "--no-indian-props",
-        action="store_true",
-        help=(
-            "Skip the steel thalis and the red/brown coffee mugs on the countertop. Kept so the "
-            "canonical headless numbers can be compared against a run without them"
-        ),
     )
     parser.add_argument(
         "--grip-engage",
@@ -482,12 +441,31 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--grasp-test",
+        "--no-cable",
         action="store_true",
         help=(
-            "Headless-only: scripted grasp-and-lift regression check for the bowl and onion "
-            "using a synthetic controller snapshot (no real OpenXR/CloudXR). Requires the "
-            "kitchen scene: incompatible with --bare."
+            "Skip the cable. Kept so the bench can be brought up and the rail checked "
+            "without 20 extra rigid bodies in the scene"
+        ),
+    )
+    parser.add_argument(
+        "--cable-start-x",
+        type=float,
+        default=CABLE_START_X,
+        metavar="M",
+        help=(
+            "Where across the bench the cable is laid, as world X. The default sits inside "
+            "the reachable region bench_reach.py measures (x[-0.201,+0.319])"
+        ),
+    )
+    parser.add_argument(
+        "--cable-test",
+        action="store_true",
+        help=(
+            "Headless-only: scripted side-approach pinch and lift on the cable's end "
+            "connector. UNFINISHED and currently FAILING -- the arm reaches the commanded "
+            "grasp pose to within 0.012 rad, but the jaws do not retain the boot and it "
+            "lifts nothing. Not part of canonical validation; see the docstring"
         ),
     )
     return parser.parse_args()
@@ -495,9 +473,9 @@ def _parse_args() -> argparse.Namespace:
 
 ARGS = _parse_args()
 if ARGS.xr_eye_position is None:
-    ARGS.xr_eye_position = BARE_XR_EYE_POSITION if ARGS.bare else KITCHEN_XR_EYE_POSITION
+    ARGS.xr_eye_position = BARE_XR_EYE_POSITION if ARGS.bare else BENCH_XR_EYE_POSITION
 if ARGS.xr_look_at is None:
-    ARGS.xr_look_at = BARE_XR_LOOK_AT if ARGS.bare else KITCHEN_XR_LOOK_AT
+    ARGS.xr_look_at = BARE_XR_LOOK_AT if ARGS.bare else BENCH_XR_LOOK_AT
 
 
 def _source_cloudxr_env() -> None:
@@ -583,25 +561,20 @@ from gamepad_ik import (  # noqa: E402
     quat_normalize,
     shift_jacobian_reference_point,
 )
-from gantry_robot import (  # noqa: E402
-    GantryUrdfConfig,
-    build_gantry_urdf,
-    build_gantry_usd,
+from bench_robot import (  # noqa: E402
+    BenchUrdfConfig,
+    build_bench_urdf,
+    build_bench_usd,
     ensure_source_urdf,
 )
 from isaacsim.core.api import World  # noqa: E402
 from isaacsim.core.experimental.prims import Articulation, RigidPrim  # noqa: E402
 from isaacsim.core.experimental.utils import bounds as bounds_utils  # noqa: E402
 from isaacsim.replicator.teleop import CoordinateSystem, TeleopCommand, TeleopManager  # noqa: E402
-from kitchen_props import (  # noqa: E402
-    MUG_COLLISION_APPROXIMATION,
-    KitchenPropsConfig,
-    PropsInfo,
-    apply_mesh_collision,
-    build_indian_props,
-)
+from bench_rail import RailInfo, build_bench_rail  # noqa: E402
+from bench_scene import WorkTableConfig, WorkTableInfo, build_work_table  # noqa: E402
+from cable import CableInfo, build_cable, verify_cable_physics  # noqa: E402
 from launch_rebot_b601 import ensure_robot_asset  # noqa: E402
-from overhang_rail import RailInfo, build_gantry  # noqa: E402
 from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade  # noqa: E402
 from vr_teleop_math import (  # noqa: E402
     VRCalibration,
@@ -1667,7 +1640,7 @@ class CartesianVRController:
     def _controller_pose_in_root(self, snapshot: VRControllerSnapshot) -> tuple[np.ndarray, np.ndarray]:
         """Align the controller's axes with the robot root's current mount rotation.
 
-        A no-op while the root is unrotated (the bare stage, and the kitchen
+        A no-op while the root is unrotated (the bare stage, and the bench
         scene before the gantry). Once the B601 hangs inverted, root +Z is world
         -Z, so without this the operator raising the controller would drive the
         EEF downward and tracked wrist yaw would come out mirrored.
@@ -1885,76 +1858,65 @@ class CartesianVRController:
         return self.arm_target, error
 
 
-def _open_scene(scene_path: Path, *, bare: bool = False) -> tuple[object, RailInfo | None, PropsInfo | None]:
-    """Open the stage and, for the kitchen scene, build the gantry and the props.
+def _open_scene(*, bare: bool = False) -> tuple[object, RailInfo | None, WorkTableInfo | None, CableInfo | None]:
+    """Build the stage: work table, bench rail, robot, cable.
 
-    Returns the stage plus the rail and prop descriptions, both ``None`` for
-    ``--bare``: that stage has no counter to hang a gantry over or to stand props
-    on, and it is the documented canonical VR path, so it keeps its original
-    origin-mounted fixed base and stays empty.
+    There is no authored ``.usd`` for this scene. The kitchen version opened one
+    and then spent most of its startup undoing it -- de-instancing subtrees so
+    material bindings would stick, normalizing degenerate contact offsets, and
+    nailing down a Counter and a Sink that both shipped as free dynamic bodies
+    with no joint to world. Building from a fresh stage costs nothing and none
+    of that applies.
+
+    Returns the stage plus the rail, table and cable descriptions, all ``None``
+    for ``--bare``: that stage is the documented canonical robot-only VR path, so
+    it keeps its original origin-mounted fixed base and stays empty.
     """
-    if bare:
-        from isaacsim.core.utils.stage import add_reference_to_stage
+    from isaacsim.core.utils.stage import add_reference_to_stage
 
-        context = omni.usd.get_context()
-        print("[rebot_vr] creating bare B601 stage (no kitchen scene)", flush=True)
-        if not context.new_stage():
-            raise RuntimeError("Isaac Sim could not create the bare B601 stage")
-        for _ in range(4):
-            if not simulation_app.is_running():
-                raise RuntimeError("Isaac Sim stopped while creating the bare B601 stage")
-            simulation_app.update()
+    context = omni.usd.get_context()
+    if bare:
+        print("[rebot_vr] creating bare B601 stage (no bench scene)", flush=True)
+    else:
+        print("[rebot_vr] building the bench scene", flush=True)
+    if not context.new_stage():
+        raise RuntimeError("Isaac Sim could not create the stage")
+    for _ in range(4):
+        if not simulation_app.is_running():
+            raise RuntimeError("Isaac Sim stopped while creating the stage")
+        simulation_app.update()
+    stage = context.get_stage()
+    if stage is None:
+        raise RuntimeError("Stage is unavailable after creation")
+
+    physics_scene = UsdPhysics.Scene.Define(stage, Sdf.Path("/World/PhysicsScene"))
+    physics_scene.CreateGravityDirectionAttr().Set(Gf.Vec3f(0.0, 0.0, -1.0))
+    physics_scene.CreateGravityMagnitudeAttr().Set(9.81)
+
+    # The desktop viewport can use its own studio lighting, but the XR
+    # compositor renders stage lights. Both paths get a dome so the scene is
+    # visible in Quest without depending on viewport-only lighting.
+    dome = UsdLux.DomeLight.Define(stage, Sdf.Path("/World/BenchVRLight"))
+    dome.CreateIntensityAttr().Set(450.0)
+    dome.CreateColorAttr().Set(Gf.Vec3f(0.94, 0.96, 1.0))
+
+    if bare:
         asset_path = ensure_robot_asset()
         add_reference_to_stage(usd_path=str(asset_path), prim_path=ROBOT_ROOT)
-        stage = context.get_stage()
-        if stage is None:
-            raise RuntimeError("Bare B601 stage is unavailable after adding the robot reference")
-        physics_scene = UsdPhysics.Scene.Define(stage, Sdf.Path("/World/PhysicsScene"))
-        physics_scene.CreateGravityDirectionAttr().Set(Gf.Vec3f(0.0, 0.0, -1.0))
-        physics_scene.CreateGravityMagnitudeAttr().Set(9.81)
         # The upstream asset is authored as a floating articulation. A bare
-        # robot has no counter or world joint to support it, so anchor its root
+        # robot has no table or world joint to support it, so anchor its root
         # explicitly; otherwise the whole robot falls even while arm joints
         # correctly hold position and appears as autonomous controller drift.
         fixed_base = UsdPhysics.FixedJoint.Define(stage, Sdf.Path("/World/B601FixedBaseJoint"))
         fixed_base.CreateBody1Rel().SetTargets([Sdf.Path(ARTICULATION_ROOT)])
-        # The desktop viewport can use its own studio lighting, but the XR
-        # compositor renders stage lights. Keep the robot visible in Quest
-        # without adding any kitchen geometry.
-        dome = UsdLux.DomeLight.Define(stage, Sdf.Path("/World/B601VRLight"))
-        dome.CreateIntensityAttr().Set(450.0)
-        dome.CreateColorAttr().Set(Gf.Vec3f(0.94, 0.96, 1.0))
         for _ in range(4):
             simulation_app.update()
         if not stage.GetPrimAtPath(ROBOT_ROOT).IsValid():
             raise RuntimeError(f"Bare B601 asset did not compose at {ROBOT_ROOT}")
-        return stage, None, None
-    if not scene_path.is_file():
-        raise FileNotFoundError(f"Kitchen scene does not exist: {scene_path}")
-    context = omni.usd.get_context()
-    print(f"[rebot_vr] opening authored scene: {scene_path}", flush=True)
-    if not context.open_stage(str(scene_path)):
-        raise RuntimeError(f"Isaac Sim could not open kitchen scene: {scene_path}")
-    for _ in range(8):
-        if not simulation_app.is_running():
-            raise RuntimeError("Isaac Sim stopped while loading the kitchen scene")
-        simulation_app.update()
-    stage = context.get_stage()
-    if stage is None or not stage.GetPrimAtPath(ROBOT_ROOT).IsValid():
-        raise RuntimeError(f"Authored B601 root is missing from {scene_path}: {ROBOT_ROOT}")
-    # The kitchen scene authors its own SphereLight (under
-    # ROBOT_ROOT/../default_environment), tuned for the desktop viewport's
-    # render/tonemapping settings. As with the bare stage, the XR compositor
-    # renders stage lights rather than viewport-only lighting, and this
-    # scene's RTX render settings (auto-exposure, tonemapping) are tuned for
-    # that desktop path, not necessarily the XR stereo path -- add a
-    # supplemental dome light so XR always has a lighting floor regardless.
-    supplemental_dome = UsdLux.DomeLight.Define(stage, Sdf.Path("/World/KitchenVRSupplementalLight"))
-    supplemental_dome.CreateIntensityAttr().Set(450.0)
-    supplemental_dome.CreateColorAttr().Set(Gf.Vec3f(0.94, 0.96, 1.0))
-    rail = _mount_gantry_robot(stage)
-    # Before World()/world.reset(), like everything else authored onto this stage:
-    # a physics tensor view created after PhysX initializes them is invalidated.
+        return stage, None, None, None
+
+    # Everything below lands before World()/world.reset(): a physics tensor view
+    # created after PhysX initializes them is invalidated in Isaac Sim 6.
     if ARGS.catch_plane is not False:
         floor_path = build_floor(stage, FloorConfig())
         print(
@@ -1962,16 +1924,33 @@ def _open_scene(scene_path: Path, *, bare: bool = False) -> tuple[object, RailIn
             "this scene otherwise has no ground plane anywhere",
             flush=True,
         )
-    props = None
-    if not ARGS.no_indian_props:
-        props = build_indian_props(stage, KitchenPropsConfig(rail_travel=ARGS.rail_travel))
+
+    table = build_work_table(stage, WorkTableConfig())
+    for _ in range(8):
+        simulation_app.update()
+
+    rail = _mount_bench_robot(stage)
+
+    cable = None
+    if not ARGS.no_cable:
+        config = CableConfig()
+        # Laid along the table's long axis and centred on it, so the rail
+        # carries the length and the arm only ever reaches across.
+        start = (
+            float(ARGS.cable_start_x),
+            -0.5 * (config.length - config.segment_full_length),
+            table.top_z + config.radius,
+        )
+        cable = build_cable(stage, start, CABLE_DIRECTION, config)
+        verify_cable_physics(stage, cable)
+
     for _ in range(4):
         simulation_app.update()
-    return stage, rail, props
+    return stage, rail, table, cable
 
 
-def _use_gantry_paths(rail: RailInfo) -> None:
-    """Rebind the robot prim-path globals onto the derived gantry asset.
+def _use_bench_paths(rail: RailInfo) -> None:
+    """Rebind the robot prim-path globals onto the derived bench asset.
 
     The derived asset has a different hierarchy from the authored one -- its
     articulation root is a ``Geometry`` scope and ``base_link`` sits under a
@@ -1986,57 +1965,43 @@ def _use_gantry_paths(rail: RailInfo) -> None:
     GRIPPER_LINK_PATH = rail.gripper_link_path
 
 
-def _mount_gantry_robot(stage: object) -> RailInfo:
-    """Replace the counter-mounted B601 with the rail-mounted derived asset.
-
-    The authored robot is deactivated rather than deleted: it is a payload
-    belonging to the scene file, and deactivating leaves that file untouched
-    while removing the prim from composition (and therefore from physics)
-    entirely.
+def _mount_bench_robot(stage: object) -> RailInfo:
+    """Derive the rail-mounted B601, reference it, and stand it on the bench.
 
     Everything here must land before World()/world.reset() creates the physics
     tensor views.
     """
-    config = OverhangConfig(
+    from isaacsim.core.utils.stage import add_reference_to_stage
+
+    config = BenchRailConfig(
         mount_z=ARGS.rail_mount_height,
         travel=ARGS.rail_travel,
         max_speed=ARGS.rail_speed,
         deadzone=ARGS.rail_deadzone,
     )
-    authored = stage.GetPrimAtPath(ROBOT_ROOT)
-    if not authored or not authored.IsValid():
-        raise RuntimeError(f"Authored B601 root is missing: {ROBOT_ROOT}")
-    authored.SetActive(False)
-    print(f"[rebot_vr] deactivated the counter-mounted B601 at {ROBOT_ROOT}", flush=True)
-
-    from isaacsim.core.utils.stage import add_reference_to_stage
-
-    usd_path = build_gantry_usd(
-        GantryUrdfConfig(travel=config.travel, sponge=SpongeConfig() if ARGS.wipe_task else None)
-    )
-    add_reference_to_stage(usd_path=usd_path, prim_path=GANTRY_ROBOT_ROOT)
+    # The rail limit the solver actually obeys lives in the derived URDF, so the
+    # travel has to reach build_bench_usd -- not just BenchRailConfig. Passing a
+    # travel here that the URDF does not carry fails silently: the carriage
+    # simply never goes past the limit it was built with.
+    usd_path = build_bench_usd(BenchUrdfConfig(travel=config.travel))
+    add_reference_to_stage(usd_path=usd_path, prim_path=BENCH_ROBOT_ROOT)
     for _ in range(4):
         simulation_app.update()
 
-    rail = build_gantry(stage, GANTRY_ROBOT_ROOT, config)
-    _use_gantry_paths(rail)
+    rail = build_bench_rail(stage, BENCH_ROBOT_ROOT, config)
+    _use_bench_paths(rail)
     for _ in range(4):
         simulation_app.update()
     if not stage.GetPrimAtPath(ARTICULATION_ROOT).IsValid():
-        raise RuntimeError(f"Gantry B601 base link did not compose at {ARTICULATION_ROOT}")
+        raise RuntimeError(f"Bench B601 base link did not compose at {ARTICULATION_ROOT}")
     return rail
 
 
-def _configure_position_drives(
-    stage: object, rail: RailInfo | None = None, sponge: SpongeConfig | None = None
-) -> None:
+def _configure_position_drives(stage: object, rail: RailInfo | None = None) -> None:
+    """Re-author per-joint drive gains, which the upstream asset omits."""
     gains = dict(POSITION_DRIVE_GAINS)
     if rail is not None:
         gains[rail.dof_name] = RAIL_DRIVE_GAINS
-    if sponge is not None:
-        # Added conditionally: this function raises on a missing joint, and
-        # sponge_joint does not exist on --bare or without --wipe-task.
-        gains[SPONGE_JOINT_NAME] = (sponge.stiffness, sponge.damping)
     for joint_name, (stiffness, damping) in gains.items():
         prim = stage.GetPrimAtPath(f"{ROBOT_ROOT}/Physics/{joint_name}")
         if not prim or not prim.IsValid():
@@ -2047,46 +2012,6 @@ def _configure_position_drives(
             drive = UsdPhysics.DriveAPI.Apply(prim, drive_type)
         drive.CreateStiffnessAttr().Set(float(stiffness))
         drive.CreateDampingAttr().Set(float(damping))
-        if sponge is not None and joint_name == SPONGE_JOINT_NAME:
-            # Cap the force the spring can exert, and pin the target at rest. The
-            # pad is never commanded: F = k*q only measures contact while the
-            # target stays at 0, and "just command more compression" would destroy
-            # exactly the signal the press indicator and coverage gate read.
-            drive.CreateMaxForceAttr().Set(float(sponge.max_force))
-            drive.CreateTargetPositionAttr().Set(0.0)
-
-
-def _fix_counter_collision_offsets(stage: object) -> None:
-    """Normalize the counter's degenerate authored contact/rest offsets.
-
-    ``body_01_mesh_00`` (assets/kitchen/counter_a01/payloads/instances.usda)
-    authors ``physxCollision:contactOffset``/``restOffset`` as ``-inf`` --
-    the PhysX schema's own "auto-select a value" sentinel, so this likely
-    already behaves like every other collision mesh in the asset (which has
-    no override at all), but it is the only mesh authored this way and is
-    worth normalizing defensively. ``body_01_obj_00`` is authored
-    ``instanceable=true``, so its nested mesh is an instance proxy and
-    cannot be edited directly; de-instance the wrapper first.
-    """
-    wrapper = stage.GetPrimAtPath(COUNTER_BODY_PATH)
-    if not wrapper or not wrapper.IsValid():
-        raise RuntimeError(f"Missing counter collision body: {COUNTER_BODY_PATH}")
-    if wrapper.IsInstanceable():
-        wrapper.SetInstanceable(False)
-    mesh_path = f"{COUNTER_BODY_PATH}/body_01_mesh_00"
-    mesh = stage.GetPrimAtPath(mesh_path)
-    if not mesh or not mesh.IsValid():
-        raise RuntimeError(f"Missing counter collision mesh: {mesh_path}")
-    physx_collision = PhysxSchema.PhysxCollisionAPI(mesh)
-    if not physx_collision:
-        physx_collision = PhysxSchema.PhysxCollisionAPI.Apply(mesh)
-    physx_collision.CreateContactOffsetAttr().Set(0.005)
-    physx_collision.CreateRestOffsetAttr().Set(0.0)
-    print(
-        f"[rebot_vr] counter collision offsets normalized: {mesh_path} "
-        "contactOffset=0.005 restOffset=0.0 (was -inf/-inf)",
-        flush=True,
-    )
 
 
 def _deinstance_subtree(stage: object, root_path: str) -> None:
@@ -2119,86 +2044,16 @@ def _bind_physics_material(stage: object, collider_prim: object, material_prim: 
     )
 
 
-def _finalize_kitchen_props(stage: object, props: PropsInfo) -> None:
-    """Recolour the two SimReady mugs, and repair the collider they ship broken.
-
-    Both jobs live here because both need the prim de-instanced first:
-    ``Coffee_Mug_A01``'s mesh is authored ``instanceable = true`` behind a reference
-    to ``/Instances/Mesh_218``, and USD silently refuses to author any opinion on an
-    instance proxy.
-
-    *Retint*: the mug ships purple, so "one red and one brown" needs an override
-    either way. ``strongerThanDescendants`` is what lets a binding on the prop root
-    beat the one authored inside the asset.
-
-    *Collider*: the asset asks for SDF collision but authors
-    ``custom token physics:approximation = "sdf"`` and never applies
-    ``PhysicsMeshCollisionAPI``/``PhysxSDFMeshCollisionAPI``, so PhysX ignores the
-    request, rejects a triangle mesh on a dynamic body and falls back to a convex
-    hull -- a mug with no interior and no handle gap, plus two errors at every scene
-    open. The scene's own bowl and onion author the same intent correctly, which is
-    what marks this as an upstream slip. Re-declaring it properly is the fix.
-    """
-    for root_path, material_path in props.mug_tint_bindings:
-        _deinstance_subtree(stage, root_path)
-        prim = stage.GetPrimAtPath(root_path)
-        if not prim or not prim.IsValid():
-            raise RuntimeError(f"Missing kitchen prop to retint: {root_path}")
-        material_prim = stage.GetPrimAtPath(material_path)
-        if not material_prim or not material_prim.IsValid():
-            raise RuntimeError(f"Missing kitchen prop material: {material_path}")
-        UsdShade.MaterialBindingAPI.Apply(prim)
-        UsdShade.MaterialBindingAPI(prim).Bind(
-            UsdShade.Material(material_prim),
-            bindingStrength=UsdShade.Tokens.strongerThanDescendants,
-        )
-        # Binding onto an instance proxy is a silent no-op, and a retint that did
-        # not take looks exactly like one that did until you open the viewport --
-        # so resolve it back rather than trusting the Bind() call returned.
-        for mesh in Usd.PrimRange(prim):
-            if not mesh.IsA(UsdGeom.Mesh):
-                continue
-            bound = UsdShade.MaterialBindingAPI(mesh).ComputeBoundMaterial()[0]
-            if not bound or bound.GetPath() != Sdf.Path(material_path):
-                raise RuntimeError(
-                    f"Retint did not take on {mesh.GetPath()}: resolved to "
-                    f"{bound.GetPath() if bound else None}, expected {material_path}"
-                )
-
-    repaired: list[str] = []
-    for name, root_path in props.simready_prop_paths.items():
-        _deinstance_subtree(stage, root_path)
-        root_prim = stage.GetPrimAtPath(root_path)
-        if not root_prim or not root_prim.IsValid():
-            raise RuntimeError(f"Missing kitchen prop: {root_path}")
-        for prim in Usd.PrimRange(root_prim):
-            if not prim.HasAPI(UsdPhysics.CollisionAPI) or not prim.IsA(UsdGeom.Mesh):
-                continue
-            if prim.HasAPI(UsdPhysics.MeshCollisionAPI):
-                continue
-            apply_mesh_collision(prim, MUG_COLLISION_APPROXIMATION)
-            repaired.append(f"{name}/{prim.GetName()}")
-    print(
-        f"[rebot_vr] retinted {len(props.mug_tint_bindings)} kitchen prop(s) "
-        f"({', '.join(path.rsplit('/', 1)[-1] for path, _ in props.mug_tint_bindings)}); "
-        f"repaired {len(repaired)} unschematized collider(s) to "
-        f"{MUG_COLLISION_APPROXIMATION}: {', '.join(repaired) or 'none'}",
-        flush=True,
-    )
 
 
-def _configure_contact_materials(stage: object, props: PropsInfo | None = None) -> None:
-    """Give the fingers a real friction material, and bind each graspable
-    object's own authored one to its collider.
+def _configure_contact_materials(stage: object) -> None:
+    """Give the fingers a real friction material.
 
-    Two independent defects, both of which make a closed gripper slide off
-    whatever it is holding:
-
-    * the B601's finger colliders bind no physics material whatsoever, so
-      PhysX uses its default rather than anything gripper-like;
-    * the SimReady props *do* author a physics material (onion 0.45/0.40,
-      bowl 0.35/0.30) but bind only their **visual** material to the
-      collider, so those authored friction values never reach PhysX either.
+    The B601's finger colliders bind no physics material whatsoever, so PhysX
+    uses its engine default rather than anything gripper-like, and a closed
+    gripper slides off whatever it is holding. The cable and the work table both
+    author and bind their own materials at build time, so this only has the
+    robot side to fix.
     """
     material_prim = UsdShade.Material.Define(stage, Sdf.Path(GRIPPER_PAD_MATERIAL_PATH)).GetPrim()
     pad_material = UsdPhysics.MaterialAPI.Apply(material_prim)
@@ -2206,9 +2061,9 @@ def _configure_contact_materials(stage: object, props: PropsInfo | None = None) 
     pad_material.CreateDynamicFrictionAttr().Set(GRIPPER_PAD_DYNAMIC_FRICTION)
     pad_material.CreateRestitutionAttr().Set(0.0)
     # PhysX averages the two contacting materials by default, which drags the
-    # pad friction down toward the held object's own (ceramic bowl 0.35), so
-    # the gripper never gets the grip its pads specify. "max" keeps the pad
-    # value for anything it touches, which is the point of a gripper pad.
+    # pad friction down toward the held object's own, so the gripper never gets
+    # the grip its pads specify. "max" keeps the pad value for anything it
+    # touches, which is the point of a gripper pad.
     physx_pad_material = PhysxSchema.PhysxMaterialAPI.Apply(material_prim)
     physx_pad_material.CreateFrictionCombineModeAttr().Set("max")
     physx_pad_material.CreateRestitutionCombineModeAttr().Set("min")
@@ -2230,174 +2085,267 @@ def _configure_contact_materials(stage: object, props: PropsInfo | None = None) 
         flush=True,
     )
 
-    # The thalis bind their own steel physics material to their colliders at author
-    # time, so only the vendored SimReady props need this fix-up. Kept out of
-    # GRASP_OBJECT_PATHS itself: that dict also drives --grasp-test, which AGENTS.md
-    # records as unfinished and failing, and this is not the place to change it.
-    simready_props = dict(GRASP_OBJECT_PATHS)
-    if props is not None:
-        simready_props.update(props.simready_prop_paths)
-    for object_name, object_path in simready_props.items():
-        object_prim = stage.GetPrimAtPath(object_path)
-        if not object_prim or not object_prim.IsValid():
-            continue
-        authored = [
-            child
-            for child in stage.GetPrimAtPath(f"{object_path}/PhysicsMaterials").GetChildren()
-            if child.HasAPI(UsdPhysics.MaterialAPI)
-        ] if stage.GetPrimAtPath(f"{object_path}/PhysicsMaterials").IsValid() else []
-        if not authored:
-            print(f"[rebot_vr] {object_name}: no authored physics material to bind", flush=True)
-            continue
-        _deinstance_subtree(stage, object_path)
-        bound = 0
-        for prim in Usd.PrimRange(stage.GetPrimAtPath(object_path)):
-            if prim.HasAPI(UsdPhysics.CollisionAPI):
-                _bind_physics_material(stage, prim, authored[0])
-                bound += 1
-        friction = UsdPhysics.MaterialAPI(authored[0]).GetStaticFrictionAttr().Get()
-        print(
-            f"[rebot_vr] {object_name}: bound authored physics material "
-            f"({authored[0].GetName()}, static friction {friction}) to {bound} collider(s)",
-            flush=True,
-        )
+
+def _cable_body_poses(cable: CableInfo) -> dict[str, tuple[float, float, float]]:
+    """World position of every cable body, keyed by the watchdog's own labels."""
+    poses: dict[str, tuple[float, float, float]] = {}
+    for label, path in cable.tracked_bodies().items():
+        raw = RigidPrim(path, reset_xform_op_properties=False).get_world_poses()[0]
+        values = np.asarray(raw.numpy() if hasattr(raw, "numpy") else raw, dtype=np.float64)[0]
+        poses[label] = (float(values[0]), float(values[1]), float(values[2]))
+    return poses
 
 
-def _log_counter_sink_bbox_overlap(stage: object) -> None:
-    """Diagnostic only: log the Counter/Sink world AABBs and their overlap.
-
-    Never modifies the stage. The Sink's rim is authored flush with the
-    countertop (cross-validated against SOURCE.md, the robot mount, and the
-    bowl/onion rest height) -- some overlap volume is the sink dropping into
-    the counter's own cutout and is expected, not a bug. Kept as a
-    permanent log line so a future asset re-vendor that reintroduces real
-    interpenetration is caught immediately.
-    """
-    counter_bbox = bounds_utils.compute_aabb(COUNTER_PATH, include_children=True)
-    sink_bbox = bounds_utils.compute_aabb(SINK_PATH, include_children=True)
-    overlap_extent = np.maximum(
-        0.0,
-        np.minimum(counter_bbox[3:], sink_bbox[3:]) - np.maximum(counter_bbox[:3], sink_bbox[:3]),
-    )
-    overlap_volume = float(np.prod(overlap_extent)) if np.all(overlap_extent > 0.0) else 0.0
-    print(
-        f"[rebot_vr] counter bbox min={counter_bbox[:3]} max={counter_bbox[3:]} "
-        f"sink bbox min={sink_bbox[:3]} max={sink_bbox[3:]} "
-        f"overlap_volume={overlap_volume:.6f} m^3",
-        flush=True,
-    )
-
-
-def _anchor_fixture_to_world(stage: object, prim_path: str, joint_path: str) -> None:
-    """Pin a free dynamic body exactly where it currently sits.
-
-    The Counter and Sink are both authored as unanchored dynamic bodies with
-    no joint to world and no ground plane anywhere in the kitchen
-    composition -- sufficient by itself to explain visible
-    instability/vibration once they settle into mutual contact. A
-    UsdPhysics.FixedJoint with body1 set and body0 left unset anchors body1
-    to world, but only at the joint's authored local pose; unlike the
-    existing bare-stage B601FixedBaseJoint precedent (whose body happens to
-    already sit at world origin), these fixtures sit at real nested-offset
-    world positions, so the joint's world-side local pose must be snapshot
-    from the body's *current* composed transform rather than left at the
-    default identity.
-    """
-    prim = stage.GetPrimAtPath(prim_path)
-    if not prim or not prim.IsValid():
-        raise RuntimeError(f"Cannot anchor missing prim: {prim_path}")
-    world_transform = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
-    world_translation = world_transform.ExtractTranslation()
-    world_rotation = world_transform.ExtractRotationQuat()
-    fixed_joint = UsdPhysics.FixedJoint.Define(stage, Sdf.Path(joint_path))
-    fixed_joint.CreateBody1Rel().SetTargets([Sdf.Path(prim_path)])
-    fixed_joint.CreateLocalPos0Attr().Set(Gf.Vec3f(*world_translation))
-    fixed_joint.CreateLocalRot0Attr().Set(
-        Gf.Quatf(float(world_rotation.GetReal()), Gf.Vec3f(*world_rotation.GetImaginary()))
-    )
-    print(
-        f"[rebot_vr] anchored {prim_path} to world at pos={tuple(world_translation)} via {joint_path}",
-        flush=True,
-    )
-
-
-def _verify_fixture_stability(world: object, *, steps: int = 120, tolerance_m: float = 0.001) -> None:
-    """Headless regression check: the anchored Counter/Sink must not drift."""
-    counter_rigid = RigidPrim(COUNTER_BODY_PATH)
-    sink_rigid = RigidPrim(SINK_BODY_PATH)
-    counter_before = np.asarray(counter_rigid.get_world_poses()[0].numpy()[0], dtype=np.float64)
-    sink_before = np.asarray(sink_rigid.get_world_poses()[0].numpy()[0], dtype=np.float64)
-    for _ in range(steps):
-        if not simulation_app.is_running():
-            raise RuntimeError("Isaac Sim stopped during the counter/sink stability check")
-        world.step(render=False)
-    counter_after = np.asarray(counter_rigid.get_world_poses()[0].numpy()[0], dtype=np.float64)
-    sink_after = np.asarray(sink_rigid.get_world_poses()[0].numpy()[0], dtype=np.float64)
-    counter_drift = float(np.linalg.norm(counter_after - counter_before))
-    sink_drift = float(np.linalg.norm(sink_after - sink_before))
-    if counter_drift > tolerance_m:
-        raise RuntimeError(f"Counter drifted {counter_drift:.6f} m over {steps} steps (tolerance {tolerance_m} m)")
-    if sink_drift > tolerance_m:
-        raise RuntimeError(f"Sink drifted {sink_drift:.6f} m over {steps} steps (tolerance {tolerance_m} m)")
-    print(
-        f"[rebot_vr] PASS: counter/sink stability check counter_drift={counter_drift:.6f} "
-        f"sink_drift={sink_drift:.6f}",
-        flush=True,
-    )
-
-
-def _verify_props_at_rest(
-    stage: object,
-    world: object,
-    props: PropsInfo,
+def _verify_cable_at_rest(
+    world: World,
+    table: WorkTableInfo | None,
+    cable: CableInfo,
     *,
-    steps: int = 120,
-    tolerance_m: float = 0.001,
-    floor_z: float = 0.90,
+    steps: int = 600,
+    tolerance_m: float = 0.005,
 ) -> None:
-    """Headless regression check: the Indian props must sit still on the counter.
+    """The cable must settle on the bench, not sink through it or blow apart.
 
-    Three separate failure modes, each measured rather than inferred:
+    Asserted from measured physics state, and each of these caught a real bug:
 
-    * a prop that is not actually a rigid body -- ``Coffee_Mug_A01`` gates its
-      physics behind a ``Physics`` variant set whose other variant is ``none``, so
-      a composition change could silently leave the mugs collision-free;
-    * a prop that falls through or off the counter. There is no ground plane
-      anywhere in this scene, so "fell" means "is still falling", which is why the
-      check is against an absolute Z floor and not just displacement;
-    * a prop that creeps or jitters, which is what a bad collider approximation or
-      an unbound physics material looks like.
+    * **Resting height.** A cable authored with a PhysX contact offset under the
+      engine's usable minimum composes cleanly, reports as a rigid body with a
+      collider, and then falls through the table, the floor and everything else
+      -- 219 m down after 400 steps. Nothing errors. Only the height says so.
+    * **Nothing fallen.** The FALL_Z watchdog, which is what a coverage or QA
+      metric would lean on later.
+    * **Span.** Twenty bodies chained by D6 joints that PhysX dislikes do not sag
+      politely, they explode. Comparing the settled end-to-end span against the
+      authored length catches that in one number.
     """
-    tracked: list[tuple[str, object]] = []
-    for name, body_path in props.body_paths.items():
-        prim = stage.GetPrimAtPath(body_path)
-        if not prim or not prim.IsValid():
-            raise RuntimeError(f"Kitchen prop body is missing: {body_path}")
-        if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
-            raise RuntimeError(f"Kitchen prop {name} is not a rigid body: {body_path}")
-        tracked.append((name, RigidPrim(body_path)))
-
-    before = {name: np.asarray(rigid.get_world_poses()[0].numpy()[0], dtype=np.float64) for name, rigid in tracked}
+    if table is None:
+        raise RuntimeError("The cable rest check needs the work table")
     for _ in range(steps):
         if not simulation_app.is_running():
-            raise RuntimeError("Isaac Sim stopped during the kitchen prop rest check")
+            raise RuntimeError("Isaac Sim stopped during the cable rest check")
         world.step(render=False)
 
-    drifts: list[str] = []
-    for name, rigid in tracked:
-        after = np.asarray(rigid.get_world_poses()[0].numpy()[0], dtype=np.float64)
-        drift = float(np.linalg.norm(after - before[name]))
-        if after[2] < floor_z:
+    poses = _cable_body_poses(cable)
+    segment_zs = [z for label, (_, _, z) in poses.items() if label.startswith("cable_seg")]
+    expected_z = table.top_z + cable.config.radius
+    # Median, not mean: the end connectors are heavy standing boots and they
+    # legitimately lift the few segments they are joined to. The median asks the
+    # question that actually matters -- is the *run* of the cable lying on the
+    # bench -- and it is what a mean over 18 segments quietly hid.
+    median_z = float(np.median(segment_zs))
+    if abs(median_z - expected_z) > tolerance_m:
+        raise RuntimeError(
+            f"Cable settled {abs(median_z - expected_z) * 1000:.1f} mm from the bench: measured "
+            f"median z={median_z:.5f}, expected {expected_z:.5f}. Under PhysX's minimum contact "
+            "offset the collider is discarded silently and the cable free-falls"
+        )
+    # Nothing may sink *into* the bench. This is the half that catches a lost
+    # collider outright, and it cannot be fooled by an average.
+    sunk_z = table.top_z - 0.5 * cable.config.diameter
+    sunk = [label for label, (_, _, z) in poses.items() if z < sunk_z]
+    if sunk:
+        raise RuntimeError(f"Cable bodies sank into the work surface: {sunk}")
+
+    fallen = fallen_bodies(poses, FALL_Z)
+    if fallen:
+        raise RuntimeError(f"Cable bodies left the bench (below FALL_Z={FALL_Z:.3f}): {fallen}")
+
+    off_table = [
+        label for label, (x, y, _) in poses.items() if not table.config.contains(x, y)
+    ]
+    if off_table:
+        raise RuntimeError(f"Cable bodies are off the work surface: {off_table}")
+
+    xs = [x for _, (x, _, _) in poses.items()]
+    ys = [y for _, (_, y, _) in poses.items()]
+    span = float(np.hypot(max(xs) - min(xs), max(ys) - min(ys)))
+    if not 0.80 <= span / cable.config.length <= 1.02:
+        raise RuntimeError(
+            f"Cable span {span:.4f} m is implausible against its authored length "
+            f"{cable.config.length:.4f} m -- the joint chain is not holding together"
+        )
+    print(
+        f"[rebot_vr] PASS: cable at rest, median z={median_z:.5f} "
+        f"({abs(median_z - expected_z) * 1000:.2f} mm from the bench), span={span:.4f} m "
+        f"({span / cable.config.length:.3f} of authored), nothing below FALL_Z",
+        flush=True,
+    )
+
+
+def _run_cable_test(
+    controller: "CartesianVRController",
+    jacobian: "PhysXArticulationJacobian",
+    world: World,
+    robot: Articulation,
+    table: WorkTableInfo | None,
+    cable: CableInfo | None,
+) -> None:
+    """Scripted side-approach pinch and lift on the cable's end connector.
+
+    **UNFINISHED, and it does not pass.** It is kept because what it has already
+    established is worth keeping, and because the remaining gap is narrow and
+    well localised.
+
+    What works: the arm solves the lateral grasp pose, drives to it within
+    0.012 rad, and holds it. The scene around it is sound -- the cable rests on
+    the bench, the boot stands up, and ``bench_reach`` certifies 100% of the work
+    surface reachable in this pose.
+
+    What does not: the jaws close on the boot and do not retain it, so the lift
+    carries nothing. Two candidates remain, neither yet measured -- the closing
+    force at this stiffness against a 30 g body, and the exact finger-pad
+    geometry, since the pads sit well inboard of the finger link origins that
+    ``GRIPPER_FINGER_OFFSET_M`` is measured between.
+
+    Two real bugs it did find, both now fixed and both worth stating because
+    they are the same shape as things this project has hit before:
+
+    * The jaws are **not** at the tool frame. Aiming ``gripper_link`` at the boot
+      put the fingers 42 mm past it, closing on air -- two points on one rigid
+      body, 0.1 m apart, silently substituted for each other, exactly like
+      referencing a Jacobian to a link's centre of mass and its pose to the link
+      origin.
+    * A connector lying flat cannot be grasped at all, because the hand held flat
+      fouls the bench 40 mm up. That measurement is what sizes
+      ``ConnectorConfig``.
+
+    The approach is lateral with the hand held flat, because on this arm a
+    top-down pinch does not exist at bench height -- see
+    ``bench_reach.pinch_tool_rotation``.
+    """
+    import pinocchio as pin
+
+    from bench_reach import pinch_tool_rotation
+
+    if cable is None or table is None:
+        raise RuntimeError("--cable-test needs the bench scene and its cable")
+
+    solver = PinocchioArmIK(str(build_bench_urdf()), [rail_dof for rail_dof in ("rail_joint",)] + ARM_DOFS)
+    lower, upper = solver.controlled_limits
+    rng = np.random.default_rng(0)
+
+    dof_names = list(robot.dof_names)
+    chain_indices = [dof_names.index(name) for name in ["rail_joint"] + ARM_DOFS]
+    gripper_indices = [dof_names.index(name) for name in GRIPPER_DOFS]
+    mount = np.asarray(jacobian.base_prim.get_world_poses()[0].numpy()[0], dtype=np.float64)
+    # base_link rides the rail; the model is rooted at the fixed rail_base, whose
+    # world position is the mount point with the rail at zero.
+    root = np.array([mount[0], 0.0, mount[2]], dtype=np.float64)
+
+    target_path = cable.connector_paths[-1] if cable.connector_paths else cable.body_paths[-1]
+    connector = RigidPrim(target_path, reset_xform_op_properties=False)
+
+    def world_position(prim) -> np.ndarray:
+        raw = prim.get_world_poses()[0]
+        return np.asarray(raw.numpy() if hasattr(raw, "numpy") else raw, dtype=np.float64)[0]
+
+    def solve(grasp_world: np.ndarray, back_off: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+        """Solve so the **finger midpoint** lands on ``grasp_world``.
+
+        The jaws are not at the tool frame. The fingers extend along tool-local
+        -X, with their midpoint ``GRIPPER_FINGER_OFFSET_M`` (0.042 m) out along
+        it -- and in this pose that axis is horizontal, so aiming the tool frame
+        at the connector puts the fingers 42 mm *past* it and they close on air.
+        The same class of mistake as referencing a Jacobian to a link's centre of
+        mass and its pose to the link origin: two points on one rigid body, 0.1 m
+        apart, silently substituted for each other.
+
+        ``back_off`` retreats along the approach axis for a pre-grasp standoff.
+        Returns ``(q, approach_direction_world)``.
+        """
+        best = None
+        for yaw_deg in (0.0, 15.0, -15.0, 30.0, -30.0, 45.0, -45.0, 90.0):
+            rotation = pinch_tool_rotation(np.radians(yaw_deg))
+            # Local -X is the reach axis the fingers extend along; local +X
+            # therefore points from the fingers back toward the wrist.
+            finger_axis = rotation @ np.array([-1.0, 0.0, 0.0])
+            tool_world = grasp_world - finger_axis * (GRIPPER_FINGER_OFFSET_M + back_off)
+            target = pin.SE3(rotation, tool_world - root)
+            best_sv = 0.0 if best is None else best[1]
+            for _ in range(40):
+                seed = rng.uniform(lower, upper)
+                seed[0] = float(np.clip(tool_world[1], lower[0], upper[0]))
+                q = solver.solve(target, seed)
+                if solver.last_success:
+                    sv = solver.min_singular_value(q)
+                    if sv > best_sv:
+                        best, best_sv = (q.copy(), sv, finger_axis), sv
+            if best is not None and best[1] >= 0.10:
+                break
+        if best is None:
             raise RuntimeError(
-                f"Kitchen prop {name} fell to z={after[2]:.4f} m (below {floor_z} m). This scene has no "
-                "ground plane, so it will keep falling -- check its placement against the counter bounds"
+                f"--cable-test: no side-approach solution at {tuple(np.round(grasp_world, 4))}"
             )
-        if drift > tolerance_m:
-            raise RuntimeError(
-                f"Kitchen prop {name} drifted {drift:.6f} m over {steps} steps (tolerance {tolerance_m} m)"
+        return best[0], best[2]
+
+    def drive(q: np.ndarray, grip: float, steps: int, label: str = "") -> None:
+        command = np.zeros((1, len(dof_names)), dtype=np.float32)
+        measured = np.asarray(robot.get_dof_positions().numpy(), dtype=np.float32)
+        command[0] = measured[0]
+        for slot, value in zip(chain_indices, q):
+            command[0, slot] = float(value)
+        for slot in gripper_indices:
+            command[0, slot] = float(grip)
+        for _ in range(steps):
+            if not simulation_app.is_running():
+                raise RuntimeError("Isaac Sim stopped during --cable-test")
+            robot.set_dof_position_targets(command)
+            world.step(render=False)
+        if label:
+            achieved = np.asarray(robot.get_dof_positions().numpy(), dtype=np.float64)[0]
+            joint_error = float(
+                np.max(np.abs(achieved[chain_indices] - np.asarray(q, dtype=np.float64)))
             )
-        drifts.append(f"{name}={drift:.6f}")
-    print(f"[rebot_vr] PASS: props at rest {' '.join(drifts)}", flush=True)
+            predicted = solver.forward(np.asarray(q, dtype=np.float64)).translation + root
+            print(
+                f"[rebot_vr] --cable-test {label}: predicted tool {tuple(np.round(predicted, 4))} "
+                f"measured tool {tuple(np.round(world_position(jacobian.ee_prim), 4))} "
+                f"max_joint_error={joint_error:.4f} rad",
+                flush=True,
+            )
+
+    open_grip, closed_grip = 0.07, 0.0
+    connector_pose = world_position(connector)
+    # Aim at the boot's own grasp band, not at its centre: it stands on the
+    # bench, and the jaws can only occupy the part of it above the gripper's
+    # measured bench clearance.
+    start = np.array(
+        [connector_pose[0], connector_pose[1], table.top_z + cable.config.connector.grasp_height]
+    )
+    print(
+        f"[rebot_vr] --cable-test: connector {target_path} at "
+        f"{tuple(np.round(connector_pose, 4))}, grasping at z={start[2]:.4f}",
+        flush=True,
+    )
+
+    # 1. Stand off along the approach axis, jaws open.
+    q, _ = solve(start, back_off=0.10)
+    drive(q, open_grip, 240, "standoff")
+
+    # 2. Bring the jaws around the boot, then close.
+    q, _ = solve(start)
+    drive(q, open_grip, 300, "at-connector")
+    drive(q, closed_grip, 240, "closed")
+    grasped = world_position(connector)
+
+    # 3. Lift.
+    q, _ = solve(start + np.array([0.0, 0.0, 0.10]))
+    drive(q, closed_grip, 360, "lifted")
+    lifted = world_position(connector)
+
+    rise = float(lifted[2] - connector_pose[2])
+    tool = world_position(jacobian.ee_prim)
+    held = float(np.linalg.norm(lifted - tool))
+    print(
+        f"[rebot_vr] --cable-test: connector z {connector_pose[2]:.4f} -> {grasped[2]:.4f} -> {lifted[2]:.4f} "
+        f"(rise {rise * 1000:.1f} mm), tool-to-connector {held * 1000:.1f} mm",
+        flush=True,
+    )
+    if rise < 0.02:
+        raise RuntimeError(
+            f"--cable-test FAILED: the connector rose only {rise * 1000:.1f} mm; the jaws did not hold it"
+        )
+    print(f"[rebot_vr] PASS: cable test (side-approach pinch and lift, {rise * 1000:.1f} mm)", flush=True)
 
 
 def _rail_test_snapshot(stick_x: float) -> VRControllerSnapshot:
@@ -2427,7 +2375,7 @@ def _drive_rail(
     snapshot = _rail_test_snapshot(stick_x)
     for _ in range(steps):
         if not simulation_app.is_running():
-            raise RuntimeError("Isaac Sim stopped during the gantry rail check")
+            raise RuntimeError("Isaac Sim stopped during the bench rail check")
         now = time.monotonic()
         snapshot.last_valid_time = now
         controller.step(snapshot, now)
@@ -2437,7 +2385,7 @@ def _drive_rail(
     return base_position, ee_position
 
 
-def _verify_overhang_rail(
+def _verify_bench_rail(
     controller: CartesianVRController,
     jacobian: PhysXArticulationJacobian,
     world: World,
@@ -2446,7 +2394,7 @@ def _verify_overhang_rail(
     steps: int = 240,
     tolerance_m: float = 0.02,
 ) -> None:
-    """Headless regression check for the inverted gantry mount and its slide.
+    """Headless regression check for the bench mount and its slide.
 
     Everything here is asserted from *measured* physics state rather than from
     the absence of an exception: that the robot composed where the prismatic
@@ -2458,7 +2406,7 @@ def _verify_overhang_rail(
     other_axes = [index for index in range(3) if index != axis]
 
     if controller.rail_dof_index is None:
-        raise RuntimeError("The gantry rail is not bound to an articulation DOF")
+        raise RuntimeError("The bench rail is not bound to an articulation DOF")
 
     base_positions, base_orientations = jacobian.base_prim.get_world_poses()
     start_position = np.asarray(base_positions.numpy()[0], dtype=np.float64)
@@ -2466,15 +2414,19 @@ def _verify_overhang_rail(
     mount_error = float(np.linalg.norm(start_position - np.asarray(rail.mount_position, dtype=np.float64)))
     if mount_error > tolerance_m:
         raise RuntimeError(
-            f"B601 base settled {mount_error:.4f} m from the authored gantry mount "
+            f"B601 base settled {mount_error:.4f} m from the authored bench mount "
             f"{rail.mount_position}: measured {tuple(np.round(start_position, 4))} "
             "(the prismatic joint and the authored transform disagree)"
         )
-    # The mount inverts the robot, so its own +Z must point along world -Z.
+    # The bench mount is upright, so the robot's own +Z must be world +Z. This
+    # is the assertion that makes vr_teleop_math.controller_pose_to_root() a
+    # provable no-op on this branch: with an identity root rotation it re-
+    # expresses the controller in axes it is already in. The gantry needed the
+    # opposite check, and needed that function to work.
     base_up_world = quaternion_to_rotation(start_orientation) @ np.array([0.0, 0.0, 1.0])
-    if base_up_world[2] > -0.99:
+    if base_up_world[2] < 0.99:
         raise RuntimeError(
-            f"B601 is not hanging inverted: base +Z maps to world {tuple(np.round(base_up_world, 4))}"
+            f"B601 is not standing upright: base +Z maps to world {tuple(np.round(base_up_world, 4))}"
         )
 
     forward_base, forward_ee = _drive_rail(controller, jacobian, world, 1.0, steps)
@@ -2514,7 +2466,7 @@ def _verify_overhang_rail(
             f"but the EEF moved {ee_travel:+.4f} m"
         )
     print(
-        f"[rebot_vr] PASS: gantry rail check mount_error={mount_error:.4f} "
+        f"[rebot_vr] PASS: bench rail check mount_error={mount_error:.4f} "
         f"forward={forward_base[axis]:+.4f} reverse={reverse_base[axis]:+.4f} "
         f"limits=[{rail.lower:+.2f}, {rail.upper:+.2f}] "
         f"off_axis_drift={off_axis_drift:.4f} ee_ride_error={abs(ee_travel - carriage_travel):.4f}",
@@ -2522,19 +2474,28 @@ def _verify_overhang_rail(
     )
 
 
-def _verify_inverted_control_frame(
+def _verify_upright_control_frame(
     controller: CartesianVRController,
     jacobian: PhysXArticulationJacobian,
     world: World,
     *,
     steps: int = 120,
 ) -> None:
-    """Raising the controller must raise the EEF, even on an inverted mount.
+    """Raising the controller must raise the EEF, and a held target must not drift.
 
-    The bare stage's own directional regression asserts this in *base* Z, which
-    is unambiguous only while the base is upright. Inverted, base +Z is world
-    -Z, so this has to be checked in world terms -- it is the specific failure
-    ``vr_teleop_math.controller_pose_to_root`` exists to prevent.
+    The direction half is nearly free on this mount -- ``base_link``'s world
+    rotation is identity, so ``controller_pose_to_root`` is an exact no-op and
+    base Z is world Z. It is kept because it is cheap and because it is the
+    assertion that would fire first if the rail joint's origin ever picked up a
+    rotation again.
+
+    The **drift half is the one that earns its keep, and it is mount-agnostic.**
+    It is the regression guard for the IK solver's joint-limit clamp: before
+    that fix the running pose estimate advanced by motion a saturated joint
+    never made, so the arm kept re-solving against a pose it was not in and
+    walked itself into the work surface with the operator touching nothing.
+    Measured 0.0 mm of drift after the fix, ~170 mm of collapse before it. This
+    arm rides joint2/joint3's upper-bound-of-0 caps on any mount.
     """
     synthetic = VRControllerSnapshot(
         raw_position=np.zeros(3, dtype=np.float64),
@@ -2561,16 +2522,11 @@ def _verify_inverted_control_frame(
     world_z_delta = float(jacobian.ee_prim.get_world_poses()[0].numpy()[0][2]) - start_ee_z
     if world_z_delta <= 1e-4:
         raise RuntimeError(
-            "Commanding the controller upward moved the EEF the wrong way on the inverted "
-            f"mount: world_z_delta={world_z_delta:.3e}"
+            "Commanding the controller upward did not move the EEF up: "
+            f"world_z_delta={world_z_delta:.3e}"
         )
 
-    # Hold the SAME target and confirm the arm stays put. This is the
-    # regression guard for the solver's joint-limit clamp: before that fix the
-    # running pose estimate advanced by motion a saturated joint never made, so
-    # the arm kept re-solving against a pose it was not in and walked itself
-    # down onto the countertop with the operator touching nothing. Measured 0.0
-    # mm of drift after the fix, ~170 mm of collapse before it.
+    # Hold the SAME target and confirm the arm stays put -- see the docstring.
     settled = np.asarray(jacobian.ee_prim.get_world_poses()[0].numpy()[0], dtype=np.float64)
     for _ in range(steps * 3):
         if not simulation_app.is_running():
@@ -2589,7 +2545,7 @@ def _verify_inverted_control_frame(
             f"EEF drifted {drift * 1000:.1f} mm while the commanded target was unchanged"
         )
     print(
-        f"[rebot_vr] PASS: inverted control-frame check world_z_delta={world_z_delta:.3e} "
+        f"[rebot_vr] PASS: upright control-frame check world_z_delta={world_z_delta:.3e} "
         f"static_target_drift={drift * 1000:.2f} mm",
         flush=True,
     )
@@ -2606,31 +2562,9 @@ def _full_orientation_enabled() -> bool:
     return bool(ARGS.full_orientation)
 
 
-def _wipe_task_mount_is_reachable(mount_z: float) -> bool:
-    """Can the pad be held flat on the counter from this mount height?
-
-    Measured by sampling the derived URDF: the pad's face can be held horizontal
-    at most 0.7527 m below the mount, and wiping height is COUNTER_TOP_Z plus the
-    pad stack less its preload. See scripts/wipe_reach.py and CLAUDE.md.
-    """
-    from overhang_rail import COUNTER_TOP_Z
-
-    sponge = SpongeConfig()
-    required_drop = COUNTER_TOP_Z + sponge.stack_height - sponge.q_target
-    return (mount_z - required_drop) <= MAX_FACE_DOWN_DROP_M
 
 
 def _validate_args() -> None:
-    if ARGS.wipe_task:
-        if ARGS.bare:
-            raise ValueError("--wipe-task needs the kitchen scene: there is no counter to wipe on --bare")
-        if not _wipe_task_mount_is_reachable(ARGS.rail_mount_height):
-            raise ValueError(
-                f"--wipe-task cannot work at --rail-mount-height {ARGS.rail_mount_height}: the pad's face can "
-                f"be held flat at most {MAX_FACE_DOWN_DROP_M} m below the mount, and this counter needs more "
-                "than that. Pointing the wrist down and reaching down compete for the same joint2/joint3 range. "
-                "Use --rail-mount-height 1.47 (the measured optimum); anything above ~1.785 has no solution."
-            )
     if ARGS.render_every < 1 or ARGS.control_every < 1 or ARGS.refresh_every < 1:
         raise ValueError("--render-every, --control-every, and --refresh-every must be at least 1")
     if ARGS.position_scale <= 0.0 or ARGS.rotation_scale <= 0.0:
@@ -2653,8 +2587,11 @@ def _validate_args() -> None:
         raise ValueError("--no-render cannot be combined with --cloudxr; live XR must render frames")
     if not ARGS.headless and ARGS.no_render:
         raise ValueError("--no-render is only valid for the headless smoke check; live XR must render frames")
-    if ARGS.grasp_test and ARGS.bare:
-        raise ValueError("--grasp-test requires the kitchen scene (remove --bare)")
+    if ARGS.cable_test:
+        if ARGS.bare:
+            raise ValueError("--cable-test requires the bench scene: there is no cable on --bare")
+        if ARGS.no_cable:
+            raise ValueError("--cable-test needs the cable; drop --no-cable")
     if ARGS.keyboard and ARGS.gamepad:
         raise ValueError("--keyboard and --gamepad both drive the same controller; pick one")
     if (ARGS.keyboard or ARGS.gamepad) and ARGS.desktop_lead_limit <= 0.0:
@@ -2684,12 +2621,12 @@ def _validate_args() -> None:
         if ARGS.refresh_every > 1:
             # The root-frame EEF pose and Jacobian are both derived from the
             # base pose read inside jacobian.evaluate(). On a fixed base a stale
-            # read is harmless; on the sliding gantry it is real tracking error
+            # read is harmless; on the sliding rail it is real tracking error
             # for every skipped step.
-            raise ValueError("--refresh-every must be 1 on the gantry: a stale base pose mistracks a moving rail")
-        # Surfaces a bad --rail-* combination now, with the same message the
-        # gantry itself would raise, instead of part-way through opening the scene.
-        OverhangConfig(
+            raise ValueError("--refresh-every must be 1 on the bench: a stale base pose mistracks a moving rail")
+        # Surfaces a bad --rail-* combination now, with the same message the rail
+        # itself would raise, instead of part-way through building the scene.
+        BenchRailConfig(
             mount_z=ARGS.rail_mount_height,
             travel=ARGS.rail_travel,
             max_speed=ARGS.rail_speed,
@@ -2995,301 +2932,10 @@ def _wrap_to_pi(angle: float) -> float:
     return float((angle + np.pi) % (2.0 * np.pi) - np.pi)
 
 
-def _converge_snapshot_to_target(
-    controller: CartesianVRController,
-    world: object,
-    snapshot: VRControllerSnapshot,
-    *,
-    controller_position: np.ndarray,
-    controller_orientation: np.ndarray,
-    max_steps: int,
-    # The arm is position-drive compliant, so it holds a steady-state offset
-    # from the commanded pose under gravity (~1 cm / ~8 deg measured at
-    # countertop height). These tolerances accept that droop; they are well
-    # inside the clearance a ~7 cm object leaves in a 14 cm gripper.
-    position_tolerance: float = 0.02,
-    orientation_tolerance: float = 0.25,
-    settle_steps: int = 5,
-) -> None:
-    """Drive the synthetic snapshot to a controller-frame pose and step
-    physics until the controller's own tracked pose error stays small for
-    several consecutive steps. Mirrors the existing --bare +1cm directional
-    check's synthetic-snapshot idiom rather than inventing a new mechanism.
-    """
-    snapshot.position = np.asarray(controller_position, dtype=np.float64).copy()
-    snapshot.orientation = quat_normalize(np.asarray(controller_orientation, dtype=np.float64))
-    converged_for = 0
-    position_error = orientation_error = float("inf")
-    for step_index in range(max_steps):
-        if not simulation_app.is_running():
-            raise RuntimeError("Isaac Sim stopped during the grasp test")
-        now = time.monotonic()
-        snapshot.last_valid_time = now
-        controller.step(snapshot, now)
-        world.step(render=False)
-        position_error = float(np.linalg.norm(controller.last_position_error))
-        orientation_error = float(np.linalg.norm(controller.last_orientation_error))
-        if ARGS.debug_input and step_index % 25 == 0:
-            print(
-                f"[rebot_vr] grasp test step={step_index} pos_err={position_error:.4f} "
-                f"rot_err={orientation_error:.4f} min_sv={controller.min_singular_value:.3e}",
-                flush=True,
-            )
-        if position_error < position_tolerance and orientation_error < orientation_tolerance:
-            converged_for += 1
-        else:
-            converged_for = 0
-        if converged_for >= settle_steps:
-            return
-    raise RuntimeError(
-        f"Grasp test target did not converge within {max_steps} steps "
-        f"(position_error={position_error:.4f} orientation_error={orientation_error:.4f})"
-    )
 
 
-def _close_gripper_and_settle(
-    controller: CartesianVRController,
-    world: object,
-    robot: Articulation,
-    snapshot: VRControllerSnapshot,
-    *,
-    max_steps: int = 180,
-    settle_steps: int = 5,
-    position_epsilon: float = 1e-4,
-    # The position drive ramps from rest, so the first few steps move the
-    # fingers less than position_epsilon and would otherwise register as
-    # "settled" before the gripper has closed at all.
-    min_steps: int = 30,
-    damped_body: object | None = None,
-) -> None:
-    """Command full trigger squeeze and step until the finger joints settle.
-
-    Settling (rather than reaching the commanded position) is the right
-    stop condition: closing on a real object stalls the fingers against
-    contact well before they reach the commanded closed target.
-
-    ``damped_body`` has its velocity zeroed each step. A weightless object
-    waiting between the open fingers is otherwise pushed clear by the first
-    finger that touches it, long before the second one can trap it; zeroing
-    velocity (rather than forcing its pose, which shoves the fingers open
-    instead) lets contact still seat the object without it drifting away.
-    """
-    snapshot.trigger = 1.0
-    previous = np.asarray(robot.get_dof_positions().numpy()[0, 6:8], dtype=np.float64)
-    settled_for = 0
-    for step_index in range(max_steps):
-        if not simulation_app.is_running():
-            raise RuntimeError("Isaac Sim stopped during the grasp test gripper-close loop")
-        if damped_body is not None:
-            damped_body.set_velocities(
-                linear_velocities=np.zeros((1, 3), dtype=np.float32),
-                angular_velocities=np.zeros((1, 3), dtype=np.float32),
-            )
-        now = time.monotonic()
-        snapshot.last_valid_time = now
-        controller.step(snapshot, now)
-        world.step(render=False)
-        current = np.asarray(robot.get_dof_positions().numpy()[0, 6:8], dtype=np.float64)
-        if float(np.linalg.norm(current - previous)) < position_epsilon:
-            settled_for += 1
-        else:
-            settled_for = 0
-        previous = current
-        if step_index + 1 >= min_steps and settled_for >= settle_steps:
-            print(f"[rebot_vr] grasp test gripper settled at {np.array2string(current, precision=4)}", flush=True)
-            return
-    print(f"[rebot_vr] grasp test gripper close ended at {np.array2string(previous, precision=4)}", flush=True)
 
 
-def _run_grasp_test(controller: CartesianVRController, world: object, robot: Articulation) -> None:
-    """Scripted grasp-and-lift regression check for the bowl and onion.
-
-    Holds the calibrated home EEF orientation throughout and approaches
-    horizontally along the gripper's own fixed reach axis. The fingers are
-    rigidly perpendicular to that axis (measured live: they spread along the
-    EEF's local Y, and the finger midpoint sits GRIPPER_FINGER_OFFSET_M
-    along local -X from gripper_link), so simply placing that midpoint at
-    the object's center makes the fingers straddle it -- no wrist rotation
-    required. Commanding a yaw to match an object's own authored pinch axis
-    was tried first and abandoned: it demanded ~95 degrees of wrist rotation
-    that this arm cannot reach at countertop height, stalling the IK at a
-    stable ~32-degree orientation error.
-
-    All object geometry read here is in WORLD coordinates, but this
-    controller's poses/targets are in B601 ROOT coordinates -- object
-    positions are converted with pose_in_root_frame() before use.
-    """
-    stage = omni.usd.get_context().get_stage()
-    snapshot = VRControllerSnapshot(
-        raw_position=np.zeros(3, dtype=np.float64),
-        raw_orientation_xyzw=np.array([0.0, 0.0, 0.0, 1.0]),
-        position=np.zeros(3, dtype=np.float64),
-        orientation=np.array([1.0, 0.0, 0.0, 0.0]),
-        squeeze=1.0,
-        pose_source="grasp-test",
-    )
-    snapshot.last_valid_time = time.monotonic()
-    # First step engages the clutch and calibrates at this zero reference,
-    # matching the proven --bare "+1cm" precedent -- rebases without a jump.
-    controller.step(snapshot, snapshot.last_valid_time)
-    world.step(render=False)
-    home_rotation = quaternion_to_rotation(controller.current_orientation)
-    reach_axis = home_rotation @ np.array([-1.0, 0.0, 0.0])
-    spread_axis = home_rotation @ np.array([0.0, 1.0, 0.0])
-    home_orientation = controller.current_orientation.copy()
-
-    base_positions, base_orientations = controller.jacobian.base_prim.get_world_poses()
-    base_position_world = np.asarray(base_positions.numpy()[0], dtype=np.float64)
-    base_orientation_world = quat_normalize(np.asarray(base_orientations.numpy()[0], dtype=np.float64))
-    identity_orientation = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
-
-    def to_root(position_world: np.ndarray) -> np.ndarray:
-        position_root, _ = pose_in_root_frame(
-            base_position_world, base_orientation_world, position_world, identity_orientation
-        )
-        return position_root
-
-    def finger_midpoint_root() -> np.ndarray:
-        return controller.current_position + reach_axis * GRIPPER_FINGER_OFFSET_M
-
-    def to_world(position_root: np.ndarray) -> np.ndarray:
-        return base_position_world + quaternion_to_rotation(base_orientation_world) @ position_root
-
-    for object_name, object_path in GRASP_OBJECT_PATHS.items():
-        object_prim = stage.GetPrimAtPath(object_path)
-        if not object_prim or not object_prim.IsValid():
-            raise RuntimeError(
-                f"Grasp test object missing: {object_path} "
-                "(requires network access to the SimReady S3 bucket at scene-open time)"
-            )
-        object_rigid = RigidPrim(GRASP_BODY_PATHS[object_name])
-        object_bbox = bounds_utils.compute_aabb(object_path, include_children=True)
-        extent = np.asarray(object_bbox[3:], dtype=np.float64) - np.asarray(object_bbox[:3], dtype=np.float64)
-        # Present the object's narrowest horizontal axis to the fingers. The
-        # onion is 0.099 m across one way and 0.071 m the other -- only the
-        # latter fits the ~0.10 m usable opening, which is exactly why the
-        # asset's own Grasp_Point pair runs along its narrow axis.
-        narrow_axis_is_y = float(extent[1]) <= float(extent[0])
-        span = float(min(extent[0], extent[1]))
-        yaw_to_narrow = 0.0 if narrow_axis_is_y else np.pi / 2.0
-        rim_grip = span > GRIPPER_USABLE_OPENING_M - 0.01
-        if rim_grip:
-            print(
-                f"[rebot_vr] grasp test {object_name}: narrowest width {span:.3f} m still exceeds the "
-                f"{GRIPPER_USABLE_OPENING_M:.3f} m usable opening -- gripping its rim wall instead",
-                flush=True,
-            )
-
-        # Open the fingers, then place the object where they can close on it.
-        # This deliberately isolates grip-and-hold from the arm's separate
-        # reach limitation (MIN_REACH_RADIUS_M): the props sit closer to the
-        # base than the arm can descend to at countertop height, so driving
-        # the arm to them is a different, unsolved problem. What this check
-        # verifies is the part the gripper fixes are responsible for -- that
-        # a closed gripper actually holds an object against gravity instead
-        # of letting it slide out.
-        snapshot.trigger = 0.0
-        for _ in range(45):
-            now = time.monotonic()
-            snapshot.last_valid_time = now
-            controller.step(snapshot, now)
-            world.step(render=False)
-
-        pose_before = object_rigid.get_world_poses()
-        orientation_world = quat_mul(
-            quat_from_rotvec([0.0, 0.0, yaw_to_narrow]),
-            np.asarray(pose_before[1].numpy()[0], dtype=np.float64),
-        )
-        body_offset = np.asarray(pose_before[0].numpy()[0], dtype=np.float64) - np.array(
-            [
-                (object_bbox[0] + object_bbox[3]) / 2.0,
-                (object_bbox[1] + object_bbox[4]) / 2.0,
-                (object_bbox[2] + object_bbox[5]) / 2.0,
-            ],
-            dtype=np.float64,
-        )
-        target_center_root = finger_midpoint_root()
-        if rim_grip:
-            # Offset so one finger lands inside the bowl and one outside,
-            # straddling the rim wall rather than the whole diameter.
-            target_center_root = target_center_root - spread_axis * (span / 2.0)
-        placement_world = to_world(target_center_root) + body_offset
-        # Float the object while the fingers travel toward it, so it does not
-        # simply fall out of the open gripper before contact. Gravity is
-        # restored before anything is measured, so the grip -- not this
-        # scaffolding -- is what has to hold it.
-        object_rigid.set_enabled_gravities([False])
-        object_rigid.set_world_poses(
-            positions=placement_world.reshape(1, 3), orientations=orientation_world.reshape(1, 4)
-        )
-        object_rigid.set_velocities(
-            linear_velocities=np.zeros((1, 3), dtype=np.float32),
-            angular_velocities=np.zeros((1, 3), dtype=np.float32),
-        )
-        world.step(render=False)
-        position_before = np.asarray(object_rigid.get_world_poses()[0].numpy()[0], dtype=np.float64)
-
-        _close_gripper_and_settle(controller, world, robot, snapshot, damped_body=object_rigid)
-        object_rigid.set_enabled_gravities([True])
-        # Let the object settle into the closed grip under its own weight
-        # before measuring, so a grip that cannot hold it fails here rather
-        # than appearing to succeed.
-        for _ in range(45):
-            now = time.monotonic()
-            snapshot.last_valid_time = now
-            controller.step(snapshot, now)
-            world.step(render=False)
-        grip_position = np.asarray(object_rigid.get_world_poses()[0].numpy()[0], dtype=np.float64)
-        settle_drop = float(position_before[2] - grip_position[2])
-
-        calibration = controller.calibration
-        lift_point = controller.current_position + np.array([0.0, 0.0, 0.10])
-        controller_position = calibration.controller_position + (lift_point - calibration.eef_position)
-        _converge_snapshot_to_target(
-            controller,
-            world,
-            snapshot,
-            controller_position=controller_position,
-            controller_orientation=home_orientation,
-            max_steps=200,
-        )
-        # Hold the lifted pose briefly: a marginal grip slips during the hold
-        # rather than during the lift itself.
-        for _ in range(60):
-            now = time.monotonic()
-            snapshot.last_valid_time = now
-            controller.step(snapshot, now)
-            world.step(render=False)
-
-        position_after = np.asarray(object_rigid.get_world_poses()[0].numpy()[0], dtype=np.float64)
-        lift = float(position_after[2] - grip_position[2])
-        slip = float(np.linalg.norm(position_after - grip_position - np.array([0.0, 0.0, lift])))
-        if settle_drop > 0.03:
-            raise RuntimeError(
-                f"Grasp test failed for {object_name}: fell {settle_drop:.4f} m out of the closed gripper "
-                "before the lift even started -- the grip did not hold it"
-            )
-        if lift < 0.05:
-            raise RuntimeError(
-                f"Grasp test failed for {object_name}: rose only {lift:.4f} m of the commanded 0.10 m "
-                f"(placed at {np.array2string(position_before, precision=3)}) -- the grip slipped"
-            )
-        if slip > 0.05:
-            raise RuntimeError(
-                f"Grasp test failed for {object_name}: slid {slip:.4f} m sideways within the gripper "
-                "(tolerance 0.05 m)"
-            )
-        print(
-            f"[rebot_vr] PASS: grasp test {object_name} held and lifted {lift:.4f} m "
-            f"(lateral slip {slip:.4f} m, mass {float(object_rigid.get_masses().numpy()[0][0]):.3f} kg)",
-            flush=True,
-        )
-
-        snapshot.trigger = 0.0
-        now = time.monotonic()
-        snapshot.last_valid_time = now
-        controller.step(snapshot, now)
-        world.step(render=False)
 
 
 def _run_teleop_loop(
@@ -3645,16 +3291,9 @@ def main() -> None:
 
         if not SimulationManager.switch_physics_engine("physx", verbose=True):
             raise RuntimeError("Could not switch Isaac Sim to PhysX")
-        stage, rail, props = _open_scene(ARGS.scene, bare=ARGS.bare)
-        _configure_position_drives(stage, rail, SpongeConfig() if ARGS.wipe_task else None)
-        if not ARGS.bare:
-            _fix_counter_collision_offsets(stage)
-            _configure_contact_materials(stage, props)
-            if props is not None:
-                _finalize_kitchen_props(stage, props)
-            _log_counter_sink_bbox_overlap(stage)
-            _anchor_fixture_to_world(stage, COUNTER_BODY_PATH, "/CounterWithSink/CounterFixedBaseJoint")
-            _anchor_fixture_to_world(stage, SINK_BODY_PATH, "/CounterWithSink/SinkFixedBaseJoint")
+        stage, rail, table, cable = _open_scene(bare=ARGS.bare)
+        _configure_position_drives(stage, rail)
+        _configure_contact_materials(stage)
         print(f"[rebot_vr] validated B601 root {ROBOT_ROOT}", flush=True)
 
         world = World()
@@ -3750,7 +3389,7 @@ def main() -> None:
             rail_deadzone=ARGS.rail_deadzone,
             target_lead_limit=ARGS.desktop_lead_limit if ARGS.keyboard else None,
         )
-        scene_label = "bare B601" if ARGS.bare else "kitchen"
+        scene_label = "bare B601" if ARGS.bare else "bench"
         orientation_label = "full roll+pitch+yaw" if _full_orientation_enabled() else "yaw-only"
         print(
             f"[rebot_vr] PHYSX {scene_label} scene ready; "
@@ -3831,12 +3470,11 @@ def main() -> None:
                     f" base_position_delta={base_position_delta:.3e}"
                 )
             if not ARGS.bare:
-                _verify_fixture_stability(world)
-                if props is not None:
-                    _verify_props_at_rest(stage, world, props)
+                if cable is not None:
+                    _verify_cable_at_rest(world, table, cable)
                 if rail is not None:
-                    _verify_overhang_rail(controller, jacobian, world, rail)
-                    _verify_inverted_control_frame(controller, jacobian, world)
+                    _verify_bench_rail(controller, jacobian, world, rail)
+                    _verify_upright_control_frame(controller, jacobian, world)
             print(
                 "[rebot_vr] PASS: headless scene/PhysX-Jacobian/IK check complete; "
                 f"fixed_hold_target_delta={hold_target_delta:.3e} "
@@ -3848,9 +3486,8 @@ def main() -> None:
                 if not ARGS.bare:
                     raise RuntimeError("--wrist-test requires --bare")
                 _run_wrist_test(controller, jacobian, world)
-            if ARGS.grasp_test:
-                _run_grasp_test(controller, world, robot)
-                print("[rebot_vr] PASS: grasp test (bowl + onion)", flush=True)
+            if ARGS.cable_test:
+                _run_cable_test(controller, jacobian, world, robot, table, cable)
             return
 
         if ARGS.keyboard:

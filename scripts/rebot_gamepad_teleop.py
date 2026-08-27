@@ -1,4 +1,4 @@
-"""Gamepad Cartesian teleoperation for the reBot B601 kitchen scene.
+"""Gamepad Cartesian teleoperation for the reBot B601, on a robot-only stage.
 
 The controller maps a standard USB/Xbox-style gamepad to a small Cartesian
 twist and solves each incremental command with damped-least-squares Jacobian
@@ -34,8 +34,7 @@ import numpy as np
 from isaacsim import SimulationApp
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_SCENE = REPO_ROOT / "assets" / "kitchen_scene.usd"
-ROBOT_ROOT = "/CounterWithSink/reBot_B601_DM"
+ROBOT_ROOT = "/World/reBot_B601_DM"
 ARTICULATION_ROOT = f"{ROBOT_ROOT}/Geometry/base_link"
 EE_PATH = f"{ARTICULATION_ROOT}/link1/link2/link3/link4/link5/link6/gripper_link"
 ARM_DOFS = [f"joint{i}" for i in range(1, 7)]
@@ -60,7 +59,6 @@ POSITION_DRIVE_GAINS = {
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scene", type=Path, default=DEFAULT_SCENE)
     parser.add_argument("--headless", action="store_true", help="Run without a local window/controller.")
     parser.add_argument("--no-render", action="store_true", help="Do not render while checking IK.")
     parser.add_argument(
@@ -115,7 +113,7 @@ ARGS = _parse_args()
 simulation_app = SimulationApp(
     {
         "headless": ARGS.headless,
-        # The kitchen asset is large enough that RTX lighting is not
+        # A full RTX path is not
         # interactive on this GPU. MinimalRendering keeps the scene visible
         # while avoiding the expensive lighting/material passes.
         "renderer": "MinimalRendering",
@@ -416,30 +414,63 @@ class CartesianGamepadController:
         return arm_target, error
 
 
-def _open_scene(scene_path: Path) -> object:
-    if not scene_path.is_file():
-        raise FileNotFoundError(f"Kitchen scene does not exist: {scene_path}")
+def _open_scene() -> object:
+    """Build a minimal robot-only stage.
+
+    This path used to open the authored kitchen scene and pull the B601 out of
+    it. That scene is gone on this branch, and this script never needed it: its
+    whole job is Cartesian gamepad teleoperation of the arm, which the bench
+    table, rail and cable contribute nothing to. Building the stage here also
+    means it no longer inherits the authored scene's RenderProduct, which used
+    to override the requested renderer.
+
+    Deliberately *not* the bench scene. Keeping this path robot-only is what
+    makes it a clean A/B against `rebot_vr_teleop.py` -- including the Newton
+    backend, which the bench path has no code for at all.
+    """
+    from isaacsim.core.utils.stage import add_reference_to_stage
+    from pxr import Gf, Sdf, UsdLux, UsdPhysics
+
     context = omni.usd.get_context()
-    print(f"[rebot_gamepad] opening authored scene: {scene_path}", flush=True)
-    if not context.open_stage(str(scene_path)):
-        raise RuntimeError(f"Isaac Sim could not open kitchen scene: {scene_path}")
-    for _ in range(8):
+    print("[rebot_gamepad] creating robot-only stage", flush=True)
+    if not context.new_stage():
+        raise RuntimeError("Isaac Sim could not create the robot-only stage")
+    for _ in range(4):
         if not simulation_app.is_running():
-            raise RuntimeError("Isaac Sim stopped while loading the kitchen scene")
+            raise RuntimeError("Isaac Sim stopped while creating the stage")
         simulation_app.update()
     stage = context.get_stage()
-    if stage is None or not stage.GetPrimAtPath(ROBOT_ROOT).IsValid():
-        raise RuntimeError(f"Authored B601 root is missing from {scene_path}: {ROBOT_ROOT}")
+    if stage is None:
+        raise RuntimeError("Stage is unavailable after creation")
+
+    physics_scene = UsdPhysics.Scene.Define(stage, Sdf.Path("/World/PhysicsScene"))
+    physics_scene.CreateGravityDirectionAttr().Set(Gf.Vec3f(0.0, 0.0, -1.0))
+    physics_scene.CreateGravityMagnitudeAttr().Set(9.81)
+    dome = UsdLux.DomeLight.Define(stage, Sdf.Path("/World/GamepadLight"))
+    dome.CreateIntensityAttr().Set(450.0)
+
+    add_reference_to_stage(usd_path=str(ensure_robot_asset()), prim_path=ROBOT_ROOT)
+    # The upstream asset is a floating articulation: without a world joint the
+    # whole robot falls while its arm joints correctly hold position, which
+    # reads as controller drift rather than as a missing anchor.
+    fixed_base = UsdPhysics.FixedJoint.Define(stage, Sdf.Path("/World/B601FixedBaseJoint"))
+    fixed_base.CreateBody1Rel().SetTargets([Sdf.Path(ARTICULATION_ROOT)])
+    for _ in range(6):
+        simulation_app.update()
+    if not stage.GetPrimAtPath(ROBOT_ROOT).IsValid():
+        raise RuntimeError(f"B601 asset did not compose at {ROBOT_ROOT}")
     return stage
 
 
 def _configure_fast_viewport() -> None:
     """Reapply interactive render settings after the USD stage is opened.
 
-    The authored kitchen asset contains a RenderProduct prim selecting
-    RealTimePathTracing at 1280x720. That authored value overrides
-    SimulationApp's startup renderer, so change the actual USD render product
-    as well as the Kit settings.
+    The authored kitchen scene this path used to open carried a RenderProduct
+    prim selecting RealTimePathTracing at 1280x720, and that authored value
+    overrode SimulationApp's startup renderer. The stage is built here now, so
+    there is nothing to override -- the render-product lookup below is kept and
+    made tolerant of absence rather than deleted, because it costs nothing and
+    any scene referenced in later will bring its own back.
     """
     settings = carb.settings.get_settings()
     settings.set("/rtx/rendermode", "MinimalRendering")
@@ -461,7 +492,7 @@ def _configure_fast_viewport() -> None:
 
 
 def _configure_newton_contacts(max_contacts: int = 1024) -> None:
-    """Raise Newton's MuJoCo contact buffer for the dense kitchen scene."""
+    """Raise Newton's MuJoCo contact buffer above its default."""
     import isaacsim.physics.newton as newton
 
     newton_stage = newton.acquire_stage()
@@ -498,9 +529,7 @@ def main() -> None:
             raise ValueError("--refresh-every must be non-negative (0 selects the backend default)")
         if not 0.0 <= ARGS.deadzone < 1.0:
             raise ValueError("--deadzone must be in [0, 1)")
-        # Materialize the embedded Seeed payload before opening kitchen_scene.usd
-        # on a clean checkout; no second robot reference is added.
-        ensure_robot_asset()
+
         from isaacsim.core.simulation_manager import SimulationManager
 
         if ARGS.physics_engine == "newton":
@@ -508,7 +537,7 @@ def main() -> None:
                 raise RuntimeError("Could not enable Isaac Sim Newton physics")
         elif not SimulationManager.switch_physics_engine("physx", verbose=True):
             raise RuntimeError("Could not switch Isaac Sim to PhysX")
-        stage = _open_scene(ARGS.scene)
+        stage = _open_scene()
         _configure_fast_viewport()
         if ARGS.physics_engine == "newton":
             _configure_newton_contacts()
@@ -537,7 +566,7 @@ def main() -> None:
             deadzone=ARGS.deadzone,
         )
         print(
-            f"[rebot_gamepad] {ARGS.physics_engine.upper()} kitchen scene ready; "
+            f"[rebot_gamepad] {ARGS.physics_engine.upper()} robot-only scene ready; "
             "reBotArm LOCAL-frame DLS IK active",
             flush=True,
         )

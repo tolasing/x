@@ -77,30 +77,6 @@ services:
     stdin_open: true
     tty: true
 
-  # Adds cuRobo (pinned commit) on top of x-base. This is the
-  # profile used for IK / motion-gen and waypoint teach/playback.
-  x-curobo:
-    profiles: [ "curobo" ]
-    env_file:
-      - .env.base
-      - .env.curobo
-    build:
-      context: ../
-      dockerfile: docker/Dockerfile.curobo
-      args:
-        - DOCKER_NAME_SUFFIX=${DOCKER_NAME_SUFFIX-}
-        - CUROBO_COMMIT_ARG=${CUROBO_COMMIT}
-    image: x-curobo${DOCKER_NAME_SUFFIX-}
-    container_name: x-curobo${DOCKER_NAME_SUFFIX-}
-    environment: *default-x-environment
-    volumes: *default-x-volumes
-    network_mode: host
-    privileged: true
-    deploy: *default-x-deploy
-    entrypoint: bash
-    stdin_open: true
-    tty: true
-
   # Adds Isaac Lab (pinned 3.0.0 release) on top of x-base. Wanted for the
   # imitation-learning / demonstration-recording pipeline, and now required
   # for --gamepad too (isaaclab.devices.Se3Gamepad + DifferentialIKController).
