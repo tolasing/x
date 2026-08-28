@@ -387,6 +387,20 @@ its authored length, and nothing trips `FALL_Z`.
   math in `arctos_teleop_math.py`, both with Isaac imports function-local. Covered
   by `tests/test_arctos_robot.py`, `tests/test_arctos_scene.py`,
   `tests/test_arctos_teleop_math.py` and `tests/test_arctos_gamepad.py`.
+- `scripts/stl_normals.py` — `crease_normals()` and `author_face_normals()`, shared
+  by every arm whose meshes come from an STL export. Lifted out of `arctos_robot`
+  when the PAROL6 needed the identical fix on identically-produced meshes; that
+  module re-exports both names so existing imports keep working.
+- `scripts/parol6_asset.py`, `scripts/parol6_robot.py`, `scripts/parol6_probe.py`,
+  `scripts/parol6_scene.py`, `scripts/parol6_sim_check.py`,
+  `scripts/parol6_teleop_math.py`, `scripts/parol6_gamepad.py`,
+  `scripts/parol6_teleop.py` — the PAROL6 work cell (branch `parol6` only), the same
+  six stages as the Arctos and structurally parallel so the two read side by side.
+  No rail, no cable and **no gripper**. Independent of both the B601 bench stack and
+  the Arctos modules in both directions — the only shared code is `arm_ik`,
+  `bench_scene` (the table), `bench_floor`, `bench_reach.SINGULARITY_FLOOR` and
+  `stl_normals`. Covered by `tests/test_parol6_robot.py`, `tests/test_parol6_scene.py`,
+  `tests/test_parol6_teleop_math.py` and `tests/test_parol6_gamepad.py`.
 
 ## Conventions
 
@@ -1014,6 +1028,336 @@ Also unmeasured, and cheap to forget: this is a **3D-printed arm with stepper
 drives**. The 2 kg payload and the drive stiffness that holds the home pose to
 0.0019 rad in sim say nothing about backlash, belt compliance or print-layer flex
 on real hardware -- none of which exists in the URDF at all.
+
+## PAROL6 evaluation (branch `parol6`)
+
+The Arctos verdict held, but its **movement looks slow in real-hardware video**, so
+this branch evaluates the arm the Arctos is most often compared against. Two things
+have to be separated before any of it means anything:
+
+- **In our sim the slowness was ours.** `ArctosUrdfConfig.max_velocity = 1.0` rad/s
+  is a number this project invented; upstream Arctos publishes none. This file
+  already records that assumption "faking three different bugs".
+- **On real hardware it is probably the motion planning, not the drives** -- the
+  Hackaday teardown's reading, and not something a URDF can settle.
+
+The PAROL6 helps on the half that is measurable: it ships **`velocity="3"` rad/s**
+in its own URDF, corroborated by the vendor's max-speed video (J2/J3 ~25 RPM,
+J4/J5 ~50 RPM). Three times the Arctos figure, and **upstream's number rather than
+ours** -- which is the theme of this whole branch.
+
+### The servo-only question, answered by torque
+
+The brief was "servo only, 1 kg payload". **That combination does not exist in the
+cheap open-source tier, and the reason is torque rather than availability.** Holding
+1 kg at 0.4-0.5 m costs ~4-5 N m for the payload alone; with the arm's own moment
+the shoulder needs ~10 N m continuous. The Feetech STS3215 behind the entire
+SO-ARM/LeRobot family is **2.94 N m stall**, perhaps a third of that continuous.
+Arms that genuinely deliver ~10 N m use Dynamixel XM/XH540-class servos, which puts
+you at an Interbotix ViperX 300 (750 g working payload) at roughly **$5.5k -- more
+than the B601 this whole line of work exists to undercut**. AM-ARM200 claims 1 kg on
+STS3215s at 520 mm and publishes no URDF; the claim is ~3x past servo stall.
+
+So: **stepper-driven, and PAROL6.** Vendor figures 400 mm reach, 1 kg near the base
+falling to 0.5 kg across the workspace, 5.5 kg, 0.1 mm repeatability.
+
+### Upstream's description is in far better shape than the Arctos's
+
+Worth saying first, because the Arctos experience does not transfer. `parol6.urdf`
+is a single valid XML document, 513 lines, each of its 8 links and 7 joints defined
+exactly once, real inertia tensors on every link, and **published position limits**.
+The Arctos branch's largest caveat -- "the joint limits are guesses, and every
+number rests on them" -- does not apply.
+
+Taken from `Source-Robotics/PAROL6-ROS2-MOVEIT` (**MIT**), deliberately not the same
+project's `PAROL6-Desktop-robot-arm` (GPLv3), which publishes the same description
+under a heavier licence.
+
+Six repairs, all in `scripts/parol6_robot.py`:
+
+1. **`L6` is `type="continuous"`** -- one joint rather than the Arctos's six, and
+   upstream even authors a `<limit>` on it that a continuous joint makes Pinocchio
+   ignore. Converting to bounded `revolute` is what makes `nq == nv`.
+2. **The joints and links share names** (`L1..L6` for both). This repo's first
+   convention is resolve-by-name, which that collision makes ambiguous at every call
+   site. Renamed to `joint1..joint6`.
+3. **`effort="300"` on all six joints** is a placeholder -- 300 N m out of a NEMA17
+   is off by two orders of magnitude. Replaced with a figure **derived** from the
+   vendor's published reduction ratios (6.4, 20, 18.095, 4, 4, 10), giving 2.56,
+   8.00, 7.24, 1.60, 1.60, 4.00 N m. The *shape* is published fact; only the motor
+   torque and efficiency behind the scale are assumed. **First time on this project
+   an effort figure is derived rather than guessed.**
+4. **The masses are ~1.7x too light** -- 3.1697 kg against a vendor 5.5 -- the
+   opposite sign to the Arctos's 3.9x-too-heavy. One uniform scale on mass and
+   inertia. **This correction is weaker than the Arctos's and must not be quoted as
+   equivalent:** there the error was a single wrong density, so one scale was
+   *exactly* right; here the missing 2.33 kg is almost certainly six unmodelled
+   steppers, which are lumped at the joints rather than spread through the geometry.
+   Right total, somewhat wrong distribution.
+5. **A `world` link and fixed `base_joint` above `base_link`**, stripped so
+   `base_link` is the root and `fix_base=True` does the pinning.
+6. **All seven materials are `<material name="">`** with rgba inline -- so the
+   Arctos's black-and-transparent trap does *not* repeat, but an empty name seven
+   times over is not a material key. Hoisted to named definitions.
+
+The STL meshes carry **no shading normals**, exactly as the Arctos's do. That fix
+was lifted out to `scripts/stl_normals.py` and is now shared by both arms unchanged.
+
+### Upstream publishes its limits twice, and the two disagree
+
+| joint | URDF (rad) | URDF width | docs width | note |
+|---|---|---|---|---|
+| L1 | -1.7 .. 1.7 | 194.8 deg | 246.1 deg | docs wider |
+| L2 | -0.98 .. 1.0 | 113.5 deg | 141.6 deg | docs quoted about -90 deg |
+| L3 | -2.0 .. 1.3 | 189.1 deg | 395.7 deg | docs quoted about +180 deg |
+| L4 | -2.0 .. 2.0 | 229.2 deg | 210.9 deg | URDF wider |
+| L5 | -2.1 .. 2.1 | 240.6 deg | 180.0 deg | URDF wider |
+| L6 | -3.1 .. 3.1 | 355.2 deg | 360.0 deg | agree |
+
+The docs quote J2/J3/J6 about non-zero standby poses, so the zero offset between the
+conventions is unknown and the widths cannot be intersected. **The URDF's are taken**
+-- self-consistent with the kinematics actually solved -- transcribed into
+`UPSTREAM_JOINT_LIMITS_RAD`, and the build asserts the file still matches so an
+upstream change is loud. This is the one thing left to confirm against hardware, and
+it is a far smaller caveat than the Arctos's.
+
+### The reach envelope, and the thing that decides the cell
+
+Sampled over 400k configurations of the derived URDF, relative to `base_link`:
+
+| quantity | PAROL6 | Arctos | B601 |
+|---|---|---|---|
+| max radial reach | **0.3565 m** | 0.5839 m | -- |
+| max height above mount | +0.4721 m | +0.8520 m | -- |
+| reach **below** its own mounting plane | **+0.0261 m** | -0.1403 m | -0.363 m |
+
+Two things follow, and the second is the important one.
+
+The 0.3565 m is to the **bare flange**: the vendor's 0.400 m is quoted with the
+standard gripper fitted and there is no gripper here, so the two are consistent.
+
+**The flange never reaches down to its own base plane, let alone below it.** For a
+flat-bolted arm that is harmless in the way that matters -- nothing it works on is
+below the surface it stands on -- but the work surface becomes a hard floor with a
+dead band above it, and it rules the arm out of the B601's rail-carriage geometry
+outright.
+
+Both grasps are available at bench height (alignment 1.000 top-down and level), as
+on the Arctos and unlike the B601.
+
+### The working area is a half-annulus, and that is `joint1`
+
+`joint1` stops at **+-1.7 rad (97.4 deg)**, so the arm cannot turn to face anything
+behind itself. The zero pose points along world +X and the joint angle *is* the
+azimuth exactly (measured: `joint1 = -1.70` puts the flange at azimuth -97.40 deg).
+Grasps stop solving a little inside that, at about **+-80 deg**:
+
+    azimuth  -180 -160 -140 -120 -100  -80  -60  -40  -20   +0  +20 ... +80 +100 ...
+    solves      .    .    .    .    .    Y    Y    Y    Y    Y    Y  ...   Y    .
+
+So `parol6_scene.in_work_zone()` applies **four** tests -- box, inner radius, outer
+radius and **azimuth**. The Arctos's version already warns that a bounding box is
+not the reachable set because the set is an annulus; here a box-plus-radius test is
+*also* wrong, and by more, because it hands out the entire half of the annulus
+behind the arm.
+
+### A ported sweep reported 0 of 84 cells, and the arm was innocent
+
+`arctos_probe.work_band_sweep()` passes a single `yaw` to both the cell's **position
+azimuth** and its **tool roll**. Harmless on that arm. Ported straight across, it
+reported **0 of 84 top-down cells solved** at every height and radius -- while the
+free-space alignment survey said the approach axis reaches 1.000 down at every one
+of them. Both were right:
+
+    azimuth   0 deg: of 24 rolls tried, the only one that fails is   0 deg
+    azimuth  45 deg: of 24 rolls tried, the only one that fails is  45 deg
+    azimuth  90 deg: of 24 rolls tried, the only one that fails is  90 deg
+
+The single degenerate roll at each cell is **exactly the roll that equals the
+azimuth**, where the reference axis lies along the radial direction and the base yaw
+and the flange roll line up. Coupling the two demanded precisely that roll, 84 times
+out of 84. Decoupled, both grasps solve 100% inside the envelope.
+
+For a bare flange the roll about the approach axis has no physical meaning at all,
+so `GRASP_ROLLS` is a fixed fan over the circle, deliberately *not* offset to dodge
+the degenerate roll. Report a sweep's orientation fan and its position fan
+separately; one angle driving both is a coupling waiting to be mistaken for a
+kinematic limit.
+
+### The clearance ladder reverses the Arctos's answer
+
+Commanding the tool to a ladder of heights over the table and reading where it stops
+tracking, in the composed scene:
+
+| commanded above surface | top-down measured | level measured |
+|---|---|---|
+| 0.200 … 0.080 | tracks, -0.3 mm | tracks, -0.3 mm |
+| 0.060 | **stalls at 0.0757** | tracks, -0.3 mm |
+| 0.050 | stalls at 0.0765 | tracks, -0.2 mm |
+| 0.040 | stalls at 0.0775 | tracks, -0.1 mm |
+| 0.030 | stalls at 0.0783 | +2.5 mm |
+| 0.020 | no IK solution | no IK solution |
+
+So `TOPDOWN_FLOOR_M = 0.080` and `LEVEL_FLOOR_M = 0.040`. **Level reaches lower than
+top-down here, the reverse of the Arctos**, where level was the *higher* floor
+(0.200 m) because a horizontal approach drove that arm's elbow through the table.
+That does not happen on this arm. `orientation_floor()` therefore interpolates the
+other way, and porting the Arctos's constants would have banned exactly the poses
+this arm is best at.
+
+Note also that free-space IK puts the top-down floor at 0.030 m where PhysX puts it
+at 0.080. Solving a pose and reaching it remain different claims.
+
+### The mount is measured, and what it cannot do is the headline
+
+| mount x | reachable x (h=0.10) | reachable y | cells solved |
+|---|---|---|---|
+| -0.20 | -0.23 .. +0.07 | -0.31..+0.29 | 42/525 |
+| -0.15 | -0.17 .. +0.13 | -0.31..+0.29 | 44/524 |
+| **-0.10** | **-0.11 .. +0.19** | -0.31..+0.29 | **45/524** |
+| -0.05 | -0.05 .. +0.25 | -0.31..+0.29 | 45/524 |
+| 0.00 | +0.01 .. +0.31 | -0.31..+0.29 | 44/524 |
+| +0.05 | +0.07 .. +0.37 | -0.31..+0.29 | 42/525 |
+
+**Read the first column, not the last.** The reachable x-span is ~0.30 m wide at
+every mount and simply slides with it: the arm reaches from about its own axis to
+0.30 m in front and essentially nothing behind, because behind is past `joint1`.
+`-0.10` is shipped because it centres the half-annulus on the table's depth.
+
+**No mount covers the packing table's 0.762 m depth.** The Arctos does; this arm
+reaches 0.3565 m and covers ~0.30 m of the depth wherever it is bolted. So
+`Parol6MountConfig` deliberately does **not** carry the Arctos's `reach_margin_x >= 0`
+assertion, which would reject every mount and read as a configuration error rather
+than the measurement it is. It asserts the working area lands on the table instead,
+and reports the shortfall.
+
+### It imports, it drives, and it reaches its work zone to 0.7 mm
+
+`scripts/parol6_sim_check.py --scene --headless --no-render`, all read off the live
+articulation:
+
+- 6 DOFs, `joint1..joint6`, all resolved by name -- which doubles as the read-back
+  that the **joint rename reached PhysX**;
+- the repaired joint limits reached PhysX, all six matching the derived URDF;
+- the mass correction reached PhysX: link masses sum to **5.5000 kg**, not 3.17;
+- base drift **0.000000 m**, worst arm-joint sag **0.0015 rad** holding home;
+- drives track a commanded pose to **0.0008 rad**;
+- **5 of 5 work-zone points reached, worst 0.7 mm** (the Arctos's was 3.0 mm).
+
+### Teleoperation
+
+Same control law as the B601's `--gamepad` and the Arctos's. Four things differ, and
+two of them were measured rather than assumed:
+
+**The heading sign was re-derived and came out the same.** The Arctos negates its
+`normal` branch because its two candidates point in opposite directions -- a property
+of one arm's measured axes, not a rule. Measured here (approach = local -Z, spread
++X, normal -Y), the raw branches sit at dot **-1.000** at every roll, so the negation
+is needed here too. With it, the top-down and level headings agree at dot **+1.000**
+at every roll, and `--home-yaw` defaults to **-90 deg** where stick-forward is world
++X. Same conclusions as the Arctos, reached independently.
+
+**The height floor runs the other way**, per the clearance ladder above.
+
+**There is no gripper**, so the jaw actuation has no analogue and is absent rather
+than stubbed. The gripper channel is read and reported, and drives nothing.
+
+**The home radius is 0.18 m, not the Arctos's 0.25.** Not cosmetic: the working
+annulus is 0.10-0.31 m against a 0.3565 m reach, so homing at 0.25 leaves 0.106 m in
+front, and the scripted test's own +X phase commands 0.1125 m -- landing at radius
+0.3625, past the envelope. Measured consequence: a joint saturated on that phase and
+**stayed** saturated, the arm could not descend afterwards, and the failure surfaced
+three phases later as "the tool floor never engaged". Size a home pose against the
+envelope it lives in.
+
+What `--scripted-test` measures:
+
+| quantity | measured |
+|---|---|
+| home pose | tool 0.2 mm, joint 0.0011 rad, solver FK 0.01 mm, `min_sv` 0.114 |
+| +X tracked fraction at 0.15 m/s | **0.94** |
+| idle droop after release | 0.1-0.9 mm, of which **0.00 mm** in the settled second half |
+| worst `min_sv`, ordinary driving | **3.97e-02** |
+| worst `min_sv`, deliberate over-drive | **3.58e-02** |
+| responsiveness after the over-drive | **167 mm, 0.74 of commanded** |
+| solver-frame residual against the PhysX tool pose | **0.0 mm**, every phase |
+| floor engagement | engages and holds at 68.9 mm of descent |
+
+**Both `min_sv` figures stay an order of magnitude above `SINGULARITY_FLOOR`, which
+the Arctos's do not** (1.7e-03 ordinary, 4.8e-06 over-driven). Do not read that as
+this controller being safer -- it is the same controller on a shorter arm. The
+working annulus is only 0.21 m deep, so the leash and the target re-base retire an
+over-drive long before the elbow can straighten. **The envelope defends the
+conditioning.** `min_sv` is still reported and not gated, because the *policy* is
+what is being kept: a square chain can be driven into a singularity.
+
+The schedule's last phase is this arm's own failure mode and has no Arctos
+equivalent: a sustained sideways push walks it into **`joint1`'s limit**, which on a
+square arm is a lost DOF that imitates a singularity while `min_sv` stays healthy
+(measured: `sat=1` at `min_sv` 3.9e-02). That is what `last_saturated_joints` exists
+to tell apart, and it is the common case here rather than an edge case.
+
+### `simulation_app.close()` discards the exit code, not just exceptions
+
+`CLAUDE.md` already records that `simulation_app.close()` turns a raised exception
+into exit 0. **It is broader than that: it does the same to an ordinary non-zero
+return.** Measured three ways on `parol6_sim_check.py`:
+
+    raise SystemExit(1) after close()  -> process exits 0
+    os._exit(1)         after close()  -> process exits 0
+    os._exit(1)         before close() -> process exits 1
+
+`close()` does not return -- Kit tears the process down from inside it and sets the
+status itself -- so anything after it is dead code. A run printing
+`FAIL: ... 1 check(s) failed` still exited **0**, which means neither this check nor
+**`arctos_sim_check.py`, which AGENTS.md lists as canonical**, could gate anything
+reading an exit status. Both now flush and `os._exit(code)` *before* close, and both
+catch `BaseException` so an exception cannot leave the code unset.
+
+This is not a footnote: it cost a debugging cycle on this branch directly. The first
+`parol6_teleop.py --scripted-test` run failed with an `AttributeError` on line 810
+and reported **exit 0 with no traceback at all**, which reads exactly like "the app
+started and stopped".
+
+### What is still assumed, and what is not done
+
+- **The joint limits**, though far less so than the Arctos's -- upstream publishes
+  two disagreeing sets and this branch takes the URDF's.
+- **The motor holding torque (0.50 N m) and drivetrain efficiency (0.80)** behind the
+  effort table. The reduction ratios they scale are published; only the scale is a
+  guess.
+- **The payload claim is UNVERIFIED.** `--payload` is written and **does not work**:
+  the payload cube is spawned at the world origin and fixed-jointed to a flange
+  1.1 m away, which yanks the arm, and 0.5 kg and 1.0 kg return identical numbers.
+  The vendor's "1 kg near base, 0.5 kg across the workspace" is therefore quoted, not
+  measured, and the derived effort table's most interesting prediction is untested.
+- **There is no gripper.** The SSG-48 (Apache-2.0, `gripper` + prismatic `jaw1`/`jaw2`
+  at +-0.024 m + a `tcp` frame link) is ready to graft onto `L6`. Grafting it
+  re-derives the flange clearance and the TCP offset; the seam is
+  `flange_frame()` and `tcp_offset_vector()`, and both have tests that will fail
+  loudly rather than drift.
+- Same as the Arctos: **a 3D-printed arm with stepper drives**. Nothing in the URDF
+  models backlash, belt compliance or print-layer flex.
+
+### Is it a kitchen arm? No, and the numbers say why
+
+Asked directly, against plates and mugs. The usable top-down volume is radius
+0.10-0.31 m, azimuth +-80 deg, height 0.03-0.41 m -- and the low end of that height
+exists only in the 0.16-0.24 m radius band (at 0.28 m the floor is 0.06, at 0.35 m
+it is 0.16). Concretely:
+
+- a dinner plate is 260-280 mm across; the entire **radial** working band is 210 mm;
+- a kitchen counter is 600-650 mm deep and this covers ~300 mm in front of itself,
+  so no sink, no splashback, no wall shelf;
+- +-80 deg means one arc in front, with no pivot to a drying rack beside it;
+- the SSG-48's 48 mm stroke cannot grip an 80-95 mm mug body -- handle or plate rim
+  only;
+- 0.5 kg across the workspace against a 400-700 g plate or a 550-700 g full mug;
+- wiping needs force control, and this is position control with no force sensing.
+
+It is a **desktop** arm, which is what its own documentation calls it. A counter
+needs the gantry-plus-rail approach the kitchen build used, or an arm in the
+0.8-1.0 m class.
 
 ## Known unfinished
 

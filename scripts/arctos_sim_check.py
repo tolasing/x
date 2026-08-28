@@ -20,7 +20,9 @@ live articulation rather than trusted.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -490,6 +492,31 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         code = main()
-    finally:
-        simulation_app.close()
-    raise SystemExit(code)
+    except BaseException:
+        traceback.print_exc()
+        code = 1
+    # Flush, then exit **without** calling ``simulation_app.close()``, and both
+    # halves of that are load-bearing. Measured on this script:
+    #
+    #   raise SystemExit(1) after close()  -> process exits 0
+    #   os._exit(1)         after close()  -> process exits 0
+    #   os._exit(1)         before close() -> process exits 1
+    #
+    # ``simulation_app.close()`` does not return: Kit tears the process down from
+    # inside it and sets the status itself, so anything after it is dead code and
+    # the check's own verdict was being discarded. A run printing
+    # "FAIL: ... 1 check(s) failed" still exited 0, which means this script could
+    # not gate anything that reads an exit status -- and ``arctos_sim_check.py``,
+    # which AGENTS.md lists as canonical, had the same bug.
+    #
+    # ``CLAUDE.md`` records the neighbouring trap, that ``simulation_app.close()``
+    # turns a *raised exception* into exit 0. It is broader than that: it does the
+    # same to an ordinary non-zero return. Hence also the explicit ``except``
+    # above, so an exception cannot leave ``code`` unset.
+    #
+    # The flush is the other half, and CLAUDE.md records why: closing the app can
+    # drop buffered stdout, which once swallowed every PASS line of a completed
+    # run. ``os._exit`` skips atexit handlers too, so nothing else will flush.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)

@@ -278,6 +278,68 @@ The control law lives in `scripts/arctos_gamepad.py` and its math in
 `scripts/arctos_teleop.py` builds a `SimulationApp` at import and is unimportable
 by pytest — keep anything worth testing out of it.
 
+## PAROL6 work cell (branch `parol6` only)
+
+The Source Robotics PAROL6, evaluated after the Arctos because the Arctos looks slow
+on real hardware. Same cell shape: bolted flat to the work surface, **no rail, no
+cable, and no gripper** — upstream's description ends at the `L6` flange. Separate
+from everything above and from the Arctos in both directions; the only shared code
+is `arm_ik`, `bench_scene`, `bench_floor`, `bench_reach.SINGULARITY_FLOOR` and
+`stl_normals`.
+
+```bash
+cd /workspace/x
+/isaac-sim/python.sh scripts/parol6_asset.py            # fetch the pinned upstream (~9 MB)
+/isaac-sim/python.sh scripts/parol6_robot.py            # repair the URDF, print what changed
+/isaac-sim/python.sh scripts/parol6_probe.py            # kinematics, no Isaac Sim
+/isaac-sim/python.sh scripts/parol6_probe.py --footprint    # work-surface coverage by mount
+/isaac-sim/python.sh scripts/parol6_sim_check.py --headless --no-render           # bare robot
+/isaac-sim/python.sh scripts/parol6_sim_check.py --scene --headless --no-render   # full cell
+/isaac-sim/python.sh scripts/parol6_sim_check.py --scene --clearance-sweep --headless --no-render
+/isaac-sim/python.sh scripts/parol6_teleop.py --scripted-test --headless --no-render
+/isaac-sim/python.sh -m pytest -q tests/test_parol6_robot.py tests/test_parol6_scene.py \
+    tests/test_parol6_teleop_math.py tests/test_parol6_gamepad.py
+```
+
+`parol6_probe.py` takes ~2 min at its default 400k samples; `--samples 20000` gives
+the same table shape in seconds.
+
+**Know the envelope before driving it.** The working area is a **half-annulus**:
+radius 0.10–0.31 m about the mount, azimuth **±80°**, because `joint1` stops at
+±97.4° and the flange reaches 0.3565 m. The arm cannot turn to face anything behind
+itself, and no mount covers the packing table's 0.762 m depth — it covers about
+0.30 m of it wherever it is bolted. `Parol6MountConfig.in_work_zone()` applies box,
+inner radius, outer radius *and* azimuth; any three of the four hand out points the
+arm cannot reach.
+
+The flange also **cannot reach down to its own base plane** (+0.0261 m is its floor),
+so the work surface has a dead band above it. This rules the arm out of the B601's
+rail-carriage geometry entirely.
+
+### PAROL6 gamepad teleoperation
+
+`scripts/parol6_teleop.py` drives the flange from a gamepad over the same control
+law as the B601's `--gamepad` and the Arctos's. `--scripted-test` **asserts and
+exits non-zero**, needs no pad, no display and no Isaac Lab, and is the canonical
+check for this path.
+
+Last measured (`--scripted-test`): home tool error 0.2 mm / joint 0.0011 rad /
+solver FK 0.01 mm at `min_sv` 0.114; +X tracked **0.94** of commanded at 0.15 m/s;
+idle droop 0.00 mm in the settled half of each still phase; worst `min_sv`
+**3.97e-02** ordinary and **3.58e-02** over-driven, both above `SINGULARITY_FLOOR`;
+**167 mm / 0.74 of commanded** still delivered after the deliberate over-drive;
+solver-frame residual 0.0 mm every phase; the tool floor engages and holds at
+68.9 mm of descent; a sustained sideways push ends against `joint1`'s limit and is
+reported as `sat=1` rather than mistaken for a singularity.
+
+Two defaults are sized to this arm and must not be copied from the Arctos:
+`--home-yaw` is **−90°** (where stick-forward is world +X) and the home pose sits
+**0.18 m** from the mount, not 0.25 — at 0.25 the scripted test's own +X phase lands
+past the reach envelope.
+
+The gripper button is read and reported but **drives nothing**; there are no jaw
+DOFs on this articulation.
+
 ## Canonical validation
 
 ```bash
@@ -306,6 +368,15 @@ Last measured: cable median z 0.99862 (0.57 mm), span 0.5004 m (0.985 of
 authored); rail forward +0.7900 / reverse −0.7900 with 0.0000 off-axis drift and
 0.0000 EEF ride error; control-frame drift 0.00 mm.
 
+**The Isaac Sim checks now report their exit status correctly, and did not
+before.** `simulation_app.close()` does not return — Kit tears the process down from
+inside it and sets the status itself — so a check that printed
+`FAIL: ... 1 check(s) failed` still exited **0**. That applied to
+`arctos_sim_check.py` as listed above, and it means any earlier CI or scripted use
+of these exit codes was reading a constant. Both sim checks and the two teleop
+scripted tests now flush and `os._exit(code)` *before* closing the app. If you add
+another Isaac Sim entrypoint, copy that tail; do not put anything after `close()`.
+
 `--cable-test` is **not** part of canonical validation: it is unfinished and does
 not pass. The arm reaches the commanded grasp pose to within 0.012 rad, but the
 jaws do not retain the connector boot and the lift carries nothing. See
@@ -318,7 +389,7 @@ When a normal development Python with the optional dependencies is present, also
 ruff check scripts tests
 ```
 
-184 tests currently pass. `ruff` is **not installed in this container**; run it
+400 tests currently pass. `ruff` is **not installed in this container**; run it
 wherever it is available. Every test module is pure Python and needs no Isaac
 Sim in the process, by design.
 

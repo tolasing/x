@@ -1,0 +1,395 @@
+"""Checks on the PAROL6 URDF repair.
+
+Pure Python with no Isaac Sim in the process, the same rule every other module in
+``tests/`` follows. The repair rewrites masses, joint types, joint *names* and mesh
+paths on a file this repo does not own, so each of the six defects
+``parol6_robot`` fixes has a test that fails if the fix is undone.
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+import xml.etree.ElementTree as ElementTree
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+from parol6_asset import (  # noqa: E402
+    EXPECTED_MESH_NAMES,
+    MESH_URI_PREFIX,
+    SOURCE_MESH_DIR,
+    SOURCE_URDF,
+)
+from parol6_robot import (  # noqa: E402
+    ARM_JOINT_NAMES,
+    BASE_LINK_NAME,
+    EXPECTED_JOINT_COUNT,
+    EXPECTED_LINK_COUNT,
+    REDUCTION_RATIOS,
+    TOOL_LINK_NAME,
+    UPSTREAM_JOINT_LIMITS_RAD,
+    UPSTREAM_JOINT_NAMES,
+    WORLD_JOINT_NAME,
+    WORLD_LINK_NAME,
+    Parol6UrdfConfig,
+    _check_materials_are_defined,
+    build_parol6_urdf,
+    measured_total_mass,
+)
+
+requires_upstream = pytest.mark.skipif(
+    not SOURCE_URDF.is_file(),
+    reason="upstream PAROL6 checkout absent; run scripts/parol6_asset.py first",
+)
+
+
+@pytest.fixture(scope="module")
+def derived_root() -> ElementTree.Element:
+    return ElementTree.parse(build_parol6_urdf(Parol6UrdfConfig())).getroot()
+
+
+@pytest.fixture(scope="module")
+def upstream_root() -> ElementTree.Element:
+    return ElementTree.parse(SOURCE_URDF).getroot()
+
+
+# --- the config guards its own inputs ---------------------------------------
+
+
+def test_config_rejects_unknown_joint() -> None:
+    limits = dict(Parol6UrdfConfig().joint_limits_rad)
+    limits["joint7"] = (-1.0, 1.0)
+    with pytest.raises(ValueError, match="unknown joints"):
+        Parol6UrdfConfig(joint_limits_rad=limits)
+
+
+def test_config_rejects_missing_joint() -> None:
+    limits = dict(Parol6UrdfConfig().joint_limits_rad)
+    del limits["joint3"]
+    with pytest.raises(ValueError, match="missing"):
+        Parol6UrdfConfig(joint_limits_rad=limits)
+
+
+def test_config_rejects_inverted_limit() -> None:
+    limits = dict(Parol6UrdfConfig().joint_limits_rad)
+    limits["joint2"] = (1.0, -1.0)
+    with pytest.raises(ValueError, match="not an interval"):
+        Parol6UrdfConfig(joint_limits_rad=limits)
+
+
+def test_config_rejects_more_than_a_turn() -> None:
+    limits = dict(Parol6UrdfConfig().joint_limits_rad)
+    limits["joint1"] = (-4.0, 4.0)
+    with pytest.raises(ValueError, match="more than a turn"):
+        Parol6UrdfConfig(joint_limits_rad=limits)
+
+
+@pytest.mark.parametrize(
+    "field, value, message",
+    [
+        ("target_total_mass_kg", 0.0, "must be positive"),
+        ("motor_holding_torque_nm", -1.0, "must be positive"),
+        ("drivetrain_efficiency", 1.5, "must be in"),
+        ("drivetrain_efficiency", 0.0, "must be in"),
+        ("max_velocity", 0.0, "must be positive"),
+    ],
+)
+def test_config_rejects_bad_scalars(field: str, value: float, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        Parol6UrdfConfig(**{field: value})
+
+
+def test_config_rejects_non_positive_ratio() -> None:
+    ratios = dict(Parol6UrdfConfig().reduction_ratios)
+    ratios["joint4"] = 0.0
+    with pytest.raises(ValueError, match="reduction ratio must be positive"):
+        Parol6UrdfConfig(reduction_ratios=ratios)
+
+
+# --- effort is derived from the published reductions, not guessed flat -------
+
+
+def test_effort_is_proportional_to_the_published_reduction() -> None:
+    """The *shape* of the effort table is published fact; only its scale is assumed.
+
+    Upstream authors a flat ``effort="300"`` on all six joints. If this ever goes
+    back to a constant, the shoulder and the wrist stop being distinguishable and
+    the payload prediction in ``parol6_sim_check`` means nothing.
+    """
+    config = Parol6UrdfConfig()
+    efforts = {name: config.effort_nm(name) for name in ARM_JOINT_NAMES}
+    assert len(set(round(v, 9) for v in efforts.values())) > 1, "effort is flat again"
+    for name in ARM_JOINT_NAMES:
+        ratio = efforts[name] / REDUCTION_RATIOS[name]
+        assert math.isclose(ratio, efforts["joint1"] / REDUCTION_RATIOS["joint1"], rel_tol=1e-9)
+    # The shoulder is the strongest joint and the wrist pitch the weakest -- which
+    # is what makes "1 kg near the base, 0.5 kg across the workspace" testable.
+    assert max(efforts, key=efforts.get) == "joint2"
+    assert efforts["joint2"] > 4.0 * efforts["joint5"]
+
+
+def test_effort_scales_with_the_assumed_motor_torque() -> None:
+    base = Parol6UrdfConfig()
+    doubled = Parol6UrdfConfig(motor_holding_torque_nm=2.0 * base.motor_holding_torque_nm)
+    for name in ARM_JOINT_NAMES:
+        assert math.isclose(doubled.effort_nm(name), 2.0 * base.effort_nm(name), rel_tol=1e-12)
+
+
+# --- defect 1: the continuous joint is bounded ------------------------------
+
+
+@requires_upstream
+def test_upstream_still_ships_a_continuous_joint(upstream_root: ElementTree.Element) -> None:
+    """The reason ``_bound_arm_joints`` exists. If upstream fixes it, simplify."""
+    continuous = [j.get("name") for j in upstream_root.iter("joint") if j.get("type") == "continuous"]
+    assert continuous == ["L6"], continuous
+
+
+@requires_upstream
+def test_no_continuous_joints_survive(derived_root: ElementTree.Element) -> None:
+    """``nq == nv`` depends on this: Pinocchio models continuous joints as nq=2."""
+    assert [j.get("name") for j in derived_root.iter("joint") if j.get("type") == "continuous"] == []
+    for name in ARM_JOINT_NAMES:
+        joint = derived_root.find(f"./joint[@name='{name}']")
+        assert joint is not None and joint.get("type") == "revolute"
+
+
+# --- defect 2: joint and link names no longer collide -----------------------
+
+
+@requires_upstream
+def test_upstream_names_joints_and_links_the_same(upstream_root: ElementTree.Element) -> None:
+    """The collision this repo cannot live with, asserted at the source."""
+    links = {link.get("name") for link in upstream_root.findall("link")}
+    joints = {joint.get("name") for joint in upstream_root.findall("joint")}
+    assert links & joints == set(UPSTREAM_JOINT_NAMES)
+
+
+@requires_upstream
+def test_derived_names_do_not_collide(derived_root: ElementTree.Element) -> None:
+    links = {link.get("name") for link in derived_root.findall("link")}
+    joints = {joint.get("name") for joint in derived_root.findall("joint")}
+    assert not links & joints
+    assert joints == set(ARM_JOINT_NAMES)
+    # The links keep upstream's names; only the joints move.
+    assert set(UPSTREAM_JOINT_NAMES) <= links
+
+
+# --- defect 3: effort reaches the file --------------------------------------
+
+
+@requires_upstream
+def test_upstream_effort_is_a_flat_placeholder(upstream_root: ElementTree.Element) -> None:
+    efforts = {
+        limit.get("effort") for joint in upstream_root.iter("joint") for limit in joint.findall("limit")
+    }
+    assert efforts == {"300"}
+
+
+@requires_upstream
+def test_derived_effort_and_velocity(derived_root: ElementTree.Element) -> None:
+    config = Parol6UrdfConfig()
+    for name in ARM_JOINT_NAMES:
+        limit = derived_root.find(f"./joint[@name='{name}']/limit")
+        assert limit is not None
+        assert math.isclose(float(limit.get("effort")), config.effort_nm(name), rel_tol=1e-9)
+        assert math.isclose(float(limit.get("velocity")), config.max_velocity, rel_tol=1e-9)
+
+
+# --- defect 4: the mass correction ------------------------------------------
+
+
+@requires_upstream
+def test_upstream_mass_is_light(upstream_root: ElementTree.Element) -> None:
+    """~3.17 kg for an arm the vendor sells as 5.5. The opposite sign to the Arctos."""
+    total = measured_total_mass(upstream_root)
+    assert 3.0 < total < 3.3, total
+    assert total < Parol6UrdfConfig().target_total_mass_kg
+
+
+@requires_upstream
+def test_derived_mass_matches_the_target(derived_root: ElementTree.Element) -> None:
+    assert math.isclose(measured_total_mass(derived_root), 5.5, rel_tol=1e-9)
+
+
+@requires_upstream
+def test_mass_target_is_configurable(tmp_path: Path) -> None:
+    """One dataclass field re-derives the whole arm, so a better figure is one edit."""
+    root = ElementTree.parse(build_parol6_urdf(Parol6UrdfConfig(target_total_mass_kg=7.25))).getroot()
+    assert math.isclose(measured_total_mass(root), 7.25, rel_tol=1e-9)
+    build_parol6_urdf(Parol6UrdfConfig())  # restore the shipped artifact
+
+
+@requires_upstream
+def test_inertia_scales_with_mass(
+    derived_root: ElementTree.Element, upstream_root: ElementTree.Element
+) -> None:
+    """One factor on both, so the second moments stay consistent with the masses."""
+    factor = 5.5 / measured_total_mass(upstream_root)
+    for name in EXPECTED_MESH_NAMES:
+        before = upstream_root.find(f"./link[@name='{name}']/inertial/inertia")
+        after = derived_root.find(f"./link[@name='{name}']/inertial/inertia")
+        assert before is not None and after is not None
+        for moment in ("ixx", "ixy", "ixz", "iyy", "iyz", "izz"):
+            assert math.isclose(
+                float(after.get(moment)), float(before.get(moment)) * factor, rel_tol=1e-9
+            )
+
+
+@requires_upstream
+def test_centres_of_mass_are_untouched(
+    derived_root: ElementTree.Element, upstream_root: ElementTree.Element
+) -> None:
+    """A uniform scale must move no geometry. If it does, it is not a mass fix."""
+    for name in EXPECTED_MESH_NAMES:
+        before = upstream_root.find(f"./link[@name='{name}']/inertial/origin")
+        after = derived_root.find(f"./link[@name='{name}']/inertial/origin")
+        assert before is not None and after is not None
+        assert before.get("xyz") == after.get("xyz")
+
+
+# --- defect 5: the world link is gone ---------------------------------------
+
+
+@requires_upstream
+def test_upstream_has_a_world_link(upstream_root: ElementTree.Element) -> None:
+    assert upstream_root.find(f"./link[@name='{WORLD_LINK_NAME}']") is not None
+    assert upstream_root.find(f"./joint[@name='{WORLD_JOINT_NAME}']") is not None
+
+
+@requires_upstream
+def test_derived_root_is_base_link(derived_root: ElementTree.Element) -> None:
+    assert derived_root.find(f"./link[@name='{WORLD_LINK_NAME}']") is None
+    assert derived_root.find(f"./joint[@name='{WORLD_JOINT_NAME}']") is None
+    children = {joint.find("child").get("link") for joint in derived_root.findall("joint")}
+    parents = {joint.find("parent").get("link") for joint in derived_root.findall("joint")}
+    assert parents - children == {BASE_LINK_NAME}
+
+
+# --- defect 6: materials are named and defined ------------------------------
+
+
+@requires_upstream
+def test_upstream_materials_are_all_unnamed(upstream_root: ElementTree.Element) -> None:
+    names = {material.get("name") for material in upstream_root.iter("material")}
+    assert names == {""}
+
+
+@requires_upstream
+def test_derived_materials_are_named_and_defined(derived_root: ElementTree.Element) -> None:
+    referenced = {
+        material.get("name")
+        for visual in derived_root.iter("visual")
+        for material in visual.findall("material")
+    }
+    assert referenced and "" not in referenced
+    assert _check_materials_are_defined(derived_root) >= len(referenced)
+
+
+def test_dangling_material_reference_raises() -> None:
+    """The Arctos's black-and-transparent failure, guarded here before it happens."""
+    robot = ElementTree.fromstring(
+        '<robot name="t"><link name="a"><visual><material name="ghost"/></visual></link></robot>'
+    )
+    with pytest.raises(RuntimeError, match="never defined"):
+        _check_materials_are_defined(robot)
+
+
+def test_zero_alpha_material_raises() -> None:
+    robot = ElementTree.fromstring(
+        '<robot name="t">'
+        '<material name="clear"><color rgba="1 1 1 0"/></material>'
+        '<link name="a"><visual><material name="clear"/></visual></link>'
+        "</robot>"
+    )
+    with pytest.raises(RuntimeError, match="would be invisible"):
+        _check_materials_are_defined(robot)
+
+
+# --- the published limits, and the guard against them moving ----------------
+
+
+@requires_upstream
+def test_transcribed_limits_match_upstream(upstream_root: ElementTree.Element) -> None:
+    """The honest claim on this branch is "upstream publishes these". Check it.
+
+    ``UPSTREAM_JOINT_LIMITS_RAD`` is a transcription, and a transcription that has
+    drifted from its source is worse than no transcription: it would let this branch
+    keep saying "published" about numbers that are no longer published.
+    """
+    for upstream_name, derived_name in zip(UPSTREAM_JOINT_NAMES, ARM_JOINT_NAMES):
+        limit = upstream_root.find(f"./joint[@name='{upstream_name}']/limit")
+        assert limit is not None
+        assert (float(limit.get("lower")), float(limit.get("upper"))) == pytest.approx(
+            UPSTREAM_JOINT_LIMITS_RAD[derived_name]
+        )
+
+
+@requires_upstream
+def test_derived_limits_are_the_configured_ones(derived_root: ElementTree.Element) -> None:
+    for name in ARM_JOINT_NAMES:
+        limit = derived_root.find(f"./joint[@name='{name}']/limit")
+        lower, upper = UPSTREAM_JOINT_LIMITS_RAD[name]
+        assert float(limit.get("lower")) == pytest.approx(lower)
+        assert float(limit.get("upper")) == pytest.approx(upper)
+
+
+def test_limits_are_asymmetric() -> None:
+    """Worth asserting, because it is the whole difference from the Arctos.
+
+    ``arctos_robot.JOINT_LIMITS_DEG`` is six invented symmetric ranges. These are
+    upstream's, and three of them are not symmetric -- which is what a real
+    mechanism looks like and what a guess does not.
+    """
+    asymmetric = [
+        name
+        for name, (lower, upper) in UPSTREAM_JOINT_LIMITS_RAD.items()
+        if not math.isclose(-lower, upper, rel_tol=1e-9)
+    ]
+    assert sorted(asymmetric) == ["joint2", "joint3"]
+
+
+# --- structure and paths ----------------------------------------------------
+
+
+@requires_upstream
+def test_upstream_counts(upstream_root: ElementTree.Element) -> None:
+    assert len(upstream_root.findall("link")) == EXPECTED_LINK_COUNT
+    assert len(upstream_root.findall("joint")) == EXPECTED_JOINT_COUNT
+
+
+@requires_upstream
+def test_derived_counts_and_required_links(derived_root: ElementTree.Element) -> None:
+    links = [link.get("name") for link in derived_root.findall("link")]
+    assert len(links) == EXPECTED_LINK_COUNT - 1  # the world link is stripped
+    assert len(derived_root.findall("joint")) == EXPECTED_JOINT_COUNT - 1
+    for required in (BASE_LINK_NAME, TOOL_LINK_NAME):
+        assert required in links
+
+
+@requires_upstream
+def test_ros_runtime_elements_are_dropped(derived_root: ElementTree.Element) -> None:
+    assert derived_root.findall("transmission") == []
+    assert derived_root.findall("gazebo") == []
+
+
+@requires_upstream
+def test_mesh_uris_are_absolute_and_exist(derived_root: ElementTree.Element) -> None:
+    filenames = [mesh.get("filename") for mesh in derived_root.iter("mesh")]
+    assert filenames
+    for filename in filenames:
+        assert not filename.startswith(MESH_URI_PREFIX)
+        assert Path(filename).is_absolute()
+        assert Path(filename).is_file(), filename
+        assert SOURCE_MESH_DIR in Path(filename).parents
+
+
+@requires_upstream
+def test_rebuild_is_byte_identical() -> None:
+    """The USD import caches on this file's mtime; an unstable write re-imports 9 MB."""
+    first = build_parol6_urdf(Parol6UrdfConfig()).read_bytes()
+    assert build_parol6_urdf(Parol6UrdfConfig()).read_bytes() == first

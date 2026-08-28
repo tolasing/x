@@ -1,0 +1,667 @@
+"""Stage-C smoke test: does the repaired PAROL6 work as an Isaac Sim articulation?
+
+Headless. The arm is imported with ``fix_base=True`` onto an otherwise empty stage;
+``--scene`` adds the work cell (table + catch floor) and checks the arm reaches into
+it.
+
+Everything here asserts from **measured physics state**, not from the absence of an
+exception, because this project has now found six separate cases where authored
+appearance or physics silently never reached the runtime (``CLAUDE.md``). Three of
+the six repairs ``parol6_robot`` makes are exactly that shape -- a rewritten joint
+type, a rescaled mass, and a *renamed joint* -- so all three are read back off the
+live articulation rather than trusted.
+
+**``--payload`` is the check this branch has that the Arctos's does not.** The
+efforts in the derived URDF are not a guess: they are derived from the vendor's
+published reduction ratios, which makes them falsifiable. The vendor also publishes
+what the arm should manage -- **1 kg near the base, 0.5 kg across the workspace** --
+so hanging a known mass on the flange and reading the sag at several radii tests
+the derivation against a number nobody here chose. See ``_payload_sweep``.
+
+    /isaac-sim/python.sh scripts/parol6_sim_check.py --headless --no-render
+    /isaac-sim/python.sh scripts/parol6_sim_check.py --scene --headless --no-render
+    /isaac-sim/python.sh scripts/parol6_sim_check.py --scene --payload --headless --no-render
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import traceback
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--headless", action="store_true", help="run without a window")
+    parser.add_argument("--no-render", action="store_true", help="step physics without rendering")
+    parser.add_argument("--settle-steps", type=int, default=120)
+    parser.add_argument("--track-steps", type=int, default=180)
+    parser.add_argument(
+        "--track-tolerance",
+        type=float,
+        default=0.05,
+        help="rad; how close each commanded joint must get to its target",
+    )
+    parser.add_argument(
+        "--hold-tolerance",
+        type=float,
+        default=0.02,
+        help="rad; how far a held joint may sag under gravity",
+    )
+    parser.add_argument(
+        "--approach",
+        choices=("level", "top-down"),
+        default="top-down",
+        help="grasp orientation the work-zone reach check drives to",
+    )
+    parser.add_argument(
+        "--motor-torque",
+        type=float,
+        default=None,
+        help=(
+            "override the assumed NEMA17 holding torque (N m) the per-joint efforts "
+            "are derived from, for sizing experiments. The reduction ratios it is "
+            "multiplied by are published and are not overridable"
+        ),
+    )
+    parser.add_argument(
+        "--scene",
+        action="store_true",
+        help="build the full work cell (table + floor) and check the arm reaches into it",
+    )
+    parser.add_argument(
+        "--reach-steps",
+        type=int,
+        default=1500,
+        help=(
+            "physics steps to settle each commanded pose. Kept generous for the reason "
+            "CLAUDE.md records against the Arctos: measuring a still-moving arm reads "
+            "exactly like a failed solve. Upstream's 3.0 rad/s makes this arm about "
+            "three times quicker than that one, so it is generous rather than tight"
+        ),
+    )
+    parser.add_argument(
+        "--grasp-height",
+        type=float,
+        default=None,
+        help="override the work-zone grasp height above the surface (m)",
+    )
+    parser.add_argument(
+        "--clearance-sweep",
+        action="store_true",
+        help="re-measure the flange's bench clearance instead of the reach check",
+    )
+    parser.add_argument(
+        "--payload",
+        action="store_true",
+        help="hang a mass on the flange and measure the sag against the vendor's claim",
+    )
+    parser.add_argument(
+        "--payload-kg",
+        type=float,
+        default=1.0,
+        help="payload mass for --payload (default: 1.0, the vendor's near-base figure)",
+    )
+    parser.add_argument(
+        "--reach-tolerance",
+        type=float,
+        default=0.01,
+        help="m; how close the tool must actually get to a commanded work-zone point",
+    )
+    return parser.parse_args()
+
+
+ARGS = _parse_args()
+
+# simulation_app.close() can tear the process down hard enough to drop buffered
+# stdout, which silently swallowed every PASS line on the Arctos's first run.
+sys.stdout.reconfigure(line_buffering=True)
+
+from isaacsim import SimulationApp  # noqa: E402
+
+simulation_app = SimulationApp(
+    {
+        "headless": ARGS.headless,
+        "renderer": "RaytracedLighting",
+        "width": 1280,
+        "height": 720,
+        "multi_gpu": False,
+        "limit_cpu_threads": 8,
+    },
+    experience="/isaac-sim/apps/isaacsim.exp.full.kit",
+)
+
+import math  # noqa: E402
+import xml.etree.ElementTree as ElementTree  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+from parol6_probe import (  # noqa: E402
+    best_conditioned_grasp,
+    flange_frame,
+    level_rotation,
+    topdown_rotation,
+)
+from parol6_robot import (  # noqa: E402
+    ARM_JOINT_NAMES,
+    TOOL_LINK_NAME,
+    Parol6UrdfConfig,
+    build_parol6_urdf,
+    build_parol6_usd,
+)
+from parol6_scene import (  # noqa: E402
+    PAROL6_ROOT,
+    WORK_ZONE_GRASP_HEIGHT_M,
+    Parol6MountConfig,
+    build_parol6_cell,
+    find_articulation_root,
+    find_base_link,
+    verify_mount_is_translation_only,
+)
+
+ROBOT_ROOT = PAROL6_ROOT
+EXPECTED_DOFS = ARM_JOINT_NAMES  # no gripper: upstream's description ends at L6
+
+PAYLOAD_PATH = "/World/Payload"
+# Radii to hang the payload at. The vendor's split is "1 kg near the base, 0.5 kg
+# across the workspace", so the sweep has to span the working annulus to see it.
+PAYLOAD_RADII = (0.12, 0.20, 0.28)
+
+
+def _as_numpy(value) -> np.ndarray:
+    return np.asarray(value.numpy() if hasattr(value, "numpy") else value, dtype=np.float64)
+
+
+def authored_limits(urdf_path: Path) -> dict[str, tuple[float, float]]:
+    robot = ElementTree.parse(urdf_path).getroot()
+    limits = {}
+    for joint in robot.findall("joint"):
+        limit = joint.find("limit")
+        if limit is not None:
+            limits[joint.get("name")] = (float(limit.get("lower")), float(limit.get("upper")))
+    return limits
+
+
+def authored_efforts(urdf_path: Path) -> dict[str, float]:
+    robot = ElementTree.parse(urdf_path).getroot()
+    return {
+        joint.get("name"): float(joint.find("limit").get("effort"))
+        for joint in robot.findall("joint")
+        if joint.find("limit") is not None
+    }
+
+
+def _build_payload(stage, tool_link_path: str, mass_kg: float) -> None:
+    """Hang a rigid mass off the flange with a fixed joint.
+
+    Authored **before** ``World()``/``world.reset()``, like everything else physical
+    on this stage: a tensor view created after PhysX initializes them is invalidated.
+
+    A separate rigid body on a fixed joint rather than extra mass on ``L6``: the
+    point of the exercise is the moment the payload applies about ``joint2``, and
+    that depends on where the mass actually is. Piling it onto the link would put it
+    at the link's own centre of mass instead.
+    """
+    from pxr import Gf, Sdf, UsdGeom, UsdPhysics
+
+    half = 0.02
+    cube = UsdGeom.Cube.Define(stage, Sdf.Path(PAYLOAD_PATH))
+    cube.CreateSizeAttr().Set(2.0 * half)
+    UsdGeom.Xformable(cube.GetPrim()).AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 0.0))
+    UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+    UsdPhysics.RigidBodyAPI.Apply(cube.GetPrim())
+    mass_api = UsdPhysics.MassAPI.Apply(cube.GetPrim())
+    # Explicit, never a density -- CLAUDE.md's rule against CableConfig deriving one.
+    mass_api.CreateMassAttr().Set(float(mass_kg))
+
+    joint = UsdPhysics.FixedJoint.Define(stage, Sdf.Path(f"{PAYLOAD_PATH}_joint"))
+    joint.CreateBody0Rel().SetTargets([Sdf.Path(tool_link_path)])
+    joint.CreateBody1Rel().SetTargets([Sdf.Path(PAYLOAD_PATH)])
+
+
+def _payload_sweep(world, robot, tool, solver, frame, mount, dof_names, render, urdf_path) -> None:
+    """Does the derived effort table reproduce the vendor's published payload split?
+
+    The efforts in the derived URDF are the vendor's published reduction ratios
+    times one assumed motor torque -- so the *shape* of the table is fact and only
+    its scale is a guess. That makes a prediction: ``joint2`` at ~8 N m should hold
+    about 1 kg close in and give up further out, which is exactly the vendor's own
+    "1 kg near the base, 0.5 kg across the workspace".
+
+    Reported, never asserted. A disagreement here is information about the assumed
+    motor torque, not a broken build, and quietly retuning the torque until the
+    table matched would destroy the only independent check this branch has.
+    """
+    efforts = authored_efforts(urdf_path)
+    base = np.array(mount.mount_position, dtype=np.float64)
+    print()
+    print(f"=== payload sweep: {ARGS.payload_kg:.2f} kg on the flange ===")
+    print(
+        "vendor publishes 1 kg near the base and 0.5 kg across the workspace; "
+        f"joint2 effort here is {efforts.get('joint2', float('nan')):.2f} N m, "
+        "derived from the published 20:1 reduction"
+    )
+    print(f"{'radius':>8}  {'commanded z':>12}  {'measured z':>11}  {'droop':>9}  {'j2 error':>9}")
+    for radius in PAYLOAD_RADII:
+        world_target = np.array(
+            [mount.mount_x + radius, mount.mount_y, mount.surface_z + WORK_ZONE_GRASP_HEIGHT_M]
+        )
+        best_q, best_sv = best_conditioned_grasp(
+            solver, frame, topdown_rotation, world_target - base, restarts=10, seed=3
+        )
+        if best_q is None:
+            print(f"{radius:>8.2f}  {'no IK solution':>12}")
+            continue
+        command = np.zeros(len(dof_names), dtype=np.float32)
+        for name, value in zip(ARM_JOINT_NAMES, best_q):
+            command[dof_names.index(name)] = value
+        robot.set_dof_position_targets(command)
+        for _ in range(ARGS.reach_steps):
+            world.step(render=render)
+        measured = _as_numpy(tool.get_world_poses()[0])[0]
+        reached = _as_numpy(robot.get_dof_positions())[0]
+        j2_error = abs(float(reached[dof_names.index("joint2")]) - float(best_q[1]))
+        droop = float(world_target[2] - measured[2])
+        print(
+            f"{radius:>8.2f}  {world_target[2]:>12.4f}  {measured[2]:>11.4f}  "
+            f"{droop * 1000:>+8.1f}mm  {j2_error:>8.4f}r   (min_sv {best_sv:.4f})",
+            flush=True,
+        )
+
+
+def _clearance_sweep(world, robot, tool, solver, frame, mount, dof_names, render) -> None:
+    """Where does the arm stop tracking as the commanded pose approaches the bench?
+
+    The same experiment ``CLAUDE.md`` records for the B601 (0.040 m, gripper body)
+    and the Arctos (0.080 / 0.070 m, gripper body). **On this arm it measures
+    something different and the difference has to be said out loud:** there is no
+    gripper, so nothing here is a gripper-clearance figure. What bottoms out is the
+    bare flange against its own kinematic floor -- the flange cannot reach below
+    +0.0261 m relative to the base plane at any orientation. Fitting the SSG-48
+    would add a gripper body below this and raise the number.
+    """
+    base = np.array(mount.mount_position, dtype=np.float64)
+    probe_x, probe_y = mount.mount_x + 0.20, 0.0
+    print()
+    print(f"=== flange bench clearance at work-zone point ({probe_x:+.2f}, {probe_y:+.2f}) ===")
+    print("NOTE: a *flange* floor, not a gripper clearance -- there is no gripper here")
+    for label, rotation_fn in (("top-down", topdown_rotation), ("level", level_rotation)):
+        print(f"--- {label} approach")
+        print(f"{'commanded':>12}  {'measured':>10}  {'stall':>11}  {'min_sv':>8}")
+        for above in (0.20, 0.16, 0.14, 0.12, 0.10, 0.08, 0.06, 0.05, 0.04, 0.03, 0.02):
+            world_target = np.array([probe_x, probe_y, mount.surface_z + above])
+            best_q, best_sv = best_conditioned_grasp(
+                solver, frame, rotation_fn, world_target - base
+            )
+            if best_q is None:
+                print(f"{above:>12.3f}  {'no IK solution':>10}")
+                continue
+            command = np.zeros(len(dof_names), dtype=np.float32)
+            for name, value in zip(ARM_JOINT_NAMES, best_q):
+                command[dof_names.index(name)] = value
+            robot.set_dof_position_targets(command)
+            for _ in range(ARGS.reach_steps):
+                world.step(render=render)
+            measured = _as_numpy(tool.get_world_poses()[0])[0][2] - mount.surface_z
+            print(
+                f"{above:>12.3f}  {measured:>10.4f}  {(measured - above) * 1000:>+10.1f}mm  "
+                f"{best_sv:>8.4f}",
+                flush=True,
+            )
+
+
+def main() -> int:
+    from isaacsim.core.api import World
+    from isaacsim.core.experimental.prims import Articulation
+    from isaacsim.core.simulation_manager import SimulationManager
+    from isaacsim.core.utils.stage import add_reference_to_stage
+    from pxr import Gf, Sdf, UsdGeom, UsdLux, UsdPhysics
+
+    import omni.usd
+
+    config = (
+        Parol6UrdfConfig()
+        if ARGS.motor_torque is None
+        else Parol6UrdfConfig(motor_holding_torque_nm=ARGS.motor_torque)
+    )
+    urdf_path = build_parol6_urdf(config)
+    frame = flange_frame(urdf_path)
+    usd_path = build_parol6_usd(config)
+
+    if not SimulationManager.switch_physics_engine("physx", verbose=True):
+        raise RuntimeError("Could not switch Isaac Sim to PhysX")
+
+    context = omni.usd.get_context()
+    if not context.new_stage():
+        raise RuntimeError("Isaac Sim could not create the stage")
+    for _ in range(4):
+        simulation_app.update()
+    stage = context.get_stage()
+    if stage is None:
+        raise RuntimeError("Stage is unavailable after creation")
+
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+
+    physics_scene = UsdPhysics.Scene.Define(stage, Sdf.Path("/World/PhysicsScene"))
+    physics_scene.CreateGravityDirectionAttr().Set(Gf.Vec3f(0.0, 0.0, -1.0))
+    physics_scene.CreateGravityMagnitudeAttr().Set(9.81)
+
+    dome = UsdLux.DomeLight.Define(stage, Sdf.Path("/World/DomeLight"))
+    dome.CreateIntensityAttr().Set(450.0)
+    dome.CreateColorAttr().Set(Gf.Vec3f(0.94, 0.96, 1.0))
+
+    mount = Parol6MountConfig()
+    cell = None
+    if ARGS.scene:
+        # Everything physics-related lands before World()/world.reset().
+        from bench_floor import FloorConfig, build_floor
+        from bench_scene import WorkTableConfig, build_work_table
+
+        build_floor(stage, FloorConfig())
+        build_work_table(stage, WorkTableConfig())
+        for _ in range(8):
+            simulation_app.update()
+        cell = build_parol6_cell(stage, usd_path, mount)
+        verify_mount_is_translation_only(stage, mount)
+    else:
+        add_reference_to_stage(usd_path=usd_path, prim_path=ROBOT_ROOT)
+    for _ in range(8):
+        simulation_app.update()
+
+    articulation_path = find_articulation_root(stage)
+    base_link_path = find_base_link(stage)
+    print(f"[parol6] articulation root composed at {articulation_path}", flush=True)
+    print(f"[parol6] base link composed at {base_link_path}", flush=True)
+
+    if cell is not None and ARGS.payload:
+        _build_payload(stage, cell.tool_link_path, ARGS.payload_kg)
+        for _ in range(4):
+            simulation_app.update()
+
+    # Every tensor view must exist before world.reset() initializes PhysX.
+    world = World()
+    robot = Articulation(articulation_path)
+    render = not ARGS.no_render
+    world.reset()
+    world.step(render=render)
+    if not world.is_playing():
+        raise RuntimeError("Physics timeline did not start")
+
+    failures: list[str] = []
+
+    # --- 1. the articulation is the robot we authored -----------------------
+    dof_names = list(robot.dof_names)
+    print(f"[parol6] dof_names: {dof_names}")
+    missing = [name for name in EXPECTED_DOFS if name not in dof_names]
+    if missing or len(dof_names) != len(EXPECTED_DOFS):
+        failures.append(
+            f"FAIL: parol6 import -- expected {len(EXPECTED_DOFS)} DOFs {list(EXPECTED_DOFS)}, "
+            f"got {len(dof_names)} {dof_names} (missing {missing})"
+        )
+    else:
+        # This doubles as the read-back for repair 2: upstream names these L1..L6,
+        # colliding with its link names, and the rename has to reach PhysX for
+        # every resolve-by-name in this branch to mean anything.
+        print(
+            f"PASS: parol6 import ({len(dof_names)} DOFs, all resolved by name; "
+            "upstream's L1..L6 joint names were renamed and the rename reached PhysX)"
+        )
+
+    arm_indices = [dof_names.index(name) for name in ARM_JOINT_NAMES if name in dof_names]
+
+    # --- 2. did the joint limits reach PhysX? -------------------------------
+    expected_limits = authored_limits(urdf_path)
+    measured_limits = robot.get_dof_limits()
+    lower = _as_numpy(measured_limits[0] if isinstance(measured_limits, tuple) else measured_limits)
+    if lower.ndim == 3:  # (envs, dofs, 2)
+        lower_arr, upper_arr = lower[0, :, 0], lower[0, :, 1]
+    else:
+        upper = _as_numpy(measured_limits[1])
+        lower_arr, upper_arr = np.atleast_2d(lower)[0], np.atleast_2d(upper)[0]
+
+    limit_errors = []
+    for name in ARM_JOINT_NAMES:
+        if name not in dof_names:
+            continue
+        index = dof_names.index(name)
+        want = expected_limits[name]
+        got = (float(lower_arr[index]), float(upper_arr[index]))
+        if abs(got[0] - want[0]) > 1e-3 or abs(got[1] - want[1]) > 1e-3:
+            limit_errors.append(f"{name}: authored {want}, PhysX reports {got}")
+    if limit_errors:
+        failures.append("FAIL: parol6 joint limits did not reach PhysX -- " + "; ".join(limit_errors))
+    else:
+        print(
+            "PASS: parol6 joint limits reached PhysX "
+            f"(all {len(arm_indices)} arm joints match the derived URDF; upstream's "
+            "L6 was continuous and is now bounded)"
+        )
+
+    # --- 3. did the 1.735x mass correction reach PhysX? ---------------------
+    masses = _as_numpy(robot.get_link_masses())
+    total_mass = float(masses.sum())
+    print(f"[parol6] PhysX link masses sum to {total_mass:.4f} kg")
+    if abs(total_mass - config.target_total_mass_kg) > 0.05:
+        failures.append(
+            f"FAIL: parol6 mass correction did not reach PhysX -- authored "
+            f"{config.target_total_mass_kg:.2f} kg, PhysX reports {total_mass:.4f} kg "
+            f"(upstream's uncorrected total is 3.17 kg)"
+        )
+    else:
+        print(f"PASS: parol6 mass correction reached PhysX ({total_mass:.4f} kg)")
+
+    # --- 4. the base is pinned and the arm holds itself up ------------------
+    home = np.zeros(len(dof_names), dtype=np.float32)
+    robot.set_dof_position_targets(home)
+    base_start = _as_numpy(robot.get_world_poses()[0])
+    for _ in range(ARGS.settle_steps):
+        world.step(render=render)
+    base_end = _as_numpy(robot.get_world_poses()[0])
+    base_drift = float(np.abs(base_end - base_start).max())
+    settled = _as_numpy(robot.get_dof_positions())[0]
+    if not np.isfinite(settled).all():
+        failures.append(f"FAIL: parol6 produced non-finite joint positions: {settled}")
+    sag = float(np.abs(settled[arm_indices]).max()) if arm_indices else 0.0
+    print(f"[parol6] base drift {base_drift:.6f} m, worst arm joint sag {sag:.4f} rad")
+    if base_drift > 1e-4:
+        failures.append(f"FAIL: parol6 base moved {base_drift:.6f} m -- fix_base did not take")
+    elif sag > ARGS.hold_tolerance:
+        failures.append(
+            f"FAIL: parol6 drives sag {sag:.4f} rad holding the home pose "
+            f"(tolerance {ARGS.hold_tolerance})"
+        )
+    else:
+        print(
+            f"PASS: parol6 holds its home pose (base fixed to {base_drift:.6f} m, "
+            f"sag {sag:.4f} rad)"
+        )
+
+    # --- 5. the drives actually track a commanded pose ----------------------
+    target = np.zeros(len(dof_names), dtype=np.float32)
+    # Inside upstream's published limits, which are asymmetric: joint2 is
+    # -0.98..1.0 and joint3 -2.0..1.3, so the Arctos's command set would clip.
+    commanded = {
+        "joint1": 0.6,
+        "joint2": -0.5,
+        "joint3": 0.7,
+        "joint4": -0.4,
+        "joint5": 0.5,
+        "joint6": 0.8,
+    }
+    for name, value in commanded.items():
+        if name in dof_names:
+            target[dof_names.index(name)] = value
+    robot.set_dof_position_targets(target)
+    for _ in range(ARGS.track_steps):
+        world.step(render=render)
+    reached = _as_numpy(robot.get_dof_positions())[0]
+    errors = {
+        name: abs(float(reached[dof_names.index(name)]) - value)
+        for name, value in commanded.items()
+        if name in dof_names
+    }
+    worst_name = max(errors, key=errors.get)
+    worst = errors[worst_name]
+    print(
+        "[parol6] tracking error per joint: "
+        + ", ".join(f"{name} {error:.4f}" for name, error in errors.items())
+    )
+    if not np.isfinite(reached).all():
+        failures.append(f"FAIL: parol6 produced non-finite joint positions: {reached}")
+    elif worst > ARGS.track_tolerance:
+        failures.append(
+            f"FAIL: parol6 drives -- {worst_name} missed its target by {worst:.4f} rad "
+            f"(tolerance {ARGS.track_tolerance})"
+        )
+    else:
+        print(f"PASS: parol6 drives track (worst {worst_name} {worst:.4f} rad)")
+
+    # --- 6. work-cell checks -------------------------------------------------
+    if cell is not None:
+        from isaacsim.core.experimental.prims import RigidPrim
+
+        from arm_ik import PinocchioArmIK
+
+        solver = PinocchioArmIK(str(urdf_path), list(ARM_JOINT_NAMES), ee_frame=TOOL_LINK_NAME)
+        tool = RigidPrim(cell.tool_link_path, reset_xform_op_properties=False)
+        base = np.array(mount.mount_position, dtype=np.float64)
+
+        if ARGS.clearance_sweep:
+            _clearance_sweep(world, robot, tool, solver, frame, mount, dof_names, render)
+            return 0
+        if ARGS.payload:
+            _payload_sweep(
+                world, robot, tool, solver, frame, mount, dof_names, render, urdf_path
+            )
+            return 0
+
+        standoff = (
+            ARGS.grasp_height if ARGS.grasp_height is not None else WORK_ZONE_GRASP_HEIGHT_M
+        )
+        grasp_z = mount.surface_z + standoff
+        print(
+            f"[parol6] {ARGS.approach} grasp at {standoff:.3f} m above the surface "
+            f"(the flange's own floor is {0.0261:.4f} m above the base plane)"
+        )
+        # Points inside the measured half-annulus, laid out in **polar** terms about
+        # the mount rather than as corners of the bounding box. That is not a
+        # stylistic choice: the working set here is an annulus of radius 0.10..0.31
+        # spanning +-80 deg of azimuth, so the box's own x-minimum (-0.11) sits
+        # 0.01 m from the arm's axis, inside the base casting and at an azimuth of
+        # 180 deg. Taking it as a target asks the arm to reach a point inside
+        # itself, from behind. The first version of this list did exactly that, and
+        # the in_work_zone() guard below is what caught it.
+        targets = [
+            (mount.mount_x + radius * math.cos(azimuth), mount.mount_y + radius * math.sin(azimuth))
+            for radius, azimuth in (
+                (0.14, 0.0),
+                (0.22, 0.0),
+                (0.28, 0.0),
+                (0.20, math.radians(-70.0)),
+                (0.20, math.radians(70.0)),
+            )
+        ]
+        outside = [(x, y) for x, y in targets if not mount.in_work_zone(x, y)]
+        if outside:
+            failures.append(
+                f"FAIL: parol6 reach -- the check's own targets {outside} are outside "
+                "the measured work zone; fix the targets, not the zone"
+            )
+        errors = []
+        for world_x, world_y in targets:
+            world_target = np.array([world_x, world_y, grasp_z], dtype=np.float64)
+            local = world_target - base
+            rotation_fn = level_rotation if ARGS.approach == "level" else topdown_rotation
+            best_q, best_sv = best_conditioned_grasp(
+                solver, frame, rotation_fn, local, restarts=10, seed=3
+            )
+            if best_q is None:
+                failures.append(
+                    f"FAIL: parol6 reach -- no IK solution for work-zone point "
+                    f"({world_x:+.2f}, {world_y:+.2f})"
+                )
+                continue
+
+            command = np.zeros(len(dof_names), dtype=np.float32)
+            for name, value in zip(ARM_JOINT_NAMES, best_q):
+                command[dof_names.index(name)] = value
+            robot.set_dof_position_targets(command)
+            for _ in range(ARGS.reach_steps):
+                world.step(render=render)
+            measured = _as_numpy(tool.get_world_poses()[0])[0]
+            error = float(np.linalg.norm(measured - world_target))
+            errors.append(error)
+            # Three separate errors, always. CLAUDE.md records that on the Arctos
+            # any one of them alone pointed at the wrong culprit: joint error is
+            # how far the drives fell short, fk error is how far the solver's own
+            # FK sits from the target, tool error is what actually happened.
+            reached_q = _as_numpy(robot.get_dof_positions())[0]
+            joint_error = float(
+                np.abs(
+                    np.array([reached_q[dof_names.index(n)] for n in ARM_JOINT_NAMES]) - best_q
+                ).max()
+            )
+            fk_error = float(np.linalg.norm(solver.forward(best_q).translation - local))
+            print(
+                f"[parol6] work-zone ({world_x:+.2f}, {world_y:+.2f}) min_sv {best_sv:.4f} "
+                f"tool error {error * 1000:6.1f} mm  joint error {joint_error:.4f} rad  "
+                f"solver fk error {fk_error * 1000:.2f} mm"
+            )
+
+        if errors and max(errors) > ARGS.reach_tolerance:
+            failures.append(
+                f"FAIL: parol6 reach -- worst tool error {max(errors) * 1000:.1f} mm "
+                f"(tolerance {ARGS.reach_tolerance * 1000:.0f} mm)"
+            )
+        elif errors:
+            print(
+                f"PASS: parol6 reaches its work zone "
+                f"({len(errors)} points, worst {max(errors) * 1000:.1f} mm)"
+            )
+
+    print()
+    for failure in failures:
+        print(failure)
+    if failures:
+        print(f"[parol6] {len(failures)} check(s) failed")
+        return 1
+    print("[parol6] all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        code = main()
+    except BaseException:
+        traceback.print_exc()
+        code = 1
+    # Flush, then exit **without** calling ``simulation_app.close()``, and both
+    # halves of that are load-bearing. Measured on this script:
+    #
+    #   raise SystemExit(1) after close()  -> process exits 0
+    #   os._exit(1)         after close()  -> process exits 0
+    #   os._exit(1)         before close() -> process exits 1
+    #
+    # ``simulation_app.close()`` does not return: Kit tears the process down from
+    # inside it and sets the status itself, so anything after it is dead code and
+    # the check's own verdict was being discarded. A run printing
+    # "FAIL: ... 1 check(s) failed" still exited 0, which means this script could
+    # not gate anything that reads an exit status -- and ``arctos_sim_check.py``,
+    # which AGENTS.md lists as canonical, had the same bug.
+    #
+    # ``CLAUDE.md`` records the neighbouring trap, that ``simulation_app.close()``
+    # turns a *raised exception* into exit 0. It is broader than that: it does the
+    # same to an ordinary non-zero return. Hence also the explicit ``except``
+    # above, so an exception cannot leave ``code`` unset.
+    #
+    # The flush is the other half, and CLAUDE.md records why: closing the app can
+    # drop buffered stdout, which once swallowed every PASS line of a completed
+    # run. ``os._exit`` skips atexit handlers too, so nothing else will flush.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)

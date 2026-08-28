@@ -28,6 +28,12 @@ robots/rebot_b601/*
 robots/arctos/*
 !robots/arctos/SOURCE.md
 
+# PAROL6 description + derived URDF/USD, fetched and re-derived on first use.
+# Same reasoning as the two above: ~9 MB of upstream STL, and everything under
+# derived/ is a build artifact of scripts/parol6_robot.py.
+robots/parol6/*
+!robots/parol6/SOURCE.md
+
 # Docker container.py runtime state
 docker/.container.cfg
 docker/.x-docker-history
