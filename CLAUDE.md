@@ -1356,12 +1356,44 @@ from 3.97e-02 to 7.66e-02 in ordinary driving, and the post-over-drive recovery 
 stick** -- because in polar, pulling back is radially inward, which always points
 home.
 
-Two things worth keeping in mind about it. The heading updates from the measured
-position each tick, so a swing is integrated as a series of tangent steps and the
-radius creeps outward by ~4 mm over 0.10 m of arc; that is a polygon approximating a
-circle, not a fault. And on the base axis itself the azimuth is undefined --
-`polar_heading()` returns `None` and the caller falls back to the base frame rather
-than dividing by zero, which the 0.10 m keep-out radius should prevent anyway.
+#### The tangent step ratchets, and calling it "not a fault" was wrong
+
+The first implementation integrated a polar command by converting it to a world
+direction and adding `direction * dt`. That steps along the **tangent** of the
+circle, which always lands outside it -- and because the tangent points outward in
+*both* directions, swinging back does not cancel the error. It accumulates:
+
+    swing cycle    1     2     3   ...   12
+    radius drift  +1.3  +2.6  +4.0  ...  +15.4 mm
+
+Measured with a net-zero commanded arc, so every millimetre is error, against a
+`base` frame that drifts 0.00 mm over the same schedule. On a working annulus 0.21 m
+deep this walks the tool out of the reachable set during ordinary driving.
+
+This was noted when polar was written, quantified at "~4 mm over 0.10 m of arc", and
+**dismissed in this file as "a polygon approximating a circle, not a fault"**. It was
+reported from live driving the same day as "it runs good but the errors build up and
+it misbehaves". A bounded per-operation error and a *monotonic* one are different
+things, and the question to ask of any incremental integrator is not how big one
+step's error is but whether repeated opposite operations cancel it.
+
+`advance_polar_target()` rotates the target about the base by the arc angle instead,
+which is exact: the radius moves only when the radial channel asks. Measured after:
+**-0.000 mm over 30 swing cycles**, with the radial channel still delivering its
+commanded 100 mm. `tests/test_parol6_gamepad.py` asserts the net-zero-arc property
+for both frames.
+
+Note the arc angle is `tangential_rate * dt / radius`, so the tangential stick is a
+constant **linear** speed rather than a constant angular one -- it feels the same
+whatever radius the tool sits at, and it necessarily spins faster near the base.
+
+`apply_command_frame`'s polar branch still exists and returns the instantaneous
+*direction*, which is what `--axis-check` and the frame tests want. It must not be
+used for integration, and says so.
+
+On the base axis itself the azimuth is undefined -- `polar_heading()` returns `None`
+and the caller falls back to the base frame rather than dividing by zero, which the
+0.10 m keep-out radius should prevent anyway.
 
 ### What live driving caught that no automated check did
 

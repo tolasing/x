@@ -406,7 +406,7 @@ When a normal development Python with the optional dependencies is present, also
 ruff check scripts tests
 ```
 
-406 tests currently pass. `ruff` is **not installed in this container**; run it
+410 tests currently pass. `ruff` is **not installed in this container**; run it
 wherever it is available. Every test module is pure Python and needs no Isaac
 Sim in the process, by design.
 

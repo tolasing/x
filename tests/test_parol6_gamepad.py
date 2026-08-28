@@ -11,6 +11,7 @@ headless Isaac Sim run.
 
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -492,3 +493,81 @@ def test_an_invalid_command_frame_is_rejected_at_construction(urdf_path, gripper
 def test_an_invalid_tool_point_is_rejected_at_construction(urdf_path, gripper):
     with pytest.raises(ValueError, match="tool_point"):
         make_controller(urdf_path, gripper, tool_point="elbow")
+
+
+# --------------------------------------------------------------------------
+# The polar frame must not ratchet
+# --------------------------------------------------------------------------
+
+
+def _target_radius(controller) -> float:
+    position = controller.target_translation
+    return float(np.hypot(position[0], position[1]))
+
+
+@pytest.mark.parametrize("frame", ["polar", "base"])
+def test_swinging_back_and_forth_does_not_walk_the_radius(urdf_path, gripper, frame):
+    """A net-zero commanded arc must leave the radius where it started.
+
+    The bug this guards, reported from live driving as "it runs good but the errors
+    build up and it misbehaves": integrating a polar command by adding
+    ``direction * dt`` steps along the TANGENT of the circle, which always lands
+    outside it -- in both directions, so swinging back does not cancel it. Measured
+    before the fix, with a net-zero arc:
+
+        swing cycle    1     2     3  ...   12
+        radius drift  +1.3  +2.6  +4.0  ... +15.4 mm
+
+    On a working annulus 0.21 m deep that walks the tool out of the reachable set
+    during ordinary driving. ``advance_polar_target`` integrates in polar
+    coordinates instead, where the radius only moves when the radial channel says so.
+    """
+    pos = 0.15
+    cycle = [
+        ("right", 40, np.array([0.0, pos, 0.0, 0.0, 0.0, 0.0, 1.0])),
+        ("left", 40, np.array([0.0, -pos, 0.0, 0.0, 0.0, 0.0, 1.0])),
+    ]
+    _, controller = make_controller(
+        urdf_path, gripper, command_frame=frame, schedule=cycle * 30
+    )
+    start = _target_radius(controller)
+    for _ in range(30 * 80):
+        controller.step(DT)
+    drift = abs(_target_radius(controller) - start)
+    assert drift < 1e-4, f"{frame} walked the radius {drift * 1000:.2f} mm over 30 swings"
+
+
+def test_the_polar_radial_channel_still_moves_the_radius(urdf_path, gripper):
+    """The other half: fixing the ratchet must not freeze the radius entirely."""
+    pos = 0.15
+    _, controller = make_controller(
+        urdf_path,
+        gripper,
+        command_frame="polar",
+        schedule=hold([pos, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], 60),
+    )
+    start = _target_radius(controller)
+    for _ in range(40):
+        controller.step(DT)
+    moved = _target_radius(controller) - start
+    assert moved == pytest.approx(pos * 40 * DT, rel=0.02)
+
+
+def test_the_polar_tangential_channel_is_a_constant_LINEAR_speed(urdf_path, gripper):
+    """Arc length per tick, not angle per tick -- so the stick feels the same
+    whatever radius the tool is at. Asserted because dividing by the wrong radius
+    is an easy slip that only shows up far from the base."""
+    pos = 0.15
+    _, controller = make_controller(
+        urdf_path,
+        gripper,
+        command_frame="polar",
+        schedule=hold([0.0, pos, 0.0, 0.0, 0.0, 0.0, 1.0], 60),
+    )
+    start = controller.target_translation.copy()
+    radius = float(np.hypot(start[0], start[1]))
+    for _ in range(40):
+        controller.step(DT)
+    end = controller.target_translation
+    swept = abs(math.atan2(end[1], end[0]) - math.atan2(start[1], start[0]))
+    assert swept * radius == pytest.approx(pos * 40 * DT, rel=0.02)

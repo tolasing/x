@@ -43,6 +43,7 @@ import numpy as np
 
 from parol6_robot import ARM_JOINT_NAMES
 from parol6_teleop_math import (
+    advance_polar_target,
     apply_command_frame,
     clamp_above_floor,
     leash_rotation,
@@ -340,7 +341,16 @@ class Parol6GamepadController:
 
         command_active = bool(np.linalg.norm(raw_command) > 1e-5)
         if command_active:
-            translation = self.target_translation + linear_command * float(dt)
+            if self.command_frame == "polar":
+                # Integrated in polar coordinates, not as a tangent step: see
+                # advance_polar_target. Adding linear_command * dt here instead
+                # walks the radius outward ~1.3 mm per swing cycle, monotonically,
+                # and that is what "it runs fine at first then misbehaves" was.
+                translation = advance_polar_target(
+                    self.target_translation, raw_command[:3], float(dt)
+                )
+            else:
+                translation = self.target_translation + linear_command * float(dt)
             rotation = self.target_rotation
             rotation_step = angular_command * float(dt)
             if float(np.linalg.norm(rotation_step)) > 1e-9:

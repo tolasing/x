@@ -223,6 +223,57 @@ def polar_heading(tool_position_local: np.ndarray) -> np.ndarray | None:
     return np.array([position[0], position[1]], dtype=np.float64) / radius
 
 
+def advance_polar_target(
+    target_position: np.ndarray, linear: np.ndarray, dt: float
+) -> np.ndarray:
+    """Integrate a polar stick command EXACTLY, in polar coordinates.
+
+    ``linear`` is the raw stick vector read as ``(radial, tangential, vertical)``
+    rates, before any frame conversion. Returns the new target position in the
+    solver's root frame.
+
+    **This exists because adding a tangent vector ratchets.** The obvious
+    implementation -- convert the polar command to a world direction with
+    ``apply_command_frame`` and add ``direction * dt`` to the position -- steps along
+    the *tangent* of the circle, and a tangent step always lands outside it. The
+    error does not cancel when the operator swings back, because the tangent points
+    outward in both directions, so it accumulates monotonically:
+
+        swing cycle    1     2     3  ...   12
+        radius drift  +1.3  +2.6  +4.0  ... +15.4 mm
+
+    Measured with a net-zero commanded arc, so every millimetre of that is error.
+    On an arm whose working annulus is 0.21 m deep it walks the tool out of the
+    reachable set during ordinary driving, which is exactly what "it runs fine at
+    first and then misbehaves" looks like from the sticks. The ``base`` frame drifts
+    0.00 mm over the same schedule.
+
+    Rotating the target about the base by the arc angle instead is exact: the radius
+    then changes only when the radial channel asks it to.
+    """
+    position = np.asarray(target_position, dtype=np.float64)
+    radius = float(np.hypot(position[0], position[1]))
+    if radius < 1e-6:
+        # On the base axis the azimuth is undefined and there is no arc to travel;
+        # fall back to a plain Cartesian step rather than dividing by zero.
+        return position + np.asarray(linear, dtype=np.float64) * float(dt)
+    azimuth = math.atan2(position[1], position[0])
+    radial_rate, tangential_rate, vertical_rate = (float(v) for v in linear[:3])
+
+    new_radius = radius + radial_rate * float(dt)
+    # Arc length -> angle. Taken at the CURRENT radius, which is what makes the
+    # tangential stick a constant linear speed rather than a constant angular one.
+    new_azimuth = azimuth + (tangential_rate * float(dt)) / radius
+    return np.array(
+        [
+            new_radius * math.cos(new_azimuth),
+            new_radius * math.sin(new_azimuth),
+            position[2] + vertical_rate * float(dt),
+        ],
+        dtype=np.float64,
+    )
+
+
 def apply_command_frame(
     linear: np.ndarray,
     angular: np.ndarray,
@@ -262,6 +313,10 @@ def apply_command_frame(
     if frame == "tool":
         return rotation @ linear, rotation @ angular
     if frame == "polar":
+        # The instantaneous DIRECTION of a polar command, which is what the axis
+        # check and the frame tests want. **Do not integrate with this** -- adding
+        # direction * dt steps along the tangent and ratchets the radius outward.
+        # ``advance_polar_target`` is the exact flow and is what the controller uses.
         if tool_position_local is None:
             raise ValueError("the polar frame needs tool_position_local")
         heading = polar_heading(tool_position_local)
