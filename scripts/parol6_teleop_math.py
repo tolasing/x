@@ -169,9 +169,27 @@ def tool_yaw_heading(
     unreachable for any real orthonormal frame and exists only so a degenerate
     matrix cannot divide by zero.
 
-    **The negation on the ``normal`` branch is measured, not inherited.** See the
-    module docstring: the two raw candidates sit at dot -1.000 at every roll, so
-    without it "forward" reverses on the handover between the two grasps.
+    **This function has a discontinuity and cannot be repaired by a sign change.**
+    Found by driving it: pitching the wrist with the D-pad flips the heading through
+    180 degrees at 45 degrees of pitch, so the operator's forward becomes backward
+    mid-motion.
+
+        pitch   reach_h  compl_h   branch   heading
+          40d     0.643    0.766   normal   (+1.000, +0.000)
+          45d     0.707    0.707   normal   (+1.000, +0.000)
+          50d     0.766    0.643    reach   (-1.000, +0.000)  <- flip
+
+    The reason it cannot be fixed here: ``approach`` and ``normal`` are **orthogonal
+    in 3D**, so their horizontal projections are generally not parallel, and in a
+    pitch sweep they are anti-parallel. No fixed negation makes a branch switch
+    between them continuous. The negation below does make the two canonical grasp
+    poses agree, which is what the original test checked -- and that test passed
+    while the arm was unusable, because it compared two *different* rotations rather
+    than sweeping one continuous path.
+
+    Kept for A/B against the ``polar`` frame, which has no such problem because it
+    takes its heading from the tool's position rather than its orientation. Do not
+    make this the default again without a sweep test.
     """
     rotation = np.asarray(tool_rotation, dtype=np.float64)
     reach = rotation @ np.asarray(approach_local, dtype=np.float64)
@@ -185,6 +203,26 @@ def tool_yaw_heading(
     return None
 
 
+def polar_heading(tool_position_local: np.ndarray) -> np.ndarray | None:
+    """Horizontal ``(cos, sin)`` of the tool's own azimuth about the base.
+
+    The heading the ``polar`` frame translates along, and **it is derived from the
+    tool's POSITION, not its orientation**. That is the entire point, and it is what
+    makes the frame immune to the failure that ``tool_yaw_heading`` has: a wrist
+    rotation cannot move the tool's azimuth about the base, so no amount of pitching
+    or rolling can change what the sticks mean.
+
+    Returns ``None`` on the base axis itself, where the azimuth is undefined. The
+    work zone's 0.10 m keep-out radius means the tool should never be there, but the
+    caller falls back to the base frame rather than dividing by zero.
+    """
+    position = np.asarray(tool_position_local, dtype=np.float64)
+    radius = float(np.hypot(position[0], position[1]))
+    if radius < 1e-6:
+        return None
+    return np.array([position[0], position[1]], dtype=np.float64) / radius
+
+
 def apply_command_frame(
     linear: np.ndarray,
     angular: np.ndarray,
@@ -193,17 +231,25 @@ def apply_command_frame(
     *,
     approach_local: np.ndarray,
     normal_local: np.ndarray,
+    tool_position_local: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Re-express a stick command in the requested frame.
 
-    ``base`` pins the axes to the solver's fixed root frame: forward is always root
-    +X however the tool is turned. Correct, but it stops matching what the operator
-    sees the moment the arm is rotated away from its start pose.
+    ``polar`` (the default) is built for **this arm's shape**. Its workspace is an
+    annulus 0.21 m deep spanning +-80 degrees, so a Cartesian sideways push drives
+    the tool outward and runs out of reach almost at once -- measured live: 0.25 m
+    of sideways stick took the radius from 0.227 m to 0.348 m against a 0.3565 m
+    limit and left the work zone. Polar instead sends the sideways stick **around**
+    the base at constant radius and the forward stick **in and out** radially, which
+    is the shape of the space the arm actually has. Rotations stay about the root
+    axes and Z stays world Z.
 
-    ``tool-yaw`` (the default) re-expresses the *translation* in the tool's own
-    heading projected onto the horizontal plane, so forward stays forward as the arm
-    swings, while up stays up and rotations stay about the root axes -- a wrist that
-    redefines its own rotation axes as it turns is far harder to aim.
+    ``base`` pins the axes to the solver's fixed root frame: forward is always root
+    +X however the tool is turned. Predictable, and the right choice if you want the
+    stick axes to mean world axes and nothing else.
+
+    ``tool-yaw`` re-expresses the translation in the tool's own heading. **It has a
+    known discontinuity** -- see ``tool_yaw_heading`` -- and is kept for A/B only.
 
     ``tool`` is the full end-effector body frame, rotations included, which also
     tilts "forward" into the bench when the tool is pitched down.
@@ -215,9 +261,14 @@ def apply_command_frame(
         return linear.copy(), angular.copy()
     if frame == "tool":
         return rotation @ linear, rotation @ angular
-    if frame != "tool-yaw":
+    if frame == "polar":
+        if tool_position_local is None:
+            raise ValueError("the polar frame needs tool_position_local")
+        heading = polar_heading(tool_position_local)
+    elif frame == "tool-yaw":
+        heading = tool_yaw_heading(rotation, approach_local, normal_local)
+    else:
         raise ValueError(f"unknown command frame {frame!r}")
-    heading = tool_yaw_heading(rotation, approach_local, normal_local)
     if heading is None:
         return linear.copy(), angular.copy()
     cos_yaw, sin_yaw = float(heading[0]), float(heading[1])

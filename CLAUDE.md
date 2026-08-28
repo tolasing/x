@@ -1297,6 +1297,85 @@ square arm is a lost DOF that imitates a singularity while `min_sv` stays health
 (measured: `sat=1` at `min_sv` 3.9e-02). That is what `last_saturated_joints` exists
 to tell apart, and it is the common case here rather than an edge case.
 
+### The stick frame flipped 180 degrees, and only live driving found it
+
+`tool_yaw_heading()` picks between two candidate axes -- `approach` and `-normal` --
+by whichever keeps more of itself horizontal. **Measured on a continuous pitch
+sweep, that branch switch reverses the operator's forward at 45 degrees:**
+
+    pitch   reach_h  compl_h   branch   heading
+      40d     0.643    0.766   normal   (+1.000, +0.000)
+      45d     0.707    0.707   normal   (+1.000, +0.000)
+      50d     0.766    0.643    reach   (-1.000, +0.000)  <- flip
+
+It cannot be repaired by a sign change. `approach` and `normal` are **orthogonal in
+3D**, so their horizontal projections are not generally parallel -- in a pitch sweep
+they are anti-parallel. No fixed negation makes a switch between them continuous.
+
+**The test that passed was the wrong test.** It compared `topdown_rotation(roll)`
+against `level_rotation(roll)` -- two *different* rotations that happen to agree at
+dot +1.000 -- and reported continuity while the arm was unusable. The property
+needed is continuity along **one continuous path**, and only a sweep can check it.
+`tests/test_parol6_teleop_math.py` now sweeps pitch and asserts the flip is still
+there, so `tool-yaw` cannot quietly become the default again.
+
+This was found by an operator driving the arm with a pad and reporting "d-pad up is
+fine up to a certain angle, after that the forearm rotates". Neither the scripted
+test, nor `--axis-check`, nor the unit tests caught it, because all three exercise
+poses rather than paths.
+
+### `polar` is the default frame, because the workspace is an annulus
+
+The same session surfaced a second problem, and this one is geometry rather than a
+bug. Pushing sideways in Cartesian Y holds X fixed, so the **radius grows**:
+
+| tick | cmd X | cmd Y | radius from mount | in work zone |
+|---|---|---|---|---|
+| 87 | +0.126 | -0.016 | 0.227 | yes |
+| 89 | +0.125 | -0.106 | 0.249 | yes |
+| 91 | +0.125 | -0.234 | 0.324 | yes |
+| 92 | +0.125 | -0.265 | **0.348** | **no** |
+
+0.25 m of sideways stick took the tool from 0.227 m to 0.348 m against a 0.3565 m
+reach and out of the work zone. On an arm whose reachable set is an annulus 0.21 m
+deep, a Cartesian sideways axis spends its whole travel budget going outward.
+
+So `apply_command_frame` gained a `polar` frame and it is now the default: left
+stick up/down moves **out/in radially**, left/right **swings around the base at
+constant radius**, Z and the rotations are unchanged. Measured on the same push,
+radius went 0.180 -> 0.184 instead of 0.180 -> 0.206.
+
+**Its heading comes from the tool's POSITION about the base, not its orientation**,
+which is what makes the flip above structurally impossible: no wrist rotation can
+change the tool's azimuth. That is asserted directly -- the same pitch sweep that
+flips `tool-yaw` moves the polar heading by less than 0.01.
+
+It also improved the numbers the scripted test already reported: worst `min_sv` rose
+from 3.97e-02 to 7.66e-02 in ordinary driving, and the post-over-drive recovery from
+167 mm with 6.7 mm back along the stick to **169.7 mm with all of it back along the
+stick** -- because in polar, pulling back is radially inward, which always points
+home.
+
+Two things worth keeping in mind about it. The heading updates from the measured
+position each tick, so a swing is integrated as a series of tangent steps and the
+radius creeps outward by ~4 mm over 0.10 m of arc; that is a polygon approximating a
+circle, not a fault. And on the base axis itself the azimuth is undefined --
+`polar_heading()` returns `None` and the caller falls back to the base frame rather
+than dividing by zero, which the 0.10 m keep-out radius should prevent anyway.
+
+### What live driving caught that no automated check did
+
+Worth recording as a class, because this branch has now hit it twice in one session:
+**`--scripted-test`, `--axis-check` and the unit tests all exercise poses; none of
+them exercised a path.** The heading flip needed a continuous sweep. The Cartesian
+sideways problem needed someone to push a stick until it ran out. Both were invisible
+to a check that samples configurations and asserts on each one independently.
+
+`--axis-check` was added during that session and is the right first diagnostic -- it
+drives each channel alone through the real controller and PhysX and prints where the
+tool went -- but note that it too only proved the *instantaneous* mapping correct. It
+reported nine clean rows while the frame was still capable of reversing.
+
 ### `simulation_app.close()` discards the exit code, not just exceptions
 
 `CLAUDE.md` already records that `simulation_app.close()` turns a raised exception

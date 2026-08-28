@@ -54,7 +54,7 @@ from parol6_teleop_math import (
     tool_from_tcp,
 )
 
-COMMAND_FRAMES = ("tool-yaw", "base", "tool")
+COMMAND_FRAMES = ("polar", "base", "tool-yaw", "tool")
 # "tcp" and "frame" currently coincide -- flange_frame() reports a 0.0 m offset,
 # because there is no tool to be offset from. Both are kept so that fitting the
 # SSG-48 is a change to flange_frame() alone, never to the control law.
@@ -144,7 +144,7 @@ class Parol6GamepadController:
         tool_floor_z: float,
         level_floor_z: float,
         flat_floor: bool = False,
-        command_frame: str = "tool-yaw",
+        command_frame: str = "polar",
         tool_point: str = "tcp",
         device: str = "cpu",
         gamepad_override: object | None = None,
@@ -329,6 +329,13 @@ class Parol6GamepadController:
             self.command_frame,
             approach_local=self.flange.approach,
             normal_local=self.flange.normal,
+            # The MEASURED tool point, in the solver's root frame -- which is
+            # base_link, so it is already relative to the mount. The polar frame
+            # takes its heading from here rather than from the tool's orientation,
+            # which is exactly what makes a wrist rotation unable to change what the
+            # sticks mean. Measured rather than commanded: the heading has to follow
+            # where the arm actually is, or a leashed target would steer the frame.
+            tool_position_local=measured_point,
         )
 
         command_active = bool(np.linalg.norm(raw_command) > 1e-5)
@@ -463,14 +470,39 @@ class Parol6GamepadController:
     def mapping_banner(self) -> str:
         floor = self.tool_floor_z - self.mount[2]
         level = self.level_floor_z - self.mount[2]
+        # Read off isaaclab/devices/gamepad/se3_gamepad.py's own bindings, not
+        # assumed: LEFT_STICK_UP -> channel 0, LEFT_STICK_RIGHT -> 1,
+        # RIGHT_STICK_UP -> 2, D-pad right/left -> roll, D-pad down/up -> pitch,
+        # RIGHT_STICK_RIGHT -> yaw. What those channels MEAN depends on the frame,
+        # which is why the first two lines below are per-frame rather than fixed.
+        if self.command_frame == "polar":
+            controls = (
+                "[parol6_teleop] gamepad (POLAR): left stick UP/DOWN = OUT/IN from the "
+                "base, left stick LEFT/RIGHT = SWING around it,\n"
+                "[parol6_teleop]          right stick UP/DOWN = Z, right stick LEFT/RIGHT "
+                "= yaw, D-pad UP/DOWN = pitch, D-pad LEFT/RIGHT = roll.\n"
+            )
+        else:
+            controls = (
+                "[parol6_teleop] gamepad: left stick UP/DOWN = X, left stick LEFT/RIGHT "
+                "= Y, right stick UP/DOWN = Z,\n"
+                "[parol6_teleop]          right stick LEFT/RIGHT = yaw, D-pad UP/DOWN = "
+                "pitch, D-pad LEFT/RIGHT = roll.\n"
+            )
         return (
-            "[parol6_teleop] gamepad: left stick = X/Y, right stick U/D = Z, "
-            "right stick L/R = yaw, D-pad U/D = pitch, D-pad L/R = roll.\n"
-            "[parol6_teleop] the gripper button is read but drives nothing -- this "
+            controls
+            + "[parol6_teleop] the gripper button is read but drives nothing -- this "
             "arm has no gripper (upstream's description ends at the L6 flange).\n"
             "[parol6_teleop] no rebase button -- release the sticks to re-base the "
             "target onto the arm.\n"
-            f"[parol6_teleop] frame={self.command_frame} point={self.tool_point} "
+            + (
+                "[parol6_teleop] WARNING frame=tool-yaw has a MEASURED 180 degree "
+                "heading flip at 45 degrees of wrist pitch: forward becomes backward "
+                "mid-motion. Kept for A/B only -- prefer polar or base.\n"
+                if self.command_frame == "tool-yaw"
+                else ""
+            )
+            + f"[parol6_teleop] frame={self.command_frame} point={self.tool_point} "
             f"speed={self.pos_sensitivity:.3f} m/s {np.rad2deg(self.rot_sensitivity):.0f} deg/s "
             f"lead<={self.lead_limit:.3f} tool floor {floor:.3f} m top-down"
             f"{'' if self.flat_floor else f', falling to {level:.3f} m as the wrist levels'}"

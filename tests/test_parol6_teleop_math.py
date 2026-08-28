@@ -404,3 +404,132 @@ def test_the_round_trip_still_holds_for_a_hypothetical_grafted_tool(flange):
     # commanded grasp point by the full offset and does not shift sideways.
     assert tool[2] == pytest.approx(tcp[2] + 0.10)
     assert np.allclose(tool[:2], tcp[:2], atol=1e-9)
+
+
+# --------------------------------------------------------------------------
+# Frame continuity -- the test that should have existed before anyone drove it
+# --------------------------------------------------------------------------
+
+
+def _pitch_sweep(flange, degrees):
+    """The home rotation, pitched about base Y. One CONTINUOUS path."""
+    base = topdown_rotation(math.radians(-90.0), flange)
+    for d in degrees:
+        yield d, rot_y(math.radians(d)) @ base
+
+
+def rot_y(angle: float) -> np.ndarray:
+    return tm.rodrigues_exp(np.array([0.0, angle, 0.0]))
+
+
+def test_tool_yaw_heading_flips_during_a_pitch_sweep(flange):
+    """Codifies the bug rather than pretending it is fixed.
+
+    Found by driving the arm: the D-pad pitches the wrist and at 45 degrees the
+    stick frame reverses, so forward becomes backward mid-motion. The cause is
+    structural -- ``approach`` and ``normal`` are orthogonal in 3D, so their
+    horizontal projections are anti-parallel in a pitch sweep, and a branch switch
+    between them cannot be made continuous by any fixed sign.
+
+    The ORIGINAL test compared ``topdown_rotation(roll)`` against
+    ``level_rotation(roll)`` -- two different rotations that happen to agree -- and
+    passed while the arm was unusable. This one sweeps a single continuous path,
+    which is the only thing that can catch it.
+
+    Asserted as still-broken so that ``tool-yaw`` cannot quietly become the default
+    again. If someone fixes it, this test fails and should be inverted.
+    """
+    headings = [
+        tm.tool_yaw_heading(rotation, flange.approach, flange.normal)
+        for _, rotation in _pitch_sweep(flange, range(0, 95, 5))
+    ]
+    flips = [
+        i for i in range(1, len(headings)) if float(headings[i] @ headings[i - 1]) < 0.0
+    ]
+    assert flips, "tool-yaw no longer flips -- invert this test and reconsider the default"
+
+
+def test_polar_heading_cannot_flip_during_a_pitch_sweep(flange):
+    """The property the polar frame exists for, asserted on the same sweep.
+
+    Polar takes its heading from the tool's POSITION about the base, so a wrist
+    rotation cannot touch it. Here the position is held fixed while the orientation
+    sweeps through the whole range that breaks tool-yaw.
+    """
+    position = np.array([0.18, 0.0, 0.15])
+    headings = []
+    for _, rotation in _pitch_sweep(flange, range(0, 95, 5)):
+        linear, _ = tm.apply_command_frame(
+            np.array([1.0, 0.0, 0.0]),
+            np.zeros(3),
+            rotation,
+            "polar",
+            approach_local=flange.approach,
+            normal_local=flange.normal,
+            tool_position_local=position,
+        )
+        headings.append(linear)
+    for earlier, later in zip(headings, headings[1:]):
+        assert float(earlier @ later) > 0.99, "the polar frame moved under a pure rotation"
+
+
+def test_polar_swings_around_the_base_and_holds_radius(flange):
+    """Sideways stick must go tangentially, not outward.
+
+    The measured failure it fixes: a Cartesian +Y push from radius 0.227 m reached
+    0.348 m against a 0.3565 m limit within 0.25 m of stick, and left the work zone.
+    """
+    position = np.array([0.18, 0.0, 0.10])
+    sideways, _ = tm.apply_command_frame(
+        np.array([0.0, 1.0, 0.0]),
+        np.zeros(3),
+        topdown_rotation(0.0, flange),
+        "polar",
+        approach_local=flange.approach,
+        normal_local=flange.normal,
+        tool_position_local=position,
+    )
+    radial = position[:2] / np.linalg.norm(position[:2])
+    assert abs(float(sideways[:2] @ radial)) < 1e-9, "sideways has a radial component"
+    assert float(np.linalg.norm(sideways[:2])) == pytest.approx(1.0)
+
+
+def test_polar_forward_is_radially_outward(flange):
+    position = np.array([0.0, 0.18, 0.10])  # tool at 90 degrees round the base
+    forward, _ = tm.apply_command_frame(
+        np.array([1.0, 0.0, 0.0]),
+        np.zeros(3),
+        topdown_rotation(0.0, flange),
+        "polar",
+        approach_local=flange.approach,
+        normal_local=flange.normal,
+        tool_position_local=position,
+    )
+    # Straight out along the tool's own azimuth, which here is +Y.
+    assert np.allclose(forward, [0.0, 1.0, 0.0], atol=1e-9)
+
+
+def test_polar_on_the_base_axis_falls_back_instead_of_dividing_by_zero(flange):
+    assert tm.polar_heading(np.array([0.0, 0.0, 0.2])) is None
+    linear, angular = tm.apply_command_frame(
+        np.array([1.0, 0.0, 0.0]),
+        np.zeros(3),
+        topdown_rotation(0.0, flange),
+        "polar",
+        approach_local=flange.approach,
+        normal_local=flange.normal,
+        tool_position_local=np.array([0.0, 0.0, 0.2]),
+    )
+    assert np.allclose(linear, [1.0, 0.0, 0.0])
+
+
+def test_polar_without_a_position_is_rejected(flange):
+    with pytest.raises(ValueError, match="tool_position_local"):
+        tm.apply_command_frame(
+            np.array([1.0, 0.0, 0.0]),
+            np.zeros(3),
+            topdown_rotation(0.0, flange),
+            "polar",
+            approach_local=flange.approach,
+            normal_local=flange.normal,
+        )

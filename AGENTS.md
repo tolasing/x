@@ -332,10 +332,27 @@ solver-frame residual 0.0 mm every phase; the tool floor engages and holds at
 68.9 mm of descent; a sustained sideways push ends against `joint1`'s limit and is
 reported as `sat=1` rather than mistaken for a singularity.
 
-Two defaults are sized to this arm and must not be copied from the Arctos:
-`--home-yaw` is **−90°** (where stick-forward is world +X) and the home pose sits
-**0.18 m** from the mount, not 0.25 — at 0.25 the scripted test's own +X phase lands
-past the reach envelope.
+**`--gamepad-frame` defaults to `polar`**, which is not what the other two arms
+use. Left stick up/down moves the tool **out/in radially** from the base and
+left/right **swings around it at constant radius**; Z and the rotations are
+unchanged. That matches this arm's annular workspace — a Cartesian sideways push
+holds X fixed and therefore drives the radius outward, and measured live it left the
+work zone after 0.25 m of stick. `base` is the predictable fixed-world-axis
+alternative. **`tool-yaw` has a measured 180° heading flip at 45° of wrist pitch**
+and is kept for A/B only; do not make it the default again without a sweep test.
+
+`--axis-check` is the first thing to run if the controls feel wrong: it drives each
+gamepad channel on its own through the real controller and PhysX and prints where
+the end effector actually went, with no pad and no display needed. Note it proves
+the *instantaneous* mapping only — it reported nine clean rows while `tool-yaw` was
+still capable of reversing mid-motion.
+
+Two more defaults are sized to this arm and must not be copied from the Arctos:
+`--home-yaw` is **−90°** and the home pose sits **0.18 m** from the mount, not 0.25 —
+at 0.25 the scripted test's own +X phase lands past the reach envelope. `--home-yaw`
+no longer affects the stick mapping under `polar` (the heading comes from position),
+only the grasp orientation; a roll equal to the home point's own azimuth has no IK
+solution and is nudged a few degrees with a printed note.
 
 The gripper button is read and reported but **drives nothing**; there are no jaw
 DOFs on this articulation.
@@ -389,7 +406,7 @@ When a normal development Python with the optional dependencies is present, also
 ruff check scripts tests
 ```
 
-400 tests currently pass. `ruff` is **not installed in this container**; run it
+406 tests currently pass. `ruff` is **not installed in this container**; run it
 wherever it is available. Every test module is pure Python and needs no Isaac
 Sim in the process, by design.
 

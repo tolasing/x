@@ -87,16 +87,18 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--gamepad-frame",
-        choices=("tool-yaw", "base", "tool"),
-        default="tool-yaw",
+        choices=("polar", "base", "tool-yaw", "tool"),
+        default="polar",
         help=(
-            "frame the sticks translate in. 'tool-yaw' (default) follows the tool's heading "
-            "about the vertical -- taken from the arm's MEASURED approach/normal axes, not "
-            "from raw URDF column indices -- so pushing forward keeps moving the tool the "
-            "way it is pointing after you rotate the arm, while up stays up and rotations "
-            "stay about the base axes. 'base' pins the axes to the fixed root frame. 'tool' "
-            "is the full end-effector body frame, which also tilts 'forward' into the bench "
-            "when the tool is pitched down"
+            "frame the sticks translate in. 'polar' (default) is built for this arm's "
+            "annular workspace: left stick up/down moves OUT/IN radially from the base and "
+            "left/right SWINGS around it at constant radius, so the sticks follow the shape "
+            "the arm actually has. A Cartesian sideways push instead drives the tool outward "
+            "-- measured live, 0.25 m of stick took the radius from 0.227 to 0.348 m against "
+            "a 0.3565 m limit and left the work zone. 'base' pins the axes to the fixed root "
+            "frame, which is the most predictable option. 'tool-yaw' follows the tool's "
+            "orientation and HAS A MEASURED 180 degree flip at 45 degrees of wrist pitch; it "
+            "is kept for A/B only. 'tool' is the full end-effector body frame"
         ),
     )
     parser.add_argument(
@@ -174,7 +176,11 @@ def _parse_args() -> argparse.Namespace:
             "yaw of the homing grasp, which fixes the initial stick mapping. At -90 degrees "
             "the top-down heading is world +X, so stick-forward drives away from the operator "
             "across the table's depth. Pinned rather than fanned on purpose: a yaw fan returns "
-            "whichever solution is best conditioned and leaves the mapping arbitrary"
+            "whichever solution is best conditioned and leaves the mapping arbitrary. "
+            "NOTE --scripted-test is calibrated for the default -90: at other yaws the "
+            "stick's forward points along a direction the arm has little room in, and "
+            "its tracked-fraction assertion fails on the envelope rather than on a "
+            "fault. Use --axis-check to compare mappings across yaws instead"
         ),
     )
     parser.add_argument(
@@ -213,6 +219,16 @@ def _parse_args() -> argparse.Namespace:
             "video -- so there is much less reason to touch it here. Doing so re-derives the "
             "URDF AND invalidates the cached USD import (a 9 MB re-import), and every "
             "recorded reach number rests on the shipped value"
+        ),
+    )
+    parser.add_argument(
+        "--axis-check",
+        action="store_true",
+        help=(
+            "drive each gamepad channel ON ITS OWN through a fake pad and report where "
+            "the end effector actually went, in world axes. The direct answer to 'the "
+            "controls feel wrong': it separates a stick/axis mapping fault from the "
+            "frame, from the envelope, and from the pad itself. Needs no display and no pad"
         ),
     )
     parser.add_argument(
@@ -265,6 +281,8 @@ from parol6_robot import (  # noqa: E402
     build_parol6_usd,
 )
 from parol6_scene import (  # noqa: E402
+    WORK_ZONE_AZIMUTH_RAD,
+    WORK_ZONE_KEEP_OUT_M,
     WORK_ZONE_RADIUS_M,
     WORK_ZONE_X,
     Parol6MountConfig,
@@ -275,6 +293,7 @@ from parol6_teleop_math import (  # noqa: E402
     LEVEL_FLOOR_M,
     TOPDOWN_FLOOR_M,
     rodrigues_log,
+    tool_yaw_heading,
 )
 from bench_reach import SINGULARITY_FLOOR  # noqa: E402
 
@@ -348,6 +367,52 @@ def _home_targets(mount: Parol6MountConfig) -> tuple[float, float, float]:
     return float(home_x), float(ARGS.home_y), float(floor)
 
 
+# The dead band around roll == azimuth, and how far to step out of it. Measured at
+# the default home point (radius 0.18, azimuth 0): rolls of -2, -1, 0, +1 and +2
+# degrees all fail while -5 and +5 solve at an identical min_sv of 0.1138.
+HOME_YAW_NUDGE_DEG = (0.0, 5.0, -5.0, 10.0, -10.0)
+
+
+def _solve_home(solver, flange, rotation_fn, local_home, home_yaw: float):
+    """Solve the homing pose, stepping out of the roll/azimuth degeneracy if needed.
+
+    Returns ``(q, min_sv, roll_actually_used)``.
+
+    ``--home-yaw`` pins the roll rather than fanning it, because the roll fixes the
+    initial stick mapping and a fan would return whichever solution happened to be
+    best conditioned. But **the roll that equals the cell's azimuth has no solution**
+    -- the reference axis lies along the radial direction there and the base yaw and
+    the flange roll line up. CLAUDE.md records this costing a whole sweep (0 of 84
+    cells) when ``arctos_probe``'s coupling of the two angles was ported across.
+
+    It bites here too, and in the most user-facing way possible: the home point sits
+    at azimuth 0 by default, so ``--home-yaw 0`` -- a perfectly reasonable request,
+    it points stick-forward along the table's length -- lands exactly on it and the
+    run died with a bare "no IK solution" after 30 seconds of Isaac Sim startup.
+
+    So nudge. A few degrees clears the band, the conditioning is unchanged, and a
+    5 degree rotation of the stick heading is imperceptible. Report it, because the
+    operator asked for a specific mapping and is getting one very slightly different.
+    """
+    for offset_deg in HOME_YAW_NUDGE_DEG:
+        roll = home_yaw + math.radians(offset_deg)
+        q_home, home_sv = best_conditioned_grasp(
+            solver, flange, rotation_fn, local_home, rolls=(roll,)
+        )
+        if q_home is not None:
+            if offset_deg:
+                print(
+                    f"[parol6_teleop] --home-yaw {math.degrees(home_yaw):+.1f} deg has no "
+                    f"solution at this home point: it equals the point's own azimuth, "
+                    f"where the base yaw and the flange roll line up. Using "
+                    f"{math.degrees(roll):+.1f} deg instead ({offset_deg:+.0f} deg off); "
+                    "the stick mapping is rotated by that much and nothing else changes.",
+                    flush=True,
+                )
+            return q_home, home_sv, roll
+    return None, -1.0, home_yaw
+
+
 def _joint_command(dof_names: list[str], arm_q) -> np.ndarray:
     """Build a full DOF command, filling slots by name rather than by index.
 
@@ -363,14 +428,31 @@ def _joint_command(dof_names: list[str], arm_q) -> np.ndarray:
 
 
 def _debug_line(controller, mount: Parol6MountConfig) -> str:
+    """One line per second while ``--debug-input`` is on.
+
+    ``measured`` and ``heading`` were added while diagnosing a report that rotating
+    the wrist also translated the arm. Without the measured tool pose beside the
+    commanded one there is no way to tell a control-law fault from the arm simply
+    failing to hold position, and without the heading there is no way to see the
+    ``tool-yaw`` frame turning underneath the sticks -- which is the mechanism that
+    turns a pure rotation command into apparent translation on the NEXT push.
+    """
     world = controller.last_world_translation
+    measured = controller.last_measured_tool_world
+    heading = tool_yaw_heading(
+        controller.target_rotation, controller.flange.approach, controller.flange.normal
+    )
+    heading_text = (
+        f"({heading[0]:+.2f},{heading[1]:+.2f})" if heading is not None else "(undefined)"
+    )
     return (
         f"[parol6_teleop] command={np.array2string(controller.last_command, precision=3)} "
-        f"grip={int(controller.last_gripper_toggle)}(inert) "
         f"lead={controller.last_lead:.4f} "
         f"rot_lead={controller.last_rot_lead:.4f} ik_err={controller.last_ik_error:.2e} "
-        f"iters={controller.last_ik_iterations} min_sv={controller.min_singular_value:.3e} "
-        f"world=({world[0]:+.3f},{world[1]:+.3f},{world[2]:+.3f}) "
+        f"min_sv={controller.min_singular_value:.3e} "
+        f"cmd=({world[0]:+.3f},{world[1]:+.3f},{world[2]:+.3f}) "
+        f"measured=({measured[0]:+.3f},{measured[1]:+.3f},{measured[2]:+.3f}) "
+        f"heading={heading_text} "
         f"floor={int(controller.last_floor_clamped)} sat={controller.last_saturated_joints} "
         f"zone={int(mount.in_work_zone(float(world[0]), float(world[1])))}"
     )
@@ -469,6 +551,104 @@ def _scripted_schedule(controller) -> list[tuple[str, int, np.ndarray]]:
     ]
 
 
+
+# Channels of Se3Gamepad's 7-vector, and the physical control each is bound to.
+# Read off isaaclab/devices/gamepad/se3_gamepad.py rather than assumed.
+AXIS_CHECK_CHANNELS = (
+    ("left stick UP", 0, +1.0, "translation"),
+    ("left stick DOWN", 0, -1.0, "translation"),
+    ("left stick RIGHT", 1, +1.0, "translation"),
+    ("left stick LEFT", 1, -1.0, "translation"),
+    ("right stick UP", 2, +1.0, "translation"),
+    ("right stick DOWN", 2, -1.0, "translation"),
+    ("D-pad RIGHT", 3, +1.0, "rotation"),
+    ("D-pad DOWN", 4, +1.0, "rotation"),
+    ("right stick RIGHT", 5, +1.0, "rotation"),
+)
+
+
+def _axis_label(vector) -> str:
+    """Nearest world axis, and how cleanly the motion lies along it."""
+    magnitude = float(np.linalg.norm(vector))
+    if magnitude < 1e-4:
+        return "(no motion)"
+    unit = np.asarray(vector, dtype=np.float64) / magnitude
+    names = ("+X", "-X", "+Y", "-Y", "+Z", "-Z")
+    axes = np.array(
+        [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]], dtype=np.float64
+    )
+    scores = axes @ unit
+    best = int(np.argmax(scores))
+    return f"{names[best]} ({scores[best]:.2f} pure)"
+
+
+def _run_axis_check(world, controller, robot, tool, dof_names, q_home, render) -> int:
+    """Push each stick channel alone and report where the end effector went.
+
+    **The check that should have existed before anyone drove this.** The control
+    law's software mapping is covered by the scripted test, and Isaac Lab's own
+    stick bindings are readable in its source, but nothing joined the two end to
+    end: which physical control moves the tool which way, measured in PhysX. Asked
+    that question directly, the honest answer was that the banner had been copied
+    from another arm and never verified.
+
+    Each channel is driven on its own from the same homed pose, so the rows are
+    independent and a swapped or inverted axis shows up as a wrong label rather
+    than as a feeling. Rotation channels report the tool's own axis-angle change.
+    """
+    ticks = 45
+    print()
+    print("=== axis check: each channel driven alone from the home pose ===")
+    print(f"frame={controller.command_frame}  home_yaw={ARGS.home_yaw:+.1f} deg  {ticks} ticks each")
+    print("A 'translation' row should name a world axis; the frame decides WHICH.")
+    print()
+    print(f"{'control':>20}  {'ch':>2}  {'measured world delta':>26}  {'lands on':>16}  {'sat':>3}")
+
+    for label, channel, sign, kind in AXIS_CHECK_CHANNELS:
+        # Re-home between rows so every channel starts from the same pose.
+        robot.set_dof_position_targets(_joint_command(dof_names, q_home))
+        for _ in range(ARGS.home_steps):
+            world.step(render=render)
+        controller.reset()
+
+        vector = np.zeros(7, dtype=np.float64)
+        vector[6] = 1.0
+        rate = controller.pos_sensitivity if kind == "translation" else controller.rot_sensitivity
+        vector[channel] = sign * rate
+        controller.gamepad = ScriptedGamepadStub([(label, ticks + 5, vector)])
+
+        start = _as_numpy(tool.get_world_poses()[0])[0].copy()
+        start_rot = np.asarray(
+            controller.solver.forward(controller._measured_chain_q()).rotation, dtype=np.float64
+        )
+        for _ in range(ticks):
+            controller.step(float(world.get_physics_dt()))
+            world.step(render=render)
+        end = _as_numpy(tool.get_world_poses()[0])[0]
+        end_rot = np.asarray(
+            controller.solver.forward(controller._measured_chain_q()).rotation, dtype=np.float64
+        )
+
+        if kind == "translation":
+            delta = end - start
+            measured = f"({delta[0]:+.4f},{delta[1]:+.4f},{delta[2]:+.4f}) m"
+            lands = _axis_label(delta)
+        else:
+            delta = rodrigues_log(end_rot @ start_rot.T)
+            measured = f"({delta[0]:+.4f},{delta[1]:+.4f},{delta[2]:+.4f}) rad"
+            lands = _axis_label(delta)
+        print(
+            f"{label:>20}  {channel:>2}  {measured:>26}  {lands:>16}  "
+            f"{controller.last_saturated_joints:>3}",
+            flush=True,
+        )
+
+    print()
+    print("If a translation row is blank or names an unexpected axis, that is the")
+    print("mapping. If every row is tiny, it is the envelope -- check the sat column.")
+    return 0
+
+
 def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
     """Headless, hardware-free check of the whole control law.
 
@@ -548,6 +728,36 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
             np.asarray(end_pose.rotation, dtype=np.float64) @ start_rotation.T
         )
         expected_dpos = vector[:3] * phase_dt
+        if ARGS.gamepad_frame in ("tool-yaw", "polar"):
+            # Both of these translate along a HEADING rather than along raw stick
+            # axes, so the expectation has to be rotated to match.
+            #
+            # polar: the heading is the tool's own azimuth about the base, which at
+            #   the home point is 0 -- the home sits straight out along +X -- so the
+            #   expectation is unrotated and the +X assertions hold as written.
+            # tool-yaw: the heading is set by --home-yaw. Comparing against raw
+            #   stick axes only happens to be right at the -90 degree default; at
+            #   --home-yaw 0 it is world +Y, and the check reported "+X went the
+            #   wrong way" about an arm doing exactly what was asked.
+            heading = (
+                # The tool's azimuth about the base AT THE START OF THIS PHASE.
+                # Not the home azimuth: polar's heading follows the tool, so after
+                # a phase that swung the arm the next phase's "forward" is a
+                # different world direction. start_translation is already in the
+                # solver's root frame, which is the mount, so this is exact.
+                math.atan2(start_translation[1], start_translation[0])
+                if ARGS.gamepad_frame == "polar"
+                else math.radians(ARGS.home_yaw) + math.pi / 2.0
+            )
+            cos_h, sin_h = math.cos(heading), math.sin(heading)
+            expected_dpos = np.array(
+                [
+                    cos_h * expected_dpos[0] - sin_h * expected_dpos[1],
+                    sin_h * expected_dpos[0] + cos_h * expected_dpos[1],
+                    expected_dpos[2],
+                ],
+                dtype=np.float64,
+            )
         expected_drot = vector[3:6] * phase_dt
 
         # A9: the solver frame really is the world frame, offset by the mount.
@@ -929,12 +1139,19 @@ def main() -> int:
         [home_x, home_y, mount.surface_z + ARGS.home_height], dtype=np.float64
     )
     local_home = world_home - np.array(mount.mount_position, dtype=np.float64)
-    q_home, home_sv = best_conditioned_grasp(
-        solver, flange, rotation_fn, local_home, rolls=(home_yaw,)
+    q_home, home_sv, home_yaw_used = _solve_home(
+        solver, flange, rotation_fn, local_home, home_yaw
     )
     if q_home is None:
+        azimuth = math.degrees(math.atan2(local_home[1], local_home[0]))
         raise RuntimeError(
-            f"no {ARGS.approach} IK solution at the home point {tuple(world_home)}"
+            f"no {ARGS.approach} IK solution at the home point {tuple(world_home)} "
+            f"for any roll near --home-yaw {ARGS.home_yaw:+.1f} deg. The home point "
+            f"sits at azimuth {azimuth:+.1f} deg and radius "
+            f"{math.hypot(local_home[0], local_home[1]):.3f} m; the working annulus "
+            f"is {WORK_ZONE_KEEP_OUT_M:.2f}..{WORK_ZONE_RADIUS_M:.2f} m over "
+            f"+-{math.degrees(WORK_ZONE_AZIMUTH_RAD):.0f} deg. Move --home-x/--home-y "
+            "inside it, or lower --home-height"
         )
     robot.set_dof_position_targets(_joint_command(dof_names, q_home))
     for _ in range(ARGS.home_steps):
@@ -950,7 +1167,7 @@ def main() -> int:
     tool_error = float(np.linalg.norm(_as_numpy(tool.get_world_poses()[0])[0] - world_home))
     print(
         f"[parol6_teleop] home {ARGS.approach} at {ARGS.home_height:.3f} m above the surface, "
-        f"yaw {ARGS.home_yaw:+.1f} deg, min_sv {home_sv:.4f}",
+        f"yaw {math.degrees(home_yaw_used):+.1f} deg, min_sv {home_sv:.4f}",
         flush=True,
     )
     print(
@@ -980,11 +1197,15 @@ def main() -> int:
         flat_floor=ARGS.flat_floor,
         command_frame=ARGS.gamepad_frame,
         tool_point=ARGS.tool_point,
-        gamepad_override=ScriptedGamepadStub([]) if ARGS.scripted_test else None,
+        gamepad_override=(
+            ScriptedGamepadStub([]) if (ARGS.scripted_test or ARGS.axis_check) else None
+        ),
     )
     print(controller.mapping_banner(), flush=True)
 
     try:
+        if ARGS.axis_check:
+            return _run_axis_check(world, controller, robot, tool, dof_names, q_home, render)
         if ARGS.scripted_test:
             return _run_scripted_test(world, controller, robot, tool, mount, dof_names)
         if not ARGS.headless:
