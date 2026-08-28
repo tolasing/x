@@ -1246,16 +1246,16 @@ articulation:
 
 ### Teleoperation
 
-Same control law as the B601's `--gamepad` and the Arctos's. Four things differ, and
-two of them were measured rather than assumed:
+Same control law as the B601's `--gamepad` and the Arctos's. Five things differ, and
+most of them had to be measured rather than reasoned about:
 
-**The heading sign was re-derived and came out the same.** The Arctos negates its
-`normal` branch because its two candidates point in opposite directions -- a property
-of one arm's measured axes, not a rule. Measured here (approach = local -Z, spread
-+X, normal -Y), the raw branches sit at dot **-1.000** at every roll, so the negation
-is needed here too. With it, the top-down and level headings agree at dot **+1.000**
-at every roll, and `--home-yaw` defaults to **-90 deg** where stick-forward is world
-+X. Same conclusions as the Arctos, reached independently.
+**The stick frame is `polar`, not `tool-yaw`.** This is the big one and it is not a
+preference: `tool-yaw` reverses at 45 degrees of wrist pitch and a Cartesian sideways
+axis walks the tool out of the annulus. Both are documented at length above. The
+Arctos's careful heading-sign derivation *does* port -- the raw branches sit at dot
+-1.000 at every roll here too, so its negation is needed -- but that only makes the
+two canonical grasp poses agree and does nothing for the poses between them. **Porting
+a fix without porting its test is how that went unnoticed.**
 
 **The height floor runs the other way**, per the clearance ladder above.
 
@@ -1277,15 +1277,20 @@ What `--scripted-test` measures:
 | home pose | tool 0.2 mm, joint 0.0011 rad, solver FK 0.01 mm, `min_sv` 0.114 |
 | +X tracked fraction at 0.15 m/s | **0.94** |
 | idle droop after release | 0.1-0.9 mm, of which **0.00 mm** in the settled second half |
-| worst `min_sv`, ordinary driving | **3.97e-02** |
-| worst `min_sv`, deliberate over-drive | **3.58e-02** |
-| responsiveness after the over-drive | **167 mm, 0.74 of commanded** |
+| worst `min_sv`, ordinary driving | **7.66e-02** |
+| worst `min_sv`, deliberate over-drive | **6.18e-02** |
+| responsiveness after the over-drive | **169.7 mm, 0.75 of commanded, all of it back along the stick** |
 | solver-frame residual against the PhysX tool pose | **0.0 mm**, every phase |
 | floor engagement | engages and holds at 68.9 mm of descent |
+| polar radius drift, 30 net-zero swing cycles | **-0.000 mm** |
 
-**Both `min_sv` figures stay an order of magnitude above `SINGULARITY_FLOOR`, which
-the Arctos's do not** (1.7e-03 ordinary, 4.8e-06 over-driven). Do not read that as
-this controller being safer -- it is the same controller on a shorter arm. The
+All measured under the shipped `polar` frame. Under the earlier Cartesian default the
+first three read 3.97e-02, 3.58e-02 and 167 mm with only 6.7 mm back along the stick --
+polar improves them because pulling back is radially inward, which always points home.
+
+**Both `min_sv` figures stay well above `SINGULARITY_FLOOR`, which the Arctos's do
+not** (1.7e-03 ordinary, 4.8e-06 over-driven). Do not read that as this controller
+being safer -- it is the same controller on a shorter arm. The
 working annulus is only 0.21 m deep, so the leash and the target re-base retire an
 over-drive long before the elbow can straighten. **The envelope defends the
 conditioning.** `min_sv` is still reported and not gated, because the *policy* is
@@ -1430,6 +1435,31 @@ This is not a footnote: it cost a debugging cycle on this branch directly. The f
 and reported **exit 0 with no traceback at all**, which reads exactly like "the app
 started and stopped".
 
+### Driving it is a test that none of the automated checks replace
+
+Two of this branch's three real control bugs were found by a person with a pad in
+about ten minutes, after every automated check was green:
+
+| symptom reported | actual fault |
+|---|---|
+| "d-pad up is fine to a certain angle, after that the forearm rotates" | `tool_yaw_heading` reverses at 45 deg of pitch |
+| "left/right also moves the eef forward" | not true -- X held to 1 mm; the *arm* swings. But it exposed the radius growing 0.227 -> 0.348 m |
+| "runs good but the errors build up and it misbehaves" | the polar tangent-step ratchet, +1.3 mm per swing cycle |
+
+The third was a bug this file had already described and dismissed. Note also that the
+operator's second report was **wrong about the mechanism and right that something was
+wrong** -- the telemetry contradicted the stated symptom and still led to a real
+fault. Take the report as evidence, then measure rather than argue.
+
+`--axis-check` exists because of this session and is the right first diagnostic: it
+drives each gamepad channel alone through the real controller and PhysX and prints
+where the tool went, with no pad and no display. But it shares the blind spot --
+it printed nine clean rows while the frame could still reverse mid-motion.
+
+`--debug-input` prints commanded *and* measured tool pose plus the live heading, which
+is what let a report of "wrong axis" be separated from the frame, from the envelope
+and from the pad in a single pass.
+
 ### What is still assumed, and what is not done
 
 - **The joint limits**, though far less so than the Arctos's -- upstream publishes
@@ -1442,6 +1472,11 @@ started and stopped".
   1.1 m away, which yanks the arm, and 0.5 kg and 1.0 kg return identical numbers.
   The vendor's "1 kg near base, 0.5 kg across the workspace" is therefore quoted, not
   measured, and the derived effort table's most interesting prediction is untested.
+- **The tangential stick is a constant *linear* speed**, so it sweeps angle faster
+  the nearer the tool is to the base (`rate * dt / radius`). Deliberate -- the stick
+  then feels the same at any radius -- but untested against an operator's preference,
+  and constant angular speed is a one-line change if it feels twitchy near the
+  keep-out radius.
 - **There is no gripper.** The SSG-48 (Apache-2.0, `gripper` + prismatic `jaw1`/`jaw2`
   at +-0.024 m + a `tcp` frame link) is ready to graft onto `L6`. Grafting it
   re-derives the flange clearance and the TCP offset; the seam is
