@@ -115,6 +115,15 @@ from parol6_asset import (
     SOURCE_URDF,
     ensure_parol6_asset,
 )
+from parol6_gripper import (  # noqa: F401  (JAW_* re-exported for resolve-by-name)
+    JAW_CLOSED_M,
+    JAW_JOINT_NAMES,
+    JAW_OPEN_M,
+    TOOL_LINK_NAMES,
+    UPSTREAM_TCP_OFFSET_M,
+    Ssg48Config,
+    graft_onto,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -124,10 +133,18 @@ DERIVED_USD_DIR = DERIVED_DIR / "usd"
 ROBOT_NAME = "Parol6_Fixed"
 
 BASE_LINK_NAME = "base_link"
-# There is no gripper: upstream's description ends at the L6 flange. The SSG-48
-# gripper is published separately (Apache-2.0) with its arm links stripped out,
-# ready to graft here, and is deliberately not part of this pass. See SOURCE.md.
+# The **solver** frame, and it stays the bare flange even with a tool fitted: every
+# Jacobian and conditioning number on this branch is referenced to it, and the tool
+# enters as an offset through ``flange_frame().offset`` rather than by moving the
+# frame. That is the seam ``parol6_teleop_math.tcp_offset_vector()`` was written for.
 TOOL_LINK_NAME = "L6"
+# The controlled point when a tool is fitted -- upstream's own frame, at the
+# fingertip plane. ``TOOL_NONE`` leaves it absent and the offset at zero.
+TCP_LINK_NAME = "tool_tcp"
+
+TOOL_NONE = "none"
+TOOL_SSG48 = "ssg48"
+TOOL_CHOICES = (TOOL_NONE, TOOL_SSG48)
 
 # Upstream's joint names, which collide with its link names. Repair (2) renames
 # them; nothing downstream of build_parol6_urdf() should ever see these again.
@@ -206,6 +223,12 @@ class Parol6UrdfConfig:
     motor_holding_torque_nm: float = 0.50
     drivetrain_efficiency: float = 0.80
     max_velocity: float = UPSTREAM_MAX_VELOCITY
+    # The SSG-48 is fitted by default. `target_total_mass_kg` remains the **arm's**
+    # 5.5 kg: the mass rescale runs before the graft, so the gripper's own published
+    # 400 g is added on top rather than being scaled by a factor derived for the arm.
+    # `total_mass_kg` is what PhysX should then report.
+    tool: str = TOOL_SSG48
+    gripper: Ssg48Config = field(default_factory=Ssg48Config)
 
     def __post_init__(self) -> None:
         if self.target_total_mass_kg <= 0.0:
@@ -242,6 +265,37 @@ class Parol6UrdfConfig:
             )
         if self.max_velocity <= 0.0:
             raise ValueError(f"max_velocity must be positive, got {self.max_velocity}")
+        if self.tool not in TOOL_CHOICES:
+            raise ValueError(f"tool must be one of {TOOL_CHOICES}, got {self.tool!r}")
+
+    @property
+    def has_tool(self) -> bool:
+        return self.tool != TOOL_NONE
+
+    @property
+    def total_mass_kg(self) -> float:
+        """Arm plus tool -- what ``parol6_sim_check`` reads back off PhysX."""
+        tool_mass = self.gripper.total_mass_kg if self.has_tool else 0.0
+        return float(self.target_total_mass_kg) + float(tool_mass)
+
+    @property
+    def nominal_tcp_offset_m(self) -> float:
+        """Upstream's *published* TCP distance, and 0.0 with no tool fitted.
+
+        **Not the effective offset**, and deliberately named so nothing reads it as
+        one. Upstream's 0.105 m is measured from the ``L6`` in *their* source package,
+        which is a different part from the one this repo's arm uses; the graft then
+        seats the tool clear of the arm's own casting and the real distance is that
+        seating offset plus this. ``parol6_probe.flange_frame()`` measures the real
+        one out of the derived URDF and is the only thing that should be trusted for
+        it -- see ``parol6_gripper.seating_offset()``.
+        """
+        return float(UPSTREAM_TCP_OFFSET_M) if self.has_tool else 0.0
+
+    @property
+    def dof_names(self) -> tuple[str, ...]:
+        """Every driven DOF, in URDF order. Resolve by name, never by index."""
+        return (*ARM_JOINT_NAMES, *JAW_JOINT_NAMES) if self.has_tool else ARM_JOINT_NAMES
 
     def limit_rad(self, joint_name: str) -> tuple[float, float]:
         return self.joint_limits_rad[joint_name]
@@ -528,7 +582,13 @@ def build_parol6_urdf(config: Parol6UrdfConfig | None = None) -> Path:
     defined = _check_materials_are_defined(robot)
     rewritten = _rewrite_mesh_uris(robot)
     bounded = _bound_arm_joints(robot, config)
+    # Before the graft, deliberately: the factor is derived from the arm's own link
+    # masses against the vendor's 5.5 kg, and including the gripper's separately
+    # published 400 g in that total would rescale a figure that is already correct.
     factor = _rescale_masses(robot, config)
+    tool_links, tool_offset = (
+        graft_onto(robot, config.gripper) if config.has_tool else (0, 0.0)
+    )
 
     robot.set("name", ROBOT_NAME)
 
@@ -548,7 +608,12 @@ def build_parol6_urdf(config: Parol6UrdfConfig | None = None) -> Path:
         f"world link stripped, {renamed} joints renamed, "
         f"{materials} materials named ({defined} defined), "
         f"{rewritten} mesh paths rewritten, {bounded} joints bounded, "
-        f"mass x{factor:.4f} -> {config.target_total_mass_kg:.2f} kg)",
+        f"mass x{factor:.4f} -> {config.target_total_mass_kg:.2f} kg, "
+        f"tool {config.tool} (+{tool_links} links, "
+        f"{config.gripper.total_mass_kg if config.has_tool else 0.0:.3f} kg, "
+        f"seated {tool_offset * 1000:.1f} mm off the flange, TCP "
+        f"{(tool_offset + UPSTREAM_TCP_OFFSET_M) * 1000 if config.has_tool else 0.0:.1f} mm) "
+        f"-> {config.total_mass_kg:.2f} kg total)",
         flush=True,
     )
     return target

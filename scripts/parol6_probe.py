@@ -150,6 +150,9 @@ MIN_HEIGHT_ABOVE_BASE_M = 0.0261
 
 # The joint whose rotation axis defines the flange, and the link it drives.
 FLANGE_JOINT_NAME = "joint6"
+# The fixed joint a grafted tool hangs its own working frame off. Absent on the bare
+# arm, in which case the TCP offset is 0.0 and the tool point is the flange origin.
+TCP_JOINT_NAME = "tool_tcp_joint"
 
 
 class FlangeFrame:
@@ -226,7 +229,42 @@ def flange_frame(urdf_path: Path) -> FlangeFrame:
     reference = np.array([1.0, 0.0, 0.0])
     if abs(float(np.dot(reference, outward))) > 0.9:
         reference = np.array([0.0, 1.0, 0.0])
-    return FlangeFrame(outward, reference, offset=0.0)
+    return FlangeFrame(outward, reference, offset=_tcp_offset(robot, outward))
+
+
+def _tcp_offset(robot: ElementTree.Element, approach: np.ndarray) -> float:
+    """Distance from the flange origin to the tool's own TCP frame, or 0.0 bare.
+
+    **Measured out of the description, not passed in**, so it cannot disagree with
+    the URDF the solver is built from -- the same reason the approach axis above is
+    derived twice and cross-checked rather than transcribed. With no tool grafted
+    there is no ``tool_tcp`` link and this is 0.0, which is the value this function
+    hard-coded while the branch had no gripper at all.
+
+    Raises if the TCP does not lie along the approach axis. It has no business
+    anywhere else: a sideways TCP would mean the fingers do not point where the
+    flange does, and every grasp pose built by ``topdown_rotation`` and
+    ``level_rotation`` assumes they do.
+    """
+    joint = robot.find(f"./joint[@name='{TCP_JOINT_NAME}']")
+    if joint is None:
+        return 0.0
+    origin = joint.find("origin")
+    if origin is None:
+        raise RuntimeError(f"{TCP_JOINT_NAME} has no <origin> to read the TCP offset from")
+    offset = np.array([float(v) for v in origin.get("xyz", "0 0 0").split()])
+    distance = float(np.linalg.norm(offset))
+    if distance < 1e-9:
+        return 0.0
+    alignment = float(np.dot(offset / distance, approach))
+    if alignment < 0.999:
+        raise RuntimeError(
+            f"{TCP_JOINT_NAME}'s offset {tuple(offset)} is "
+            f"{math.degrees(math.acos(min(1.0, abs(alignment)))):.1f} deg off the flange "
+            "approach axis; the grasp-pose builders assume the tool points where the "
+            "flange does and this tool does not"
+        )
+    return distance
 
 
 def axis_label(vector: np.ndarray) -> str:

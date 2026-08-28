@@ -33,6 +33,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+# Imported before SimulationApp on purpose: --tool's choices come from the config,
+# and parol6_robot's whole import chain (parol6_asset, parol6_gripper, stl_normals)
+# is pure Python with no Isaac Sim in it.
+from parol6_robot import TOOL_CHOICES  # noqa: E402
+
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -96,6 +101,12 @@ def _parse_args() -> argparse.Namespace:
         help="re-measure the flange's bench clearance instead of the reach check",
     )
     parser.add_argument(
+        "--tool",
+        choices=TOOL_CHOICES,
+        default=None,
+        help="end-of-arm tool (default: the config's, currently ssg48)",
+    )
+    parser.add_argument(
         "--payload",
         action="store_true",
         help="hang a mass on the flange and measure the sag against the vendor's claim",
@@ -141,10 +152,20 @@ import xml.etree.ElementTree as ElementTree  # noqa: E402
 import numpy as np  # noqa: E402
 
 from parol6_probe import (  # noqa: E402
+    GRASP_ROLLS,
     best_conditioned_grasp,
     flange_frame,
     level_rotation,
     topdown_rotation,
+)
+from parol6_teleop_math import tcp_from_tool, tcp_offset_vector, tool_from_tcp  # noqa: E402
+from parol6_gripper import (  # noqa: E402
+    JAW_CLOSED_M,
+    JAW_JOINT_NAMES,
+    JAW_OPEN_M,
+    MEASURED_TIP_GAP_M,
+    TOOL_LEFT_JAW_LINK,
+    TOOL_RIGHT_JAW_LINK,
 )
 from parol6_robot import (  # noqa: E402
     ARM_JOINT_NAMES,
@@ -155,6 +176,7 @@ from parol6_robot import (  # noqa: E402
 )
 from parol6_scene import (  # noqa: E402
     PAROL6_ROOT,
+    link_path,
     WORK_ZONE_GRASP_HEIGHT_M,
     Parol6MountConfig,
     build_parol6_cell,
@@ -164,12 +186,28 @@ from parol6_scene import (  # noqa: E402
 )
 
 ROBOT_ROOT = PAROL6_ROOT
-EXPECTED_DOFS = ARM_JOINT_NAMES  # no gripper: upstream's description ends at L6
+
+# The jaws are a 24 mm travel, so this is a far tighter proportional tolerance than
+# the arm's: 1 mm is 4% of the whole stroke.
+JAW_TRACK_TOLERANCE_M = 0.001
 
 PAYLOAD_PATH = "/World/Payload"
 # Radii to hang the payload at. The vendor's split is "1 kg near the base, 0.5 kg
 # across the workspace", so the sweep has to span the working annulus to see it.
 PAYLOAD_RADII = (0.12, 0.20, 0.28)
+
+
+def _quat_to_matrix(quat) -> np.ndarray:
+    """Rotation matrix from Isaac's (w, x, y, z) world-pose quaternion."""
+    w, x, y, z = (float(v) for v in _as_numpy(quat))
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
 
 
 def _as_numpy(value) -> np.ndarray:
@@ -314,6 +352,89 @@ def _clearance_sweep(world, robot, tool, solver, frame, mount, dof_names, render
             )
 
 
+def _check_jaws(world, robot, articulation_path, dof_names, render, failures) -> None:
+    """Drive the jaws to both endpoints and confirm they CLOSE rather than slide.
+
+    Two separate claims, and the second is the one that needed measuring.
+
+    **The endpoints.** Both are read back off the live articulation, because a
+    never-before-driven prismatic pair is exactly the shape of the cases this
+    project has found of authored physics never reaching PhysX -- and upstream
+    authors these two joints as ``fixed``, so what is being verified is a rewritten
+    joint type, not a tuned number. The Arctos branch does the same for the same
+    reason.
+
+    **The direction.** Upstream gives both jaws an identical identity origin and a
+    single shared ``jaw_axis`` property, so a naive conversion drives them the same
+    way and the gripper translates sideways instead of closing. Joint positions look
+    perfect either way, which is what makes it worth a real check. The two jaw link
+    *origins* coincide at the open endpoint and separate by twice the travel when
+    correctly opposed -- so measuring the distance between them distinguishes the two
+    cases cleanly: 0 -> 2 x travel if opposed, 0 -> 0 if not.
+
+    Note the link origins move *apart* as the jaws close, which reads backwards until
+    you remember the meshes start offset to either side; the fingertip gap is
+    ``MEASURED_TIP_GAP_M - 2 q`` and is reported alongside.
+    """
+    from isaacsim.core.experimental.prims import RigidPrim
+
+    jaw_indices = [dof_names.index(name) for name in JAW_JOINT_NAMES]
+    jaws = [
+        RigidPrim(link_path(articulation_path, name), reset_xform_op_properties=False)
+        for name in (TOOL_LEFT_JAW_LINK, TOOL_RIGHT_JAW_LINK)
+    ]
+
+    def _drive(position: float) -> tuple[np.ndarray, float]:
+        command = _as_numpy(robot.get_dof_position_targets())[0].astype(np.float32)
+        for index in jaw_indices:
+            command[index] = position
+        robot.set_dof_position_targets(command)
+        for _ in range(ARGS.track_steps):
+            world.step(render=render)
+        reached = _as_numpy(robot.get_dof_positions())[0]
+        left, right = (_as_numpy(jaw.get_world_poses()[0])[0] for jaw in jaws)
+        return reached[jaw_indices], float(np.linalg.norm(left - right))
+
+    at_open, span_open = _drive(JAW_OPEN_M)
+    at_closed, span_closed = _drive(JAW_CLOSED_M)
+
+    open_error = float(np.abs(at_open - JAW_OPEN_M).max())
+    closed_error = float(np.abs(at_closed - JAW_CLOSED_M).max())
+    print(
+        f"[parol6] jaws: open target {JAW_OPEN_M:.4f} reached {at_open.round(5).tolist()}, "
+        f"closed target {JAW_CLOSED_M:.4f} reached {at_closed.round(5).tolist()}"
+    )
+    print(
+        f"[parol6] jaw link origins {span_open * 1000:.2f} mm apart open, "
+        f"{span_closed * 1000:.2f} mm closed; fingertip gap "
+        f"{MEASURED_TIP_GAP_M * 1000:.1f} mm -> "
+        f"{(MEASURED_TIP_GAP_M - 2.0 * JAW_CLOSED_M) * 1000:.1f} mm"
+    )
+
+    worst = max(open_error, closed_error)
+    if worst > JAW_TRACK_TOLERANCE_M:
+        failures.append(
+            f"FAIL: parol6 jaws did not reach their endpoints -- worst error "
+            f"{worst * 1000:.2f} mm (tolerance {JAW_TRACK_TOLERANCE_M * 1000:.1f} mm); "
+            "upstream authors both jaw joints as fixed, so this is repair (1) not "
+            "reaching PhysX"
+        )
+        return
+    expected_span = 2.0 * JAW_CLOSED_M
+    if abs(span_closed - expected_span) > 2.0 * JAW_TRACK_TOLERANCE_M:
+        failures.append(
+            f"FAIL: parol6 jaws moved together, not toward each other -- link origins "
+            f"{span_closed * 1000:.2f} mm apart when closed, expected "
+            f"{expected_span * 1000:.1f} mm. Both jaws are on the same axis sign, so "
+            "the gripper slides sideways instead of closing (see JAW_SIGNS)"
+        )
+        return
+    print(
+        f"PASS: parol6 jaws close (both endpoints within {worst * 1000:.2f} mm, "
+        f"opposed axes confirmed at {span_closed * 1000:.2f} mm origin separation)"
+    )
+
+
 def main() -> int:
     from isaacsim.core.api import World
     from isaacsim.core.experimental.prims import Articulation
@@ -323,11 +444,13 @@ def main() -> int:
 
     import omni.usd
 
-    config = (
-        Parol6UrdfConfig()
-        if ARGS.motor_torque is None
-        else Parol6UrdfConfig(motor_holding_torque_nm=ARGS.motor_torque)
-    )
+    overrides = {}
+    if ARGS.motor_torque is not None:
+        overrides["motor_holding_torque_nm"] = ARGS.motor_torque
+    if ARGS.tool is not None:
+        overrides["tool"] = ARGS.tool
+    config = Parol6UrdfConfig(**overrides)
+    expected_dofs = config.dof_names
     urdf_path = build_parol6_urdf(config)
     frame = flange_frame(urdf_path)
     usd_path = build_parol6_usd(config)
@@ -397,19 +520,22 @@ def main() -> int:
     # --- 1. the articulation is the robot we authored -----------------------
     dof_names = list(robot.dof_names)
     print(f"[parol6] dof_names: {dof_names}")
-    missing = [name for name in EXPECTED_DOFS if name not in dof_names]
-    if missing or len(dof_names) != len(EXPECTED_DOFS):
+    missing = [name for name in expected_dofs if name not in dof_names]
+    if missing or len(dof_names) != len(expected_dofs):
         failures.append(
-            f"FAIL: parol6 import -- expected {len(EXPECTED_DOFS)} DOFs {list(EXPECTED_DOFS)}, "
+            f"FAIL: parol6 import -- expected {len(expected_dofs)} DOFs {list(expected_dofs)}, "
             f"got {len(dof_names)} {dof_names} (missing {missing})"
         )
     else:
-        # This doubles as the read-back for repair 2: upstream names these L1..L6,
-        # colliding with its link names, and the rename has to reach PhysX for
-        # every resolve-by-name in this branch to mean anything.
+        # This doubles as the read-back for two separate repairs. Upstream names the
+        # arm joints L1..L6, colliding with its link names, and the rename has to
+        # reach PhysX for every resolve-by-name in this branch to mean anything. And
+        # upstream authors both jaw joints as `fixed`, which PhysX would consume as
+        # no DOF at all -- so the jaws appearing here at all is repair (1) landing.
         print(
             f"PASS: parol6 import ({len(dof_names)} DOFs, all resolved by name; "
-            "upstream's L1..L6 joint names were renamed and the rename reached PhysX)"
+            "upstream's L1..L6 joint names were renamed, its fixed jaw joints became "
+            "prismatic, and both reached PhysX)"
         )
 
     arm_indices = [dof_names.index(name) for name in ARM_JOINT_NAMES if name in dof_names]
@@ -425,7 +551,7 @@ def main() -> int:
         lower_arr, upper_arr = np.atleast_2d(lower)[0], np.atleast_2d(upper)[0]
 
     limit_errors = []
-    for name in ARM_JOINT_NAMES:
+    for name in expected_dofs:
         if name not in dof_names:
             continue
         index = dof_names.index(name)
@@ -438,22 +564,28 @@ def main() -> int:
     else:
         print(
             "PASS: parol6 joint limits reached PhysX "
-            f"(all {len(arm_indices)} arm joints match the derived URDF; upstream's "
-            "L6 was continuous and is now bounded)"
+            f"(all {len(expected_dofs)} driven joints match the derived URDF; upstream's "
+            "L6 was continuous and its jaw joints had no limits at all)"
         )
 
     # --- 3. did the 1.735x mass correction reach PhysX? ---------------------
     masses = _as_numpy(robot.get_link_masses())
     total_mass = float(masses.sum())
     print(f"[parol6] PhysX link masses sum to {total_mass:.4f} kg")
-    if abs(total_mass - config.target_total_mass_kg) > 0.05:
+    if abs(total_mass - config.total_mass_kg) > 0.05:
         failures.append(
             f"FAIL: parol6 mass correction did not reach PhysX -- authored "
-            f"{config.target_total_mass_kg:.2f} kg, PhysX reports {total_mass:.4f} kg "
-            f"(upstream's uncorrected total is 3.17 kg)"
+            f"{config.total_mass_kg:.2f} kg ({config.target_total_mass_kg:.2f} arm + "
+            f"{config.total_mass_kg - config.target_total_mass_kg:.3f} tool), PhysX "
+            f"reports {total_mass:.4f} kg (upstream's uncorrected arm total is 3.17 kg, "
+            "and upstream's gripper links carry no mass at all)"
         )
     else:
-        print(f"PASS: parol6 mass correction reached PhysX ({total_mass:.4f} kg)")
+        print(
+            f"PASS: parol6 mass correction reached PhysX ({total_mass:.4f} kg = "
+            f"{config.target_total_mass_kg:.2f} arm + "
+            f"{config.total_mass_kg - config.target_total_mass_kg:.3f} tool)"
+        )
 
     # --- 4. the base is pinned and the arm holds itself up ------------------
     home = np.zeros(len(dof_names), dtype=np.float32)
@@ -521,6 +653,10 @@ def main() -> int:
     else:
         print(f"PASS: parol6 drives track (worst {worst_name} {worst:.4f} rad)")
 
+    # --- 5b. do the jaws actually close, and in opposite directions? ---------
+    if config.has_tool:
+        _check_jaws(world, robot, articulation_path, dof_names, render, failures)
+
     # --- 6. work-cell checks -------------------------------------------------
     if cell is not None:
         from isaacsim.core.experimental.prims import RigidPrim
@@ -544,9 +680,17 @@ def main() -> int:
             ARGS.grasp_height if ARGS.grasp_height is not None else WORK_ZONE_GRASP_HEIGHT_M
         )
         grasp_z = mount.surface_z + standoff
+        # **The grasp height is the TCP's, not the flange's.** With the SSG-48 fitted
+        # the fingertip plane sits 0.105 m along the approach axis, so commanding the
+        # *flange* to a 0.100 m grasp height puts the jaws 5 mm THROUGH the bench --
+        # measured, as a 278 mm reach error, when this check was first run with a tool
+        # on. The flange target is therefore one TCP offset back along the approach.
+        tcp_offset = tcp_offset_vector(frame)
         print(
-            f"[parol6] {ARGS.approach} grasp at {standoff:.3f} m above the surface "
-            f"(the flange's own floor is {0.0261:.4f} m above the base plane)"
+            f"[parol6] {ARGS.approach} grasp at {standoff:.3f} m above the surface, "
+            f"commanded at the {'TCP' if config.has_tool else 'flange'} "
+            f"(tool offset {float(np.linalg.norm(tcp_offset)):.4f} m; the flange's own "
+            f"floor is {0.0261:.4f} m above the base plane)"
         )
         # Points inside the measured half-annulus, laid out in **polar** terms about
         # the mount rather than as corners of the bounding box. That is not a
@@ -574,12 +718,23 @@ def main() -> int:
             )
         errors = []
         for world_x, world_y in targets:
-            world_target = np.array([world_x, world_y, grasp_z], dtype=np.float64)
-            local = world_target - base
+            tcp_target = np.array([world_x, world_y, grasp_z], dtype=np.float64)
             rotation_fn = level_rotation if ARGS.approach == "level" else topdown_rotation
-            best_q, best_sv = best_conditioned_grasp(
-                solver, frame, rotation_fn, local, restarts=10, seed=3
-            )
+            # One roll at a time, because each roll implies a different flange target:
+            # the offset is R @ approach, and R varies over the fan. In a top-down pose
+            # that happens to come out roll-invariant (approach maps to world down
+            # whatever the roll), but in a level one it does not, and solving the fan
+            # against a single flange target would quietly mis-place every level cell.
+            best_q, best_sv, world_target = None, -1.0, None
+            for roll in GRASP_ROLLS:
+                flange_world = tool_from_tcp(rotation_fn(roll, frame), tcp_target, tcp_offset)
+                candidate_q, candidate_sv = best_conditioned_grasp(
+                    solver, frame, rotation_fn, flange_world - base,
+                    rolls=(roll,), restarts=10, seed=3,
+                )
+                if candidate_q is not None and candidate_sv > best_sv:
+                    best_q, best_sv, world_target = candidate_q, candidate_sv, flange_world
+            local = None if world_target is None else world_target - base
             if best_q is None:
                 failures.append(
                     f"FAIL: parol6 reach -- no IK solution for work-zone point "
@@ -607,10 +762,19 @@ def main() -> int:
                 ).max()
             )
             fk_error = float(np.linalg.norm(solver.forward(best_q).translation - local))
+            # The TCP is what the grasp cares about, and it is what the operator sees;
+            # the flange error is what the drives were actually asked for. Report both,
+            # for the same reason the three error terms below are kept apart.
+            measured_rotation = _quat_to_matrix(_as_numpy(tool.get_world_poses()[1])[0])
+            tcp_error = float(
+                np.linalg.norm(
+                    tcp_from_tool(measured_rotation, measured, tcp_offset) - tcp_target
+                )
+            )
             print(
                 f"[parol6] work-zone ({world_x:+.2f}, {world_y:+.2f}) min_sv {best_sv:.4f} "
-                f"tool error {error * 1000:6.1f} mm  joint error {joint_error:.4f} rad  "
-                f"solver fk error {fk_error * 1000:.2f} mm"
+                f"tool error {error * 1000:6.1f} mm  tcp error {tcp_error * 1000:6.1f} mm  "
+                f"joint error {joint_error:.4f} rad  solver fk error {fk_error * 1000:.2f} mm"
             )
 
         if errors and max(errors) > ARGS.reach_tolerance:

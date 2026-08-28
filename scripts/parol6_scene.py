@@ -90,6 +90,7 @@ from dataclasses import dataclass, field
 
 from bench_scene import TABLE_DEPTH, TABLE_LENGTH, TABLE_TOP_Z
 from parol6_robot import BASE_LINK_NAME, TOOL_LINK_NAME
+from parol6_gripper import TOOL_LINK_NAMES
 
 PAROL6_ROOT = "/World/Parol6"
 
@@ -261,17 +262,25 @@ class Parol6CellInfo:
 def link_path(articulation_path: str, link_name: str) -> str:
     """Absolute prim path of a link, walking the importer's nesting.
 
-    The importer nests the chain literally:
-    ``<articulation>/base_link/L1/L2/L3/L4/L5/L6``.
+    The importer nests by kinematic parent, literally:
+    ``<articulation>/base_link/L1/L2/L3/L4/L5/L6``, with a grafted tool's links
+    hanging off ``L6`` as siblings -- ``.../L6/tool_left_jaw`` and so on. Verified
+    against the composed stage rather than assumed, because the jaw links are the
+    first thing on this branch to sit below the flange.
     """
     parts = [articulation_path, BASE_LINK_NAME]
     if link_name == BASE_LINK_NAME:
         return "/".join(parts)
+    if link_name in TOOL_LINK_NAMES:
+        return "/".join([*parts, *_LINK_CHAIN, link_name])
     for name in _LINK_CHAIN:
         parts.append(name)
         if name == link_name:
             return "/".join(parts)
-    raise ValueError(f"{link_name!r} is not a link of the PAROL6 chain")
+    raise ValueError(
+        f"{link_name!r} is not a link of the PAROL6 chain or its tool "
+        f"({_LINK_CHAIN + TOOL_LINK_NAMES})"
+    )
 
 
 def find_articulation_root(stage: object, root: str = PAROL6_ROOT) -> str:

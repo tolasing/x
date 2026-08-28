@@ -48,9 +48,35 @@ SOURCE_MESH_DIR = ASSET_CHECKOUT / DESCRIPTION_RELATIVE_DIR / "meshes"
 
 MESH_URI_PREFIX = "package://parol6/meshes/"
 
+# The end-of-arm tools live in the **source** package, not the committed colcon
+# install tree the arm resolves from, so they need their own checkout path and
+# their own mesh root. See TOOL_MESH_ROOT_TRAP below.
+TOOL_RELATIVE_DIR = Path("ros_parol/src/parol6")
+SOURCE_TOOL_XACRO_DIR = ASSET_CHECKOUT / TOOL_RELATIVE_DIR / "urdf" / "tools"
+SOURCE_TOOL_MESH_DIR = ASSET_CHECKOUT / TOOL_RELATIVE_DIR / "meshes"
+SSG48_XACRO = SOURCE_TOOL_XACRO_DIR / "ssg48_gripper.xacro"
+
+# **Both mesh roots are addressed by the identical `package://parol6/meshes/`
+# prefix, and only one of them holds each file.** The install tree carries the
+# seven arm meshes and no tool meshes; the source tree carries the tool meshes.
+# So a single rewrite of that prefix cannot serve both, and pointing the gripper
+# at the arm's root fails by *silently missing meshes* rather than by an error --
+# `parol6_gripper` therefore resolves its own absolute paths before grafting, and
+# `parol6_robot._rewrite_mesh_uris` never sees them.
+TOOL_MESH_ROOT_TRAP = True
+
 # base_link plus L1..L6. Asserted after the fetch because a partial checkout is
 # otherwise indistinguishable from a complete one until the importer chokes.
 EXPECTED_MESH_NAMES = ("base_link", "L1", "L2", "L3", "L4", "L5", "L6")
+
+# The SSG-48's own meshes, one body plus a mirrored jaw pair per variant.
+EXPECTED_SSG48_MESH_NAMES = (
+    "ssg48_body_simplified",
+    "ssg48_finger_left_simplified",
+    "ssg48_finger_right_simplified",
+    "ssg48_pinch_left_simplified",
+    "ssg48_pinch_right_simplified",
+)
 
 
 def ensure_parol6_asset() -> Path:
@@ -58,7 +84,7 @@ def ensure_parol6_asset() -> Path:
 
     Returns the path to ``parol6.urdf``.
     """
-    if SOURCE_URDF.is_file() and SOURCE_MESH_DIR.is_dir():
+    if SOURCE_URDF.is_file() and SOURCE_MESH_DIR.is_dir() and SSG48_XACRO.is_file():
         return SOURCE_URDF
 
     if ASSET_CHECKOUT.exists() and not (ASSET_CHECKOUT / ".git").is_dir():
@@ -90,6 +116,8 @@ def ensure_parol6_asset() -> Path:
             UPSTREAM_REVISION,
             "--",
             str(DESCRIPTION_RELATIVE_DIR),
+            str(TOOL_RELATIVE_DIR / "urdf" / "tools"),
+            str(TOOL_RELATIVE_DIR / "meshes"),
         ],
         check=True,
     )
@@ -105,6 +133,20 @@ def ensure_parol6_asset() -> Path:
         raise FileNotFoundError(
             f"PAROL6 meshes {missing} are absent from {SOURCE_MESH_DIR}; "
             "the upstream layout changed and parol6_asset.py needs to follow it"
+        )
+    if not SSG48_XACRO.is_file():
+        raise FileNotFoundError(
+            f"SSG-48 description was not found after download: {SSG48_XACRO}"
+        )
+    missing_tool = [
+        name
+        for name in EXPECTED_SSG48_MESH_NAMES
+        if not (SOURCE_TOOL_MESH_DIR / f"{name}.stl").is_file()
+    ]
+    if missing_tool:
+        raise FileNotFoundError(
+            f"SSG-48 meshes {missing_tool} are absent from {SOURCE_TOOL_MESH_DIR}; "
+            "note the tool meshes live in the source package, not the install tree"
         )
     return SOURCE_URDF
 

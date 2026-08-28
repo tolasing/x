@@ -9,20 +9,21 @@ deliverable pose -- with each reason recorded at the line it applies to.
 
 Four things are different from the Arctos, and none is guessable from it:
 
-* **There is no gripper.** Upstream's description ends at the ``L6`` flange, so the
-  jaw actuation that branch added -- ``jaw_targets()``, the jaw DOF indices, the
-  written-on-change toggle -- has no analogue here and is absent rather than
-  stubbed. ``Se3Gamepad``'s gripper channel is still read and reported, so the
-  wiring is visible when a tool is fitted, but it commands nothing.
+* **The gripper's jaw scale is its own, and inverted.** The SSG-48's jaws are
+  actuated from ``Se3Gamepad``'s toggle channel exactly as the Arctos's are, but its
+  endpoints cannot be ported: this jaw travels **0.0 open to 0.024 closed** while the
+  Arctos's runs 0.014 open to 0.001 closed -- the opposite way round, over a range
+  40% shorter. See ``parol6_teleop_math.jaw_targets()``.
 * **The height floor runs the other way.** On the Arctos a level approach was the
   *higher* floor (0.200 m) because coming in horizontally put its elbow through the
   table. Measured on this arm, level is the **lower** floor (0.040 m against
   top-down's 0.080) and no elbow collision happens at all. Porting that arm's
   constants would have banned the poses this one is best at. See
   ``parol6_teleop_math.TOPDOWN_FLOOR_M``.
-* **The tool point and the tool frame coincide**, because there is no tool. The
-  offset machinery is kept as the seam a grafted SSG-48 would fill, and returns the
-  zero vector until one is.
+* **The tool point and the tool frame no longer coincide.** ``flange_frame()``
+  measures upstream's published 0.105 m TCP offset out of the description, so the
+  sticks drive the fingertip plane. In a top-down grasp that offset is 105 mm of
+  *height*, which is why it is 2.5x the B601's 0.042 m and matters more.
 * **The workspace is a half-annulus.** ``joint1`` stops at +-97.4 degrees, so the
   arm cannot turn behind itself and the operator can drive into a wall that is a
   *joint limit*, not a singularity. ``last_saturated_joints`` is what tells those
@@ -41,11 +42,13 @@ from __future__ import annotations
 
 import numpy as np
 
+from parol6_gripper import JAW_CLOSED_M, JAW_JOINT_NAMES, JAW_OPEN_M
 from parol6_robot import ARM_JOINT_NAMES
 from parol6_teleop_math import (
     advance_polar_target,
     apply_command_frame,
     clamp_above_floor,
+    jaw_targets,
     leash_rotation,
     leash_translation,
     orientation_floor,
@@ -185,6 +188,37 @@ class Parol6GamepadController:
         self.arm_lower = np.asarray(lower_all[self.chain_dof_indices], dtype=np.float64)
         self.arm_upper = np.asarray(upper_all[self.chain_dof_indices], dtype=np.float64)
 
+        # The jaws, when a tool is fitted. Conditional rather than assumed: the bare
+        # flange is still a supported build (`--tool none`) and has no jaw DOFs at
+        # all, while half a gripper is a broken one and says so.
+        self.jaw_dof_names = [name for name in JAW_JOINT_NAMES if name in dof_names]
+        if self.jaw_dof_names and len(self.jaw_dof_names) != len(JAW_JOINT_NAMES):
+            raise RuntimeError(
+                f"PAROL6 articulation has only {self.jaw_dof_names} of the gripper's "
+                f"{list(JAW_JOINT_NAMES)}; a partly-composed tool cannot be driven"
+            )
+        self.jaw_dof_indices = [dof_names.index(name) for name in self.jaw_dof_names]
+        # **Both endpoints read off the live articulation, then cross-checked against
+        # the description.** Upstream authors these joints as `fixed`, so what is
+        # being confirmed is a rewritten joint type reaching PhysX -- exactly the
+        # shape of the cases this project has found where it did not, and the reason
+        # the Arctos does the same for its own never-before-driven jaw pair. Reading
+        # them and *not* checking them would hide a silent clamp as "the gripper
+        # never opens".
+        if self.jaw_dof_indices:
+            self.jaw_open = float(lower_all[self.jaw_dof_indices].max())
+            self.jaw_closed = float(upper_all[self.jaw_dof_indices].min())
+            drift = max(abs(self.jaw_open - JAW_OPEN_M), abs(self.jaw_closed - JAW_CLOSED_M))
+            if drift > 1e-4:
+                raise RuntimeError(
+                    f"PhysX reports the jaws travelling {self.jaw_open:.5f}.."
+                    f"{self.jaw_closed:.5f} m, but the description says "
+                    f"{JAW_OPEN_M:.5f}..{JAW_CLOSED_M:.5f}; the jaw limits did not "
+                    "reach PhysX and every commanded grip would be clamped silently"
+                )
+        else:
+            self.jaw_open = self.jaw_closed = 0.0
+
         self.pos_sensitivity = float(pos_sensitivity)
         self.rot_sensitivity = float(rot_sensitivity)
         self.command_frame = str(command_frame)
@@ -203,11 +237,14 @@ class Parol6GamepadController:
         self.level_floor_z = float(level_floor_z)
         self.flat_floor = bool(flat_floor)
 
-        # The seam, not yet a correction. On the B601 the equivalent offset was
-        # 0.042 m and skipping it put the jaws past the connector so they closed on
-        # air -- "two points on one rigid body, silently substituted for each
-        # other". Here flange_frame() reports 0.0 m because there is no tool, so
-        # both tool_point settings currently give the same zero vector.
+        # A real correction now the SSG-48 is fitted: flange_frame() measures
+        # upstream's own 0.105 m TCP offset out of the description, so `tcp` and
+        # `frame` no longer coincide. On the B601 the equivalent offset was 0.042 m
+        # and skipping it put the jaws past the connector so they closed on air --
+        # "two points on one rigid body, silently substituted for each other". This
+        # offset is 2.5x that one, and it points along the approach axis, so in a
+        # top-down grasp it is 105 mm of *height*. `--tool-point frame` still
+        # restores the bare-flange semantics for an A/B.
         self.tcp_offset = (
             tcp_offset_vector(flange) if tool_point == "tcp" else np.zeros(3, dtype=np.float64)
         )
@@ -248,8 +285,9 @@ class Parol6GamepadController:
         self.arm_target: np.ndarray | None = None
         self.last_command_active = False
         self.last_command = np.zeros(7, dtype=np.float64)
-        # Read and reported, never actuated: there is no gripper on this arm.
         self.last_gripper_toggle = False
+        # Written on change only, so a held button is not a per-tick tensor write.
+        self.last_sent_jaw: float | None = None
         self.min_singular_value = 0.0
         self.last_lead = 0.0
         self.last_rot_lead = 0.0
@@ -318,10 +356,11 @@ class Parol6GamepadController:
         # through with no dt scaling of its own -- multiplying by dt below is what
         # turns "metres/radians per second" back into "metres/radians this tick".
         raw_command = self.last_command[:6]
-        # Recorded so the wiring is visible the day a tool is fitted, and so the
-        # debug line can show the operator their button did something. It drives
-        # nothing: there are no jaw DOFs on this articulation to drive.
+        # Binary, not analog: Se3Gamepad's gripper channel is a toggle. The same
+        # call the Arctos makes, for the same reason -- there is no trigger axis to
+        # interpolate a grip from.
         self.last_gripper_toggle = bool(_as_float(self.last_command[6]) < 0.0)
+        self._apply_jaws()
 
         linear_command, angular_command = apply_command_frame(
             raw_command[:3],
@@ -443,6 +482,29 @@ class Parol6GamepadController:
         )
         self.last_world_translation = self.target_translation + self.mount
 
+    def _apply_jaws(self) -> None:
+        """Drive the jaws from the toggle, writing only when the value changes.
+
+        Independent of the arm solve on purpose. A failed IK solve, a saturated
+        joint or a released stick must not strand the gripper mid-grip -- the jaws
+        are not part of the 6-DOF task and nothing about the arm's conditioning has
+        any bearing on whether the operator wants them shut.
+        """
+        if not self.jaw_dof_indices:
+            return
+        value, _ = jaw_targets(
+            self.last_gripper_toggle,
+            open_position=self.jaw_open,
+            closed_position=self.jaw_closed,
+        )
+        if self.last_sent_jaw is not None and abs(self.last_sent_jaw - value) <= 1e-9:
+            return
+        self.robot.set_dof_position_targets(
+            np.full(len(self.jaw_dof_indices), value, dtype=np.float32),
+            dof_indices=self.jaw_dof_indices,
+        )
+        self.last_sent_jaw = value
+
     # -- lifecycle ---------------------------------------------------------
 
     def reset(self) -> None:
@@ -459,7 +521,11 @@ class Parol6GamepadController:
         self.last_lead = 0.0
         self.last_rot_lead = 0.0
         self.last_floor_clamped = False
+        # Se3Gamepad.reset() zeros its own gripper toggle, i.e. back to open, so the
+        # cached value has to go too or the next write is skipped as a no-op and the
+        # jaws stay wherever they were.
         self.last_gripper_toggle = False
+        self.last_sent_jaw = None
 
     def resume_after_timeline_restart(self) -> None:
         """Recover after Stop/Play.
@@ -501,8 +567,8 @@ class Parol6GamepadController:
             )
         return (
             controls
-            + "[parol6_teleop] the gripper button is read but drives nothing -- this "
-            "arm has no gripper (upstream's description ends at the L6 flange).\n"
+            + "[parol6_teleop] X = toggle the SSG-48 jaws (binary, not analog: "
+            "Se3Gamepad's gripper channel is a toggle).\n"
             "[parol6_teleop] no rebase button -- release the sticks to re-base the "
             "target onto the arm.\n"
             + (

@@ -22,8 +22,10 @@ from parol6_asset import (  # noqa: E402
     EXPECTED_MESH_NAMES,
     MESH_URI_PREFIX,
     SOURCE_MESH_DIR,
+    SOURCE_TOOL_MESH_DIR,
     SOURCE_URDF,
 )
+from parol6_gripper import TOOL_JOINT_NAMES, TOOL_LINK_NAMES  # noqa: E402
 from parol6_robot import (  # noqa: E402
     ARM_JOINT_NAMES,
     BASE_LINK_NAME,
@@ -174,7 +176,10 @@ def test_derived_names_do_not_collide(derived_root: ElementTree.Element) -> None
     links = {link.get("name") for link in derived_root.findall("link")}
     joints = {joint.get("name") for joint in derived_root.findall("joint")}
     assert not links & joints
-    assert joints == set(ARM_JOINT_NAMES)
+    assert set(ARM_JOINT_NAMES) <= joints
+    # The gripper contributes four joints of its own, and upstream names them
+    # tool_body/tool_body_joint and so on -- close enough to a collision to assert.
+    assert joints - set(ARM_JOINT_NAMES) == set(TOOL_JOINT_NAMES)
     # The links keep upstream's names; only the joints move.
     assert set(UPSTREAM_JOINT_NAMES) <= links
 
@@ -213,14 +218,30 @@ def test_upstream_mass_is_light(upstream_root: ElementTree.Element) -> None:
 
 @requires_upstream
 def test_derived_mass_matches_the_target(derived_root: ElementTree.Element) -> None:
-    assert math.isclose(measured_total_mass(derived_root), 5.5, rel_tol=1e-9)
+    """The rescale hits the arm's 5.5 kg and the tool's own mass rides on top.
+
+    Two figures, deliberately separate: the factor is derived from the arm's links
+    against the vendor's 5.5 kg, while the gripper's 400 g is the vendor's own
+    published number for a different product and must not be rescaled by it. That is
+    why the graft runs *after* the rescale, and this asserts both halves.
+    """
+    config = Parol6UrdfConfig()
+    assert math.isclose(measured_total_mass(derived_root), config.total_mass_kg, rel_tol=1e-9)
+    assert math.isclose(
+        config.total_mass_kg - config.target_total_mass_kg,
+        config.gripper.total_mass_kg,
+        rel_tol=1e-9,
+    )
 
 
 @requires_upstream
 def test_mass_target_is_configurable(tmp_path: Path) -> None:
     """One dataclass field re-derives the whole arm, so a better figure is one edit."""
-    root = ElementTree.parse(build_parol6_urdf(Parol6UrdfConfig(target_total_mass_kg=7.25))).getroot()
-    assert math.isclose(measured_total_mass(root), 7.25, rel_tol=1e-9)
+    config = Parol6UrdfConfig(target_total_mass_kg=7.25)
+    root = ElementTree.parse(build_parol6_urdf(config)).getroot()
+    # 7.25 is the *arm* target; the tool's published mass rides on top of it.
+    assert math.isclose(measured_total_mass(root), config.total_mass_kg, rel_tol=1e-9)
+    assert math.isclose(config.total_mass_kg, 7.25 + config.gripper.total_mass_kg, rel_tol=1e-9)
     build_parol6_urdf(Parol6UrdfConfig())  # restore the shipped artifact
 
 
@@ -364,11 +385,31 @@ def test_upstream_counts(upstream_root: ElementTree.Element) -> None:
 
 @requires_upstream
 def test_derived_counts_and_required_links(derived_root: ElementTree.Element) -> None:
+    """Upstream's counts, less the stripped world link, plus the grafted tool."""
     links = [link.get("name") for link in derived_root.findall("link")]
-    assert len(links) == EXPECTED_LINK_COUNT - 1  # the world link is stripped
-    assert len(derived_root.findall("joint")) == EXPECTED_JOINT_COUNT - 1
-    for required in (BASE_LINK_NAME, TOOL_LINK_NAME):
+    joints = [joint.get("name") for joint in derived_root.findall("joint")]
+    assert len(links) == EXPECTED_LINK_COUNT - 1 + len(TOOL_LINK_NAMES)
+    assert len(joints) == EXPECTED_JOINT_COUNT - 1 + len(TOOL_JOINT_NAMES)
+    assert len(set(links)) == len(links), "a link is defined twice"
+    for required in (BASE_LINK_NAME, TOOL_LINK_NAME, *TOOL_LINK_NAMES):
         assert required in links
+
+
+@requires_upstream
+def test_the_bare_flange_build_adds_no_tool() -> None:
+    """``--tool none`` stays a supported build, and is what the old numbers used.
+
+    Every figure this branch measured before the gripper existed was taken on that
+    build, so it has to remain reproducible rather than becoming unreachable.
+    """
+    config = Parol6UrdfConfig(tool="none")
+    root = ElementTree.parse(build_parol6_urdf(config)).getroot()
+    links = {link.get("name") for link in root.findall("link")}
+    assert not links & set(TOOL_LINK_NAMES)
+    assert math.isclose(measured_total_mass(root), config.target_total_mass_kg, rel_tol=1e-9)
+    assert config.nominal_tcp_offset_m == 0.0
+    assert config.dof_names == ARM_JOINT_NAMES
+    build_parol6_urdf(Parol6UrdfConfig())  # restore the shipped artifact
 
 
 @requires_upstream
@@ -381,11 +422,26 @@ def test_ros_runtime_elements_are_dropped(derived_root: ElementTree.Element) -> 
 def test_mesh_uris_are_absolute_and_exist(derived_root: ElementTree.Element) -> None:
     filenames = [mesh.get("filename") for mesh in derived_root.iter("mesh")]
     assert filenames
+    arm_meshes = tool_meshes = 0
     for filename in filenames:
         assert not filename.startswith(MESH_URI_PREFIX)
-        assert Path(filename).is_absolute()
-        assert Path(filename).is_file(), filename
-        assert SOURCE_MESH_DIR in Path(filename).parents
+        path = Path(filename)
+        assert path.is_absolute()
+        assert path.is_file(), filename
+        # Upstream answers `package://parol6/meshes/` with TWO directories, each
+        # holding only half the files: the committed colcon install tree carries the
+        # arm meshes, the source package carries the tool meshes. One rewrite cannot
+        # serve both, and getting it wrong fails by silently missing meshes rather
+        # than by an error -- so assert which root each came from, not just that it
+        # exists. See parol6_asset.TOOL_MESH_ROOT_TRAP.
+        if SOURCE_MESH_DIR in path.parents:
+            arm_meshes += 1
+        elif SOURCE_TOOL_MESH_DIR in path.parents:
+            tool_meshes += 1
+        else:
+            raise AssertionError(f"{filename} is under neither mesh root")
+    assert arm_meshes, "no mesh resolved against the arm's install-tree root"
+    assert tool_meshes, "no mesh resolved against the tool's source-tree root"
 
 
 @requires_upstream

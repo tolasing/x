@@ -24,6 +24,12 @@ import parol6_teleop_math as tm  # noqa: E402
 from parol6_asset import SOURCE_URDF  # noqa: E402
 from parol6_gamepad import Parol6GamepadController, ScriptedGamepadStub  # noqa: E402
 from parol6_probe import flange_frame  # noqa: E402
+from parol6_gripper import (  # noqa: E402
+    JAW_CLOSED_M,
+    JAW_JOINT_NAMES,
+    JAW_OPEN_M,
+    UPSTREAM_TCP_OFFSET_M,
+)
 from parol6_robot import (  # noqa: E402
     ARM_JOINT_NAMES,
     TOOL_LINK_NAME,
@@ -38,9 +44,11 @@ requires_upstream = pytest.mark.skipif(
 
 pytestmark = requires_upstream
 
-# No gripper: upstream's description ends at the L6 flange, so the whole
-# articulation is the six arm joints.
-DOF_NAMES = list(ARM_JOINT_NAMES)
+# Six arm joints plus the SSG-48's two jaws. Deliberately in the order **PhysX**
+# reports on the real import -- right jaw before left, which is the reverse of the
+# URDF -- so a controller that resolved jaws by index rather than by name would fail
+# here instead of only on hardware.
+DOF_NAMES = [*ARM_JOINT_NAMES, JAW_JOINT_NAMES[1], JAW_JOINT_NAMES[0]]
 MOUNT = (-0.10, 0.0, 0.99405)
 SURFACE_Z = MOUNT[2]
 TOOL_FLOOR_Z = SURFACE_Z + tm.TOPDOWN_FLOOR_M
@@ -83,7 +91,9 @@ class FakeArticulation:
     def chain_writes(self):
         return [w for w in self.writes if len(w[0]) == len(ARM_JOINT_NAMES)]
 
-    # No jaw_writes property: this articulation has no jaw DOFs to write.
+    @property
+    def jaw_writes(self):
+        return [w for w in self.writes if len(w[0]) == len(JAW_JOINT_NAMES)]
 
 
 @pytest.fixture(scope="module")
@@ -112,6 +122,9 @@ def make_controller(urdf_path, gripper, *, mode="perfect", schedule=None, **kwar
     arm_lower, arm_upper = solver.controlled_limits
     lower[: len(ARM_JOINT_NAMES)] = arm_lower
     upper[: len(ARM_JOINT_NAMES)] = arm_upper
+    for name in JAW_JOINT_NAMES:
+        lower[DOF_NAMES.index(name)] = JAW_OPEN_M
+        upper[DOF_NAMES.index(name)] = JAW_CLOSED_M
     robot = FakeArticulation(lower, upper, mode=mode)
     options = dict(
         mount_position=MOUNT,
@@ -405,13 +418,14 @@ def test_the_default_floor_falls_when_the_wrist_is_level(urdf_path, gripper):
 # --------------------------------------------------------------------------
 
 
-def test_the_gripper_button_is_recorded_but_drives_nothing(urdf_path, gripper):
-    """There are no jaws to drive, and the button must not silently do something.
+def test_the_gripper_button_drives_the_jaws_over_a_live_schedule(urdf_path, gripper):
+    """Replaces an assertion that the button drove *nothing*, now a tool is fitted.
 
-    The Arctos actuates jaw1/jaw2 from this same channel. Here the articulation has
-    six DOFs and no jaw pair, so the only correct behaviour is to record the toggle
-    for the debug line and write nothing. A write of any other width would mean the
-    controller had invented a DOF.
+    That earlier test was a tripwire: with no jaws to drive, a write of any width
+    other than the six arm joints would have meant the controller invented a DOF.
+    The tool exists now, so the property to hold is that a full open/close/open
+    schedule reaches the jaws -- and that every write is still addressed to either
+    the arm chain or the jaw pair and never to some third width.
     """
     schedule = [
         ("open", 20, np.array(STILL)),
@@ -424,10 +438,15 @@ def test_the_gripper_button_is_recorded_but_drives_nothing(urdf_path, gripper):
         controller.step(DT)
         toggles.append(controller.last_gripper_toggle)
     assert any(toggles) and not all(toggles), "the toggle was never read"
-    for indices, _ in robot.writes:
-        assert len(indices) == len(ARM_JOINT_NAMES), (
-            f"a write of width {len(indices)} -- the only DOFs here are the six arm joints"
-        )
+
+    widths = {len(indices) for indices, _ in robot.writes}
+    assert widths <= {len(ARM_JOINT_NAMES), len(JAW_JOINT_NAMES)}, (
+        f"a write of an unexpected width in {sorted(widths)}"
+    )
+    # Open, closed, open again -- and exactly three writes, because the value only
+    # changes at the phase boundaries and a held button must not re-write per tick.
+    commanded = [float(values[0]) for _, values in robot.jaw_writes]
+    assert commanded == pytest.approx([JAW_OPEN_M, JAW_CLOSED_M, JAW_OPEN_M])
 
 
 def test_the_chain_jacobian_is_a_genuine_six_by_six(urdf_path, gripper):
@@ -442,22 +461,98 @@ def test_the_chain_jacobian_is_a_genuine_six_by_six(urdf_path, gripper):
 # --------------------------------------------------------------------------
 
 
-def test_both_tool_points_coincide_because_there_is_no_tool(urdf_path, gripper):
-    """Asserted so that grafting a gripper makes this fail rather than drift.
+def test_the_tool_points_now_differ_by_the_gripper_s_published_tcp_offset(urdf_path, gripper):
+    """The seam is live: this replaces an assertion that the two points coincided.
 
-    ``flange_frame()`` reports a 0.0 m offset, so 'tcp' and 'frame' are the same
-    point today. The B601 recorded what a silently-wrong offset costs -- its jaws
-    closed 42 mm past the connector -- so the day ``flange_frame()`` learns an
-    SSG-48's offset, this test should fail and be rewritten, not quietly pass.
+    That earlier test existed to fail loudly the day a gripper was grafted rather
+    than let a silently-wrong offset through, which is what the B601 paid for when
+    its jaws closed 42 mm past the connector. The gripper is now fitted, so the
+    invariant to hold is the *other* one: ``tcp`` leads ``frame`` by exactly
+    upstream's published offset, along the approach axis and nowhere else.
     """
     _, tcp_controller = make_controller(urdf_path, gripper, tool_point="tcp")
     _, frame_controller = make_controller(urdf_path, gripper, tool_point="frame")
-    assert np.allclose(tcp_controller.tcp_offset, 0.0)
+
+    # `frame` still means the bare flange, which is what makes it a usable A/B.
     assert np.allclose(frame_controller.tcp_offset, 0.0)
-    for controller in (tcp_controller, frame_controller):
-        assert np.allclose(
-            controller.tool_target_translation(), controller.target_translation
-        )
+    assert np.allclose(
+        frame_controller.tool_target_translation(), frame_controller.target_translation
+    )
+
+    offset = np.asarray(tcp_controller.tcp_offset, dtype=float)
+    # The effective offset is the seating distance PLUS upstream's published 0.105 m,
+    # because the arm and the tool come from different upstream revisions and the tool
+    # has to be seated clear of this arm's own L6 casting. Asserted against what
+    # flange_frame() measured out of the derived URDF rather than against either
+    # constant, so neither can drift from the description.
+    assert np.linalg.norm(offset) == pytest.approx(gripper.offset, abs=1e-9)
+    assert gripper.offset > UPSTREAM_TCP_OFFSET_M, (
+        "the tool is seated at the flange origin, where it interpenetrates the L6 casting"
+    )
+    # Along the approach axis, with no sideways component: a sideways TCP would mean
+    # the fingers do not point where the flange does, and every grasp pose built by
+    # topdown_rotation/level_rotation assumes they do.
+    approach = np.asarray(gripper.approach, dtype=float)
+    assert np.dot(offset / np.linalg.norm(offset), approach) == pytest.approx(1.0, abs=1e-9)
+
+    # And it actually moves the controlled point, rather than being carried unused.
+    lead = tcp_controller.tool_target_translation() - tcp_controller.target_translation
+    assert np.linalg.norm(lead) == pytest.approx(gripper.offset, abs=1e-9)
+
+
+def test_jaw_endpoints_are_read_off_the_articulation_not_assumed(urdf_path, gripper):
+    """Both endpoints come from the live articulation and are checked against it.
+
+    Upstream authors both jaw joints as ``fixed``, so what this guards is a rewritten
+    joint type reaching the runtime. A stub reporting a travel the description does
+    not agree with has to raise, because the symptom otherwise reads as "the gripper
+    never opens" while every joint position looks healthy.
+    """
+    _, controller = make_controller(urdf_path, gripper)
+    assert list(controller.jaw_dof_names) == list(JAW_JOINT_NAMES)
+    assert controller.jaw_open == pytest.approx(JAW_OPEN_M, abs=1e-9)
+    assert controller.jaw_closed == pytest.approx(JAW_CLOSED_M, abs=1e-9)
+
+
+def test_the_gripper_toggle_drives_both_jaws_and_writes_only_on_change(urdf_path, gripper):
+    """The toggle actuates, and a held button is not a per-tick tensor write."""
+    robot, controller = make_controller(urdf_path, gripper)
+
+    controller.last_gripper_toggle = True
+    controller._apply_jaws()
+    assert controller.last_sent_jaw == pytest.approx(JAW_CLOSED_M)
+    writes = len(robot.jaw_writes)
+    assert writes == 1
+    # Both jaws get the SAME value: JAW_SIGNS puts them on opposite axes, so one
+    # number closes them symmetrically.
+    indices, values = robot.jaw_writes[-1]
+    assert sorted(indices) == sorted(controller.jaw_dof_indices)
+    assert np.allclose(values, JAW_CLOSED_M)
+
+    controller._apply_jaws()
+    assert len(robot.jaw_writes) == writes, "a held toggle must not re-write every tick"
+
+    controller.last_gripper_toggle = False
+    controller._apply_jaws()
+    assert controller.last_sent_jaw == pytest.approx(JAW_OPEN_M)
+    assert len(robot.jaw_writes) == writes + 1
+
+
+def test_reset_lets_the_jaws_be_re_commanded(urdf_path, gripper):
+    """``Se3Gamepad.reset()`` zeros its own toggle, so the cached value must go too.
+
+    Without clearing it the next write is skipped as a no-op and the jaws stay
+    wherever they were while the pad believes they are open.
+    """
+    robot, controller = make_controller(urdf_path, gripper)
+    controller.last_gripper_toggle = True
+    controller._apply_jaws()
+    controller.reset()
+    assert controller.last_sent_jaw is None
+    assert controller.last_gripper_toggle is False
+    before = len(robot.jaw_writes)
+    controller._apply_jaws()
+    assert len(robot.jaw_writes) == before + 1
 
 
 # --------------------------------------------------------------------------

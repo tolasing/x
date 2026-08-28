@@ -49,6 +49,8 @@ import math
 
 import numpy as np
 
+from parol6_gripper import JAW_CLOSED_M, JAW_OPEN_M
+
 # Measured on the **composed scene** by parol6_sim_check.py --clearance-sweep:
 # command the tool to a ladder of heights over the table at a work-zone point and
 # read where it stops tracking. Free-space IK is not the constraint and says
@@ -432,6 +434,39 @@ def orientation_floor(
     reach = rotation @ np.asarray(approach_local, dtype=np.float64)
     alignment = float(np.clip(float(np.dot(reach, WORLD_DOWN)), 0.0, 1.0))
     return float(level_floor) + (float(topdown_floor) - float(level_floor)) * alignment
+
+
+def jaw_targets(
+    closed: bool,
+    *,
+    open_position: float = JAW_OPEN_M,
+    closed_position: float = JAW_CLOSED_M,
+) -> tuple[float, float]:
+    """Positions for the SSG-48's two jaw joints as a symmetric grip.
+
+    Both jaws are commanded to the **same** value: ``parol6_gripper.JAW_SIGNS`` puts
+    them on opposite axes, so one number moves them symmetrically toward or away
+    from the centreline. Verified in PhysX -- ``parol6_sim_check`` measures the jaw
+    link origins separating by twice the travel when closed.
+
+    **``arctos_teleop_math.jaw_targets()`` is deliberately not reused, and this is
+    not only the module-independence rule.** Its defaults are numerically wrong here
+    *and* inverted:
+
+    * that arm's jaw travels 0.001..0.014 m, 58% of this one's 0.024 m;
+    * and its convention is the opposite way round -- there ``open`` is the *larger*
+      value, while the SSG-48's meshes are authored fully open at **0.0** and close
+      by moving *out* to 0.024.
+
+    So porting those constants would command the jaws to open when the operator
+    pressed close, and clamp silently at the ends of a travel 40% too short. That is
+    the same trap one layer down that the Arctos recorded against
+    ``vr_teleop_math.gripper_from_trigger()``, whose 0.07 m B601 finger position was
+    4.7x its own jaw's entire range -- third arm, third jaw scale, and the reason
+    each one states its endpoints rather than inheriting them.
+    """
+    value = float(closed_position if closed else open_position)
+    return value, value
 
 
 def tcp_offset_vector(flange: object) -> np.ndarray:

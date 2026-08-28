@@ -3,8 +3,13 @@
 The end effector is what the sticks drive: an absolute Cartesian target is
 accumulated from stick velocity, leashed against where the tool actually is, and
 solved by ``PinocchioArmIK`` every physics tick. Same control law as the B601's
-``rebot_vr_teleop.py --gamepad``, ported to a square 6-DOF arm with no rail, no
-gripper, a different tool frame and a floor on commanded tool height.
+``rebot_vr_teleop.py --gamepad``, ported to a square 6-DOF arm with no rail, a
+different tool frame and a floor on commanded tool height.
+
+The SSG-48 gripper is fitted by default, so the sticks drive its **fingertip
+plane** -- 0.105 m past the flange, upstream's own published TCP offset -- and the
+pad's gripper button actuates the jaws. ``--tool-point frame`` and a ``--tool none``
+build both restore the bare-flange behaviour every number here was first measured on.
 
 **Read ``parol6_scene``'s docstring before driving this.** The workspace is a
 half-annulus 0.21 m deep radially spanning +-80 degrees, because ``joint1`` stops
@@ -119,11 +124,11 @@ def _parse_args() -> argparse.Namespace:
         choices=("tcp", "frame"),
         default="tcp",
         help=(
-            "what the sticks actually drive. The two COINCIDE on this arm: upstream's "
-            "description ends at the L6 flange, so flange_frame() reports a 0.0 m tool "
-            "offset and both settings command the same point. Kept as the seam a grafted "
-            "SSG-48 gripper would fill, because the B601 recorded what skipping it costs -- "
-            "its own 0.042 m offset put the jaws 42 mm past a connector and closed them on air"
+            "what the sticks actually drive. With the SSG-48 fitted these DIFFER by "
+            "upstream's published 0.105 m TCP offset, which flange_frame() measures out of "
+            "the description: 'tcp' drives the fingertip plane, 'frame' the bare flange. The "
+            "B601 recorded what skipping such an offset costs -- its own 0.042 m put the jaws "
+            "42 mm past a connector and closed them on air, and this one is 2.5x that"
         ),
     )
     parser.add_argument(
@@ -133,8 +138,9 @@ def _parse_args() -> argparse.Namespace:
         metavar="M",
         help=(
             "floor on commanded tool height above the work surface (default: the measured "
-            "0.080 m top-down floor). NOT a gripper clearance -- there is no gripper; it is "
-            "where the bare flange stops tracking in the composed scene. Below it the arm "
+            "0.080 m top-down floor). Measured on the BARE FLANGE -- it is where the flange "
+            "stopped tracking in the composed scene, not a clearance for the SSG-48's body, "
+            "which hangs 0.067 m below it and has not been re-swept. Below the floor the arm "
             "simply stops, which reads as a broken solve. 0 disables"
         ),
     )
@@ -273,6 +279,7 @@ from parol6_probe import (  # noqa: E402
     level_rotation,
     topdown_rotation,
 )
+from parol6_gripper import JAW_JOINT_NAMES  # noqa: E402
 from parol6_robot import (  # noqa: E402
     ARM_JOINT_NAMES,
     TOOL_LINK_NAME,
@@ -293,11 +300,16 @@ from parol6_teleop_math import (  # noqa: E402
     LEVEL_FLOOR_M,
     TOPDOWN_FLOOR_M,
     rodrigues_log,
+    tcp_from_tool,
+    tcp_offset_vector,
+    tool_from_tcp,
     tool_yaw_heading,
 )
 from bench_reach import SINGULARITY_FLOOR  # noqa: E402
 
-# No gripper: upstream's description ends at the L6 flange.
+# The arm joints the controller drives. Not the whole articulation: with the SSG-48
+# fitted the jaws are DOFs too, and they are actuated separately from the 6-DOF task
+# rather than being part of it.
 EXPECTED_DOFS = ARM_JOINT_NAMES
 
 # Where the homing pose sits, as a radius from the mount. **Not the Arctos's
@@ -311,6 +323,19 @@ EXPECTED_DOFS = ARM_JOINT_NAMES
 #
 # 0.18 is mid-annulus and leaves the +X push ending at 0.2925, inside 0.31.
 HOME_RADIUS_M = 0.18
+
+
+def _quat_to_matrix(quat) -> np.ndarray:
+    """Rotation matrix from Isaac's (w, x, y, z) world-pose quaternion."""
+    w, x, y, z = (float(v) for v in _as_numpy(quat))
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
 
 
 def _as_numpy(value) -> np.ndarray:
@@ -373,7 +398,9 @@ def _home_targets(mount: Parol6MountConfig) -> tuple[float, float, float]:
 HOME_YAW_NUDGE_DEG = (0.0, 5.0, -5.0, 10.0, -10.0)
 
 
-def _solve_home(solver, flange, rotation_fn, local_home, home_yaw: float):
+def _solve_home(
+    solver, flange, rotation_fn, tcp_local, home_yaw: float, tcp_offset
+):
     """Solve the homing pose, stepping out of the roll/azimuth degeneracy if needed.
 
     Returns ``(q, min_sv, roll_actually_used)``.
@@ -396,6 +423,18 @@ def _solve_home(solver, flange, rotation_fn, local_home, home_yaw: float):
     """
     for offset_deg in HOME_YAW_NUDGE_DEG:
         roll = home_yaw + math.radians(offset_deg)
+        # **The home height is the TOOL POINT's, not the flange's**, because that is
+        # what --tool-point drives and what the tool floor bounds. Solving the flange
+        # to it instead put the SSG-48's fingertips 0.181 m lower -- 0.031 m *below*
+        # the table -- so the gripper drove into the tabletop, the drives could not
+        # reach the commanded joints (0.2033 rad short) and the run failed three
+        # phases later as "the tool floor never engaged". Same defect, and same fix,
+        # as the work-zone check in parol6_sim_check.
+        #
+        # Derived per roll rather than once: the offset is R @ approach and R turns
+        # with the roll, so a single flange target would be wrong for every roll but
+        # one. It happens to be roll-invariant top-down and is not when level.
+        local_home = tool_from_tcp(rotation_fn(roll, flange), tcp_local, tcp_offset)
         q_home, home_sv = best_conditioned_grasp(
             solver, flange, rotation_fn, local_home, rolls=(roll,)
         )
@@ -409,8 +448,8 @@ def _solve_home(solver, flange, rotation_fn, local_home, home_yaw: float):
                     "the stick mapping is rotated by that much and nothing else changes.",
                     flush=True,
                 )
-            return q_home, home_sv, roll
-    return None, -1.0, home_yaw
+            return q_home, home_sv, roll, local_home
+    return None, -1.0, home_yaw, None
 
 
 def _joint_command(dof_names: list[str], arm_q) -> np.ndarray:
@@ -1109,9 +1148,18 @@ def main() -> int:
         raise RuntimeError("Physics timeline did not start")
 
     dof_names = list(robot.dof_names)
+    # Presence, not an exact count. A fitted tool adds its own DOFs -- the SSG-48's
+    # two jaws -- and the controller resolves every index by name, so extra DOFs are
+    # expected rather than an error. What must never pass is a *missing* arm joint.
     missing = [name for name in EXPECTED_DOFS if name not in dof_names]
-    if missing or len(dof_names) != len(EXPECTED_DOFS):
-        raise RuntimeError(f"expected DOFs {EXPECTED_DOFS}, articulation reports {dof_names}")
+    unexpected = [
+        name for name in dof_names if name not in (*EXPECTED_DOFS, *JAW_JOINT_NAMES)
+    ]
+    if missing or unexpected:
+        raise RuntimeError(
+            f"expected DOFs {EXPECTED_DOFS} plus optional jaws {JAW_JOINT_NAMES}, "
+            f"articulation reports {dof_names} (missing {missing}, unexpected {unexpected})"
+        )
     print(f"[parol6_teleop] dof_names: {dof_names}", flush=True)
 
     # Measured half of the inert-mount guard. fix_base pins the base, so this
@@ -1135,20 +1183,25 @@ def main() -> int:
     solver = PinocchioArmIK(str(urdf_path), list(ARM_JOINT_NAMES), ee_frame=TOOL_LINK_NAME)
     rotation_fn = topdown_rotation if ARGS.approach == "top-down" else level_rotation
     home_yaw = math.radians(ARGS.home_yaw)
+    # world_home is where the TOOL POINT should sit; the flange target follows from
+    # it inside _solve_home, per roll.
     world_home = np.array(
         [home_x, home_y, mount.surface_z + ARGS.home_height], dtype=np.float64
     )
-    local_home = world_home - np.array(mount.mount_position, dtype=np.float64)
-    q_home, home_sv, home_yaw_used = _solve_home(
-        solver, flange, rotation_fn, local_home, home_yaw
+    tcp_local = world_home - np.array(mount.mount_position, dtype=np.float64)
+    home_tcp_offset = (
+        tcp_offset_vector(flange) if ARGS.tool_point == "tcp" else np.zeros(3, dtype=np.float64)
+    )
+    q_home, home_sv, home_yaw_used, local_home = _solve_home(
+        solver, flange, rotation_fn, tcp_local, home_yaw, home_tcp_offset
     )
     if q_home is None:
-        azimuth = math.degrees(math.atan2(local_home[1], local_home[0]))
+        azimuth = math.degrees(math.atan2(tcp_local[1], tcp_local[0]))
         raise RuntimeError(
             f"no {ARGS.approach} IK solution at the home point {tuple(world_home)} "
             f"for any roll near --home-yaw {ARGS.home_yaw:+.1f} deg. The home point "
             f"sits at azimuth {azimuth:+.1f} deg and radius "
-            f"{math.hypot(local_home[0], local_home[1]):.3f} m; the working annulus "
+            f"{math.hypot(tcp_local[0], tcp_local[1]):.3f} m; the working annulus "
             f"is {WORK_ZONE_KEEP_OUT_M:.2f}..{WORK_ZONE_RADIUS_M:.2f} m over "
             f"+-{math.degrees(WORK_ZONE_AZIMUTH_RAD):.0f} deg. Move --home-x/--home-y "
             "inside it, or lower --home-height"
@@ -1164,7 +1217,15 @@ def main() -> int:
         np.max(np.abs(np.array([reached_q[dof_names.index(n)] for n in ARM_JOINT_NAMES]) - q_home))
     )
     fk_error = float(np.linalg.norm(solver.forward(q_home).translation - local_home))
-    tool_error = float(np.linalg.norm(_as_numpy(tool.get_world_poses()[0])[0] - world_home))
+    # Measured flange -> measured tool point, so the error reported is the one the
+    # operator and the tool floor both care about.
+    measured_flange = _as_numpy(tool.get_world_poses()[0])[0]
+    measured_rotation = _quat_to_matrix(_as_numpy(tool.get_world_poses()[1])[0])
+    tool_error = float(
+        np.linalg.norm(
+            tcp_from_tool(measured_rotation, measured_flange, home_tcp_offset) - world_home
+        )
+    )
     print(
         f"[parol6_teleop] home {ARGS.approach} at {ARGS.home_height:.3f} m above the surface, "
         f"yaw {math.degrees(home_yaw_used):+.1f} deg, min_sv {home_sv:.4f}",
