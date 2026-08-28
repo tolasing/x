@@ -151,6 +151,15 @@ VENDOR_GRIP_FORCE_MAX_N = 80.0
 
 # Measured off ssg48_finger_{left,right}_simplified.stl at the fingertip band.
 MEASURED_TIP_GAP_M = 0.0474
+# Where the jaw meshes start and stop along the flange's -Z, from the table in this
+# module's docstring. The span between them is the band that can actually hold
+# something: material inside the jaws but above their root is between the fingers
+# and not between the PADS. Constants rather than prose because
+# ``parol6_scene.GraspCubeConfig`` sizes a grasp target against them, and a number
+# quoted only in a docstring is one the next mesh revision will not re-derive.
+MEASURED_JAW_ROOT_Z_M = -0.0543
+MEASURED_JAW_TIP_Z_M = -0.1052
+MEASURED_JAW_PAD_SPAN_M = MEASURED_JAW_ROOT_Z_M - MEASURED_JAW_TIP_Z_M
 # Read out of the xacro and asserted against it, rather than transcribed blind.
 UPSTREAM_JAW_TRAVEL_M = 0.024
 UPSTREAM_TCP_OFFSET_M = 0.105
@@ -646,3 +655,106 @@ if __name__ == "__main__":
                     f"{limit.get('effort')} N"
                 )
             print(f"[ssg48] joint {element.get('name'):24s} {element.get('type'):10s}{extra}")
+
+
+# PhysX's signed-distance-field collision, and what it is for here. A convex hull
+# of a gripper finger fills in the very concavity the finger grips with: the pad
+# face, the relief behind it and the gap between the two jaws all disappear into
+# one solid wedge, so the jaws report contact before they touch and hold an object
+# on a surface that is not the one modelled. SDF keeps the mesh's own shape,
+# which is the whole reason PhysX added it for robotic grasping.
+#
+# 256 is PhysX's own default and the resolution Isaac's grasping samples use. It is
+# the one knob worth having: the SDF is baked at first physics start and cached, so
+# raising it costs load time and memory rather than per-step cost.
+SDF_RESOLUTION = 256
+# The importer pairs every link with a second, "guide"-purpose instance carrying the
+# collision APIs, named after the MESH rather than the link. So the mesh stems are
+# what identifies them, and they are read out of the URDF rather than transcribed.
+SDF_COLLISION_APPROXIMATION = "sdf"
+CONVEX_HULL_APPROXIMATION = "convexHull"
+
+
+def sdf_collision_mesh_stems(urdf_path: "Path | str") -> tuple[str, ...]:
+    """Mesh stems of the gripper's solid links, read out of the derived URDF.
+
+    The three ``SOLID_TOOL_LINKS`` are the ones with geometry to collide with;
+    ``tool_tcp`` is a frame and has none. Read rather than hardcoded because the
+    importer names its collision prims after the mesh FILE, so a mesh rename
+    upstream would otherwise silently stop matching and leave the gripper on convex
+    hulls with nothing reporting it.
+    """
+    robot = ElementTree.parse(str(urdf_path)).getroot()
+    stems: list[str] = []
+    for link_name in SOLID_TOOL_LINKS:
+        link = robot.find(f"./link[@name='{link_name}']")
+        if link is None:
+            raise RuntimeError(f"{urdf_path} has no <link name='{link_name}'> to collide with")
+        mesh = link.find("./collision/geometry/mesh")
+        if mesh is None or not mesh.get("filename"):
+            raise RuntimeError(
+                f"{link_name} has no <collision><geometry><mesh>; SDF collision needs a mesh, "
+                "and a gripper link without one cannot grip"
+            )
+        stems.append(Path(mesh.get("filename")).stem)
+    return tuple(stems)
+
+
+def author_sdf_collision(
+    usd_file_path: str,
+    urdf_path: "Path | str",
+    resolution: int = SDF_RESOLUTION,
+) -> tuple[str, ...]:
+    """Put the gripper's colliders on a signed distance field. Returns what changed.
+
+    **The importer gives every link a convex hull**, which is the right default for
+    the arm's own links and the wrong one for a gripper: a hull of a jaw is a solid
+    wedge with the pad relief and the finger gap filled in, so the jaws collide on a
+    surface the mesh does not have. Both fingers and the body are switched, which is
+    what "the entire gripper" means -- the body is what an object is pressed back
+    against once the jaws close on it.
+
+    **Edited in ``payloads/instances.usda``, not on the composed stage, and that is
+    forced rather than stylistic.** The importer marks every link's geometry
+    ``instanceable = true``, so on a composed stage these prims are instance proxies
+    and cannot carry an over at all. It is the same trap ``stl_normals`` records for
+    the geometry payload, arriving by a different route.
+
+    Raises if it matches nothing. A silent no-op here looks exactly like success --
+    the scene composes, the jaws still collide, and they collide on a hull.
+    """
+    from pxr import PhysxSchema, Usd, UsdPhysics
+
+    layer_path = Path(usd_file_path).parent / "payloads" / "instances.usda"
+    if not layer_path.is_file():
+        raise FileNotFoundError(
+            f"no instance payload at {layer_path}; the importer's layout changed and "
+            "author_sdf_collision() needs to follow it"
+        )
+    stage = Usd.Stage.Open(str(layer_path))
+    if stage is None:
+        raise RuntimeError(f"could not open {layer_path} to author SDF collision")
+
+    stems = set(sdf_collision_mesh_stems(urdf_path))
+    touched: list[str] = []
+    for prim in stage.Traverse():
+        if prim.GetName() not in stems or not prim.HasAPI(UsdPhysics.MeshCollisionAPI):
+            continue
+        collision = UsdPhysics.MeshCollisionAPI(prim)
+        collision.CreateApproximationAttr().Set(SDF_COLLISION_APPROXIMATION)
+        # The real schema, not a bare token. CLAUDE.md records the Coffee_Mug_A01
+        # bug and upstream's own copy of it: an approximation asked for through an
+        # unschematized custom attribute is one PhysX never reads, and this project
+        # has now found six cases of authored physics silently not arriving.
+        sdf = PhysxSchema.PhysxSDFMeshCollisionAPI.Apply(prim)
+        sdf.CreateSdfResolutionAttr().Set(int(resolution))
+        touched.append(str(prim.GetPath()))
+
+    if len(touched) != len(stems):
+        raise RuntimeError(
+            f"SDF collision matched {len(touched)} of the gripper's {len(stems)} collision "
+            f"meshes {sorted(stems)} in {layer_path}. A partial match means the importer's "
+            "naming changed; leaving the rest on convex hulls would be silent"
+        )
+    stage.GetRootLayer().Save()
+    return tuple(touched)

@@ -95,6 +95,17 @@ class PinocchioArmIK:
             q[slot] = value
         return q
 
+    def full_configuration(self, controlled_q: np.ndarray) -> np.ndarray:
+        """``controlled_q`` widened to the model's own joint order.
+
+        Public because ``self.model``/``self.data`` are, and a caller doing its own
+        Pinocchio work against them -- statics, inertia, a Jacobian in a different
+        reference frame -- needs the configuration vector in model order to do it.
+        ``parol6_payload`` is the first such caller. Without this the alternative is
+        reaching into ``_full_q``, or rebuilding a second model of the same URDF.
+        """
+        return self._full_q(controlled_q)
+
     def forward(self, controlled_q: np.ndarray):
         """Tool pose as a pin.SE3 in the model root (fixed rail_base) frame."""
         q = self._full_q(controlled_q)

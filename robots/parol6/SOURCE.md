@@ -41,7 +41,13 @@ docstring and `CLAUDE.md` for why each change is necessary:
 - the `world` link and its fixed `base_joint` are stripped, leaving `base_link` as
   the URDF root;
 - per-joint effort replaces upstream's placeholder `300` N m, **derived** from the
-  vendor's published reduction ratios;
+  three stepper motors' own datasheets (`17HS08-1004S` 0.13 N m holding,
+  `17HS16-2004S1` 0.45, `17HS24-2104S` 0.65) through the published per-joint
+  reduction ratios and mechanism, then halved because holding torque is a stall
+  figure -- giving 1.37, 6.11, 5.25, 0.85, 0.85, 0.61 N m. Two inputs remain
+  assumed: which motor sits on which joint (`ASSUMED_MOTOR_ASSIGNMENT`, unpublished
+  anywhere) and the holding-to-usable fraction (`ASSUMED_USABLE_TORQUE_FRACTION`,
+  because no datasheet carries a torque-speed curve);
 - link masses and inertias are scaled so the arm weighs 5.5 kg, not 3.17 kg;
 - the seven `<material name="">` elements are given unique names;
 - `package://` mesh URIs become absolute paths into `robots/parol6/upstream/`.

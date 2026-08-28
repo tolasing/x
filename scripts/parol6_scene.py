@@ -90,7 +90,11 @@ from dataclasses import dataclass, field
 
 from bench_scene import TABLE_DEPTH, TABLE_LENGTH, TABLE_TOP_Z
 from parol6_robot import BASE_LINK_NAME, TOOL_LINK_NAME
-from parol6_gripper import TOOL_LINK_NAMES
+from parol6_gripper import (
+    MEASURED_JAW_PAD_SPAN_M,
+    MEASURED_TIP_GAP_M,
+    TOOL_LINK_NAMES,
+)
 
 PAROL6_ROOT = "/World/Parol6"
 
@@ -441,3 +445,291 @@ def build_parol6_cell(
             flush=True,
         )
     return info
+
+
+# --- a graspable payload cube ------------------------------------------------
+
+GRASP_CUBE_PATH = "/World/GraspCube"
+GRASP_CUBE_PHYSICS_MATERIAL_PATH = "/World/PhysicsMaterials/GraspCube"
+
+# Clearance left on each side of the cube inside the open jaws. The SSG-48's
+# fingertip gap is a measured 0.0474 m, so a cube sized right up to it would need
+# the arm to place the jaws to a fraction of a millimetre before they would close
+# around it rather than onto it.
+GRASP_CUBE_JAW_MARGIN_M = 0.003
+# What fits between the pads, once that margin is taken off both sides.
+MAX_GRASP_CUBE_SIZE_M = MEASURED_TIP_GAP_M - 2.0 * GRASP_CUBE_JAW_MARGIN_M
+# A practicality floor, and unlike the number above it is NOT measured: the jaw
+# tips sit 0.2 mm past the fingertip plane, so gripping a very flat object across
+# its middle asks for the tips at a height the table is already occupying.
+MIN_GRASP_CUBE_SIZE_M = 0.010
+
+# Mid-annulus and 0.04 m outboard of the teleop home radius, so the operator has a
+# short drive out and down to it rather than starting on top of it.
+DEFAULT_GRASP_CUBE_RADIUS_M = 0.22
+
+# Densities to compare a cube against when reporting one. A 1 kg cube that fits
+# these jaws is denser than any of them, which is a fact about the exercise rather
+# than an error -- see GraspCubeConfig.
+_LEAD_DENSITY = 11340.0
+_OSMIUM_DENSITY = 22590.0
+
+
+@dataclass(frozen=True)
+class GraspCubeConfig:
+    """A free rigid cube on the work surface for the jaws to pick up.
+
+    **Every dimension here is set by the gripper, not by the cube**, which is the
+    same rule ``cable.ConnectorConfig`` records for the B601's connector boot and
+    the same two failure modes it was sized against -- material the jaws cannot
+    reach, and a body that tips before the arm arrives. A cube does not tip (aspect
+    ratio 1), so only the first one is live here, and it resolves the other way
+    round from the B601's: there the jaws bottomed out 0.040 m above the bench and
+    the target had to be made *tall*, while the SSG-48's fingertip plane reaches the
+    surface with the flange still 0.105 m up, so the constraint is the **opening**.
+
+    ``size`` therefore has to clear ``MEASURED_TIP_GAP_M`` (0.0474 m), and because
+    the jaw pads span ``MEASURED_JAW_PAD_SPAN_M`` (0.0509 m) up from the fingertip
+    plane, anything narrow enough to fit between them is automatically short enough
+    to be held over its whole height. The two measurements do not have to agree like
+    that and it is worth not assuming they still will.
+
+    **The density is absurd on purpose.** 1 kg inside a body the jaws can close on
+    is ~15600 kg/m3, half again the density of lead. That is not a modelling error,
+    it is what the vendor's payload claim means for an object this gripper can hold:
+    the claim is about torque at the flange, and the only way to apply 1 kg of it
+    through a 0.0474 m opening is a proxy. ``density`` reports it rather than hiding
+    it, and nothing here rejects it -- the mass is the experiment.
+
+    Note this cube answers a *different* question from ``parol6_payload.py``, which
+    computes the statics and is the module that can actually falsify the payload
+    claim. Lifting this one exercises the grasp, the jaw drive and the friction,
+    with the effort table's assumed motor torque still upstream of the answer.
+    """
+
+    # 0.030, not the 0.0414 these jaws will nominally close on. Reported from
+    # driving it: a 40 mm cube did not go in. The tip gap is measured at the
+    # fingertip band, so it is the widest point of an opening that narrows further
+    # up, and the pads have to reach past the cube's corners rather than its face.
+    size: float = 0.030
+    # Explicit, never a density -- CLAUDE.md's standing rule, recorded against
+    # CableConfig.segment_mass: a density silently re-derives the mass the moment
+    # the geometry changes, and here the mass IS the quantity under test.
+    mass: float = 1.0
+    # Mount-relative polar placement, because the reachable set is a half-annulus
+    # and this is the parameterisation that can be checked against it. The world
+    # point follows from a mount via world_position().
+    radius: float = DEFAULT_GRASP_CUBE_RADIUS_M
+    azimuth_deg: float = 0.0
+    # The table authors 0.9/0.8 and PhysX combines the two bodies' materials, so
+    # leaving this unauthored would fall back to the engine default on the cube's
+    # side of every contact -- including the one that has to hold 1 kg. CLAUDE.md
+    # records the same gap making the B601's fingers slide off everything.
+    static_friction: float = 0.9
+    dynamic_friction: float = 0.8
+    restitution: float = 0.0
+    color: tuple[float, float, float] = (0.85, 0.42, 0.10)
+
+    def __post_init__(self) -> None:
+        if self.mass <= 0.0:
+            raise ValueError(f"grasp cube mass must be positive, got {self.mass}")
+        if self.size > MAX_GRASP_CUBE_SIZE_M:
+            raise ValueError(
+                f"grasp cube {self.size:.4f} m across does not fit the SSG-48's measured "
+                f"{MEASURED_TIP_GAP_M:.4f} m fingertip gap with {GRASP_CUBE_JAW_MARGIN_M:.3f} m "
+                f"of clearance a side; the largest cube these jaws can close around is "
+                f"{MAX_GRASP_CUBE_SIZE_M:.4f} m"
+            )
+        if self.size < MIN_GRASP_CUBE_SIZE_M:
+            raise ValueError(
+                f"grasp cube {self.size:.4f} m across is under the {MIN_GRASP_CUBE_SIZE_M:.3f} m "
+                "practicality floor: the jaw tips sit 0.2 mm past the fingertip plane, so "
+                "gripping something this flat across its middle puts them in the table"
+            )
+        if not self.keep_out_radius_ok:
+            raise ValueError(
+                f"grasp cube at radius {self.radius:.3f} m is outside the working annulus "
+                f"{WORK_ZONE_KEEP_OUT_M:.2f}..{WORK_ZONE_RADIUS_M:.2f} m. Nearer than that is "
+                "inside the base casting; further is past where grasps solve"
+            )
+        if abs(math.radians(self.azimuth_deg)) > WORK_ZONE_AZIMUTH_RAD:
+            raise ValueError(
+                f"grasp cube at azimuth {self.azimuth_deg:+.1f} deg is outside the "
+                f"+-{math.degrees(WORK_ZONE_AZIMUTH_RAD):.0f} deg arc this arm solves grasps "
+                "in. joint1 stops at +-97.4 deg, so the arm cannot turn to face it at all"
+            )
+        if not 0.0 <= self.restitution <= 1.0:
+            raise ValueError("Restitution must be in [0, 1]")
+        if self.static_friction < 0.0 or self.dynamic_friction < 0.0:
+            raise ValueError("Friction coefficients must be non-negative")
+
+    @property
+    def keep_out_radius_ok(self) -> bool:
+        return WORK_ZONE_KEEP_OUT_M <= self.radius <= WORK_ZONE_RADIUS_M
+
+    @property
+    def density(self) -> float:
+        """kg/m3. Reported, never used to derive the mass."""
+        return float(self.mass) / (float(self.size) ** 3)
+
+    @property
+    def denser_than_lead(self) -> bool:
+        return self.density > _LEAD_DENSITY
+
+    @property
+    def denser_than_any_element(self) -> bool:
+        return self.density > _OSMIUM_DENSITY
+
+    @property
+    def grasp_height(self) -> float:
+        """Where the fingertip plane should sit, above the work surface.
+
+        The cube's own mid-height. Unlike the B601's connector -- whose grasp band
+        had to clear a 0.040 m gripper floor and so sat off-centre -- nothing stops
+        the SSG-48 reaching a cube's centreline, so the centreline is what it uses.
+        """
+        return 0.5 * float(self.size)
+
+    @property
+    def resting_center_z_offset(self) -> float:
+        """Height of the cube's centre above the surface once it has settled."""
+        return 0.5 * float(self.size)
+
+    def world_position(self, mount: Parol6MountConfig) -> tuple[float, float, float]:
+        """Centre of the cube in world coordinates, resting on ``mount``'s surface."""
+        angle = math.radians(self.azimuth_deg)
+        return (
+            float(mount.mount_x + self.radius * math.cos(angle)),
+            float(mount.mount_y + self.radius * math.sin(angle)),
+            float(mount.surface_z + self.resting_center_z_offset),
+        )
+
+
+@dataclass(frozen=True)
+class GraspCubeInfo:
+    """What an entrypoint needs after the cube is built."""
+
+    prim_path: str
+    position: tuple[float, float, float]
+    config: GraspCubeConfig = field(repr=False, default_factory=GraspCubeConfig)
+
+
+def build_grasp_cube(
+    stage: object,
+    mount: Parol6MountConfig | None = None,
+    config: GraspCubeConfig | None = None,
+) -> GraspCubeInfo:
+    """Author a free rigid cube resting on the work surface, for the jaws to lift.
+
+    Must run before ``World()``/``world.reset()``, like everything else physical on
+    this stage: a physics tensor view created after PhysX initializes them is
+    invalidated.
+
+    **No contact offset is authored**, deliberately. CLAUDE.md records the measured
+    trap -- a contact offset under PhysX's minimum has the collider silently
+    discarded, and the body free-falls through the table with no error anywhere --
+    and the same table records that authoring none at all lands correctly. So the
+    engine default stands, and ``verify_grasp_cube()`` reads the settled height back
+    because that failure is silent by construction.
+    """
+    from pxr import Gf, Sdf, UsdGeom, UsdPhysics, UsdShade
+
+    mount = mount or Parol6MountConfig()
+    config = config or GraspCubeConfig()
+    position = config.world_position(mount)
+
+    if not mount.in_work_zone(position[0], position[1]):
+        raise ValueError(
+            f"grasp cube at ({position[0]:+.3f}, {position[1]:+.3f}) is outside the measured "
+            f"work zone. Its radius and azimuth are inside the annulus, so what rejects it is "
+            f"the box clip to the table: x {mount.work_zone_x}, y {mount.work_zone_y}"
+        )
+
+    UsdShade.Material.Define(stage, Sdf.Path(GRASP_CUBE_PHYSICS_MATERIAL_PATH))
+    material_prim = stage.GetPrimAtPath(GRASP_CUBE_PHYSICS_MATERIAL_PATH)
+    material = UsdPhysics.MaterialAPI.Apply(material_prim)
+    material.CreateStaticFrictionAttr().Set(float(config.static_friction))
+    material.CreateDynamicFrictionAttr().Set(float(config.dynamic_friction))
+    material.CreateRestitutionAttr().Set(float(config.restitution))
+
+    cube = UsdGeom.Cube.Define(stage, Sdf.Path(GRASP_CUBE_PATH))
+    cube.CreateSizeAttr(float(config.size))
+    half = 0.5 * float(config.size)
+    cube.CreateExtentAttr([Gf.Vec3f(-half, -half, -half), Gf.Vec3f(half, half, half)])
+    cube.CreateDisplayColorAttr([Gf.Vec3f(*config.color)])
+    xformable = UsdGeom.Xformable(cube)
+    xformable.ClearXformOpOrder()
+    xformable.AddTranslateOp().Set(Gf.Vec3d(*position))
+
+    prim = cube.GetPrim()
+    UsdPhysics.CollisionAPI.Apply(prim)
+    UsdPhysics.RigidBodyAPI.Apply(prim)
+    mass_api = UsdPhysics.MassAPI.Apply(prim)
+    mass_api.CreateMassAttr().Set(float(config.mass))
+    UsdShade.MaterialBindingAPI.Apply(prim)
+    UsdShade.MaterialBindingAPI(prim).Bind(
+        UsdShade.Material(material_prim),
+        bindingStrength="weakerThanDescendants",
+        materialPurpose="physics",
+    )
+
+    info = GraspCubeInfo(prim_path=GRASP_CUBE_PATH, position=position, config=config)
+    print(
+        f"[parol6_scene] grasp cube at {position}: {config.size * 1000:.0f} mm across, "
+        f"{config.mass:.3f} kg, radius {config.radius:.3f} m azimuth "
+        f"{config.azimuth_deg:+.1f} deg, fingertip plane wants "
+        f"{config.grasp_height * 1000:.0f} mm above the surface "
+        f"(jaws open to {MEASURED_TIP_GAP_M * 1000:.1f} mm, pads span "
+        f"{MEASURED_JAW_PAD_SPAN_M * 1000:.1f} mm)",
+        flush=True,
+    )
+    if config.denser_than_lead:
+        reference = "any element" if config.denser_than_any_element else "lead"
+        print(
+            f"[parol6_scene] NOTE: that is {config.density:.0f} kg/m3, denser than {reference}. "
+            "Expected, not a mistake: a mass this gripper can close on is a payload PROXY. "
+            "parol6_payload.py is what actually answers the payload question",
+            flush=True,
+        )
+    return info
+
+
+def verify_grasp_cube(
+    info: GraspCubeInfo,
+    measured_mass: float,
+    measured_position,
+    *,
+    tolerance_m: float = 0.005,
+) -> str:
+    """Assert the authored cube reached PhysX, and is resting where it was put.
+
+    Pure, so ``tests/test_parol6_scene.py`` can drive it: the caller supplies the
+    read-backs off the live ``RigidPrim`` and this decides what they mean.
+
+    Both checks exist because this project has now found **six** cases of authored
+    physics silently never reaching PhysX, and this cube is the shape of two of
+    them at once. The mass is one authored attribute standing in for the whole
+    experiment. The height is the discarded-collider trap: an ignored collider
+    produces no error, no warning and a body 219 m down after 400 steps.
+    """
+    config = info.config
+    if abs(float(measured_mass) - config.mass) > 1e-4:
+        raise RuntimeError(
+            f"PhysX reports the grasp cube at {float(measured_mass):.5f} kg, but "
+            f"{config.mass:.5f} kg was authored; the mass never reached the engine and "
+            "every number taken against this payload would be meaningless"
+        )
+    position = tuple(float(v) for v in measured_position)
+    drift_xy = math.hypot(position[0] - info.position[0], position[1] - info.position[1])
+    drift_z = position[2] - info.position[2]
+    if abs(drift_z) > tolerance_m or drift_xy > tolerance_m:
+        raise RuntimeError(
+            f"grasp cube settled at {position}, {drift_xy * 1000:.1f} mm across and "
+            f"{drift_z * 1000:+.1f} mm in Z from the authored {info.position}. A large "
+            "negative Z is the discarded-collider trap: the body is in free fall and "
+            "nothing will have reported it"
+        )
+    return (
+        f"PASS: grasp cube reached PhysX at {float(measured_mass):.4f} kg and is resting "
+        f"{drift_xy * 1000:.1f} mm / {drift_z * 1000:+.1f} mm from where it was authored"
+    )

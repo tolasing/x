@@ -404,6 +404,10 @@ its authored length, and nothing trips `FALL_Z`.
 
 ## Conventions
 
+- **Do not write tests unless they are asked for.** Ship the change that was
+  requested and stop there. Adding test coverage alongside it is scope this repo's
+  owner has not asked for, and it is not a substitute for the measurement in the
+  composed scene that this project actually validates things with. Wait to be asked.
 - **Resolve DOFs and links by name, never by hardcoded index.** `rail_joint`
   lands at DOF 0 on the bench robot and does not exist on `--bare`, so the arm
   is at indices 1..6 in one and 0..5 in the other. Both are exercised by the
@@ -1082,11 +1086,59 @@ Six repairs, all in `scripts/parol6_robot.py`:
    convention is resolve-by-name, which that collision makes ambiguous at every call
    site. Renamed to `joint1..joint6`.
 3. **`effort="300"` on all six joints** is a placeholder -- 300 N m out of a NEMA17
-   is off by two orders of magnitude. Replaced with a figure **derived** from the
-   vendor's published reduction ratios (6.4, 20, 18.095, 4, 4, 10), giving 2.56,
-   8.00, 7.24, 1.60, 1.60, 4.00 N m. The *shape* is published fact; only the motor
-   torque and efficiency behind the scale are assumed. **First time on this project
-   an effort figure is derived rather than guessed.**
+   is off by two orders of magnitude. Replaced with a figure **derived from the
+   motors' own datasheets** through the published reduction ratios (6.4, 20, 18.095,
+   4, 4, 10), giving **1.37, 6.11, 5.25, 0.85, 0.85, 0.61 N m**. **First time on
+   this project an effort figure is derived rather than guessed.**
+
+   **This was got wrong once, and the correction is the more useful lesson.** The
+   first version multiplied those ratios by a single invented 0.50 N m motor torque
+   and a flat 0.80 efficiency, on the stated grounds that the BOM called for "six
+   48 mm 2 A NEMA17s". It does not. It calls for **three different motors** --
+   `17HS08-1004S` 0.16 N m, `17HS16-2004S1` 0.45, `17HS24-2104S` 0.65, in 20/40/60 mm
+   bodies, quantities 1/3/2 -- and every torque is published. So this file's claim
+   that "the *shape* is published fact; only the scale is assumed" was **backwards**:
+   collapsing three motors into one got the shape wrong too. The efficiency was flat
+   for the same reason, though the vendor publishes the mechanism per joint (belt on
+   J1/J4/J5, planetary on J2/J6, both in series on J3).
+
+   **Then it was got wrong a second time, and this is the more valuable half.**
+   Correcting the motors is not enough, because the datasheets publish *holding*
+   torque -- the stall figure, the point at which the motor is about to lose
+   synchronism -- and a positioning drive cannot be run there. Feeding it in raw
+   gave J2 a 10.4 N m ceiling and a computed payload of **8.5 kg near the base
+   against a vendor claim of 1 kg**: an answer nobody should believe, produced from
+   entirely correct published inputs by using the wrong *quantity*. The URDF
+   `effort` wants usable continuous torque, and none of the three datasheets
+   contains a torque-speed curve, so that conversion cannot be read off them.
+   `ASSUMED_USABLE_TORQUE_FRACTION = 0.5` is the conventional half-of-holding
+   sizing rule, named as the assumption it is, and it is the weakest link in the
+   whole derivation.
+
+   Two facts only a datasheet gave up: the small motor holds **0.13 N m**, not the
+   BOM catalogue's "16Ncm" -- the parts list was wrong -- and the EG17 planetary is
+   **94%** efficient, not the 0.80 assumed while the vendor page was unreachable.
+
+   Consequences against the original table: J2 fell 8.00 -> 6.11 and **J6 fell
+   4.00 -> 0.61**, six times, because J6 carries the single smallest motor in the
+   BOM behind the second-highest reduction. The wrist, not the shoulder, is this
+   arm's torque limit -- which is what PhysX had been saying all along and the old
+   table could not express.
+
+   The result now tracks the vendor's published split rather than dwarfing it:
+   1 kg holds out to ~0.20 m radius and 0.5 kg to ~0.25 m, beyond which the model
+   is *more* conservative than the vendor. It is not tuned to that; the agreement
+   is what makes the derivation worth trusting.
+
+   What is still assumed and is named as such: the **joint -> motor assignment**
+   (`parol6_robot.ASSUMED_MOTOR_ASSIGNMENT`), which nobody publishes -- not the BOM,
+   not the docs, and the 101-page assembly manual has no motor text at all. The
+   quantities plus the published mechanism nearly force it: the two 0.65 N m motors
+   pair with the only two 20:1 planetaries (J2/J3), the one 0.16 N m with the
+   highest reduction and lightest axis (J6), the three 0.45 N m fill J1/J4/J5. Also
+   assumed: the efficiency *values* (belt 0.95, planetary 0.80) and
+   `motor_torque_scale`, which replaced the old torque override and **must never be
+   tuned to make the payload tables agree with the vendor**.
 4. **The masses are ~1.7x too light** -- 3.1697 kg against a vendor 5.5 -- the
    opposite sign to the Arctos's 3.9x-too-heavy. One uniform scale on mass and
    inertia. **This correction is weaker than the Arctos's and must not be quoted as

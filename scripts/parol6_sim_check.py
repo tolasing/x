@@ -64,13 +64,15 @@ def _parse_args() -> argparse.Namespace:
         help="grasp orientation the work-zone reach check drives to",
     )
     parser.add_argument(
-        "--motor-torque",
+        "--motor-torque-scale",
         type=float,
         default=None,
+        metavar="FACTOR",
         help=(
-            "override the assumed NEMA17 holding torque (N m) the per-joint efforts "
-            "are derived from, for sizing experiments. The reduction ratios it is "
-            "multiplied by are published and are not overridable"
+            "scale the whole derived effort table, for sizing experiments. A FACTOR, "
+            "not a torque: the BOM's motor holding torques (0.16/0.45/0.65 N m) and the "
+            "reduction ratios are both published and neither is overridable, so this is "
+            "the one free scalar left in the derivation"
         ),
     )
     parser.add_argument(
@@ -445,8 +447,8 @@ def main() -> int:
     import omni.usd
 
     overrides = {}
-    if ARGS.motor_torque is not None:
-        overrides["motor_holding_torque_nm"] = ARGS.motor_torque
+    if ARGS.motor_torque_scale is not None:
+        overrides["motor_torque_scale"] = ARGS.motor_torque_scale
     if ARGS.tool is not None:
         overrides["tool"] = ARGS.tool
     config = Parol6UrdfConfig(**overrides)

@@ -94,9 +94,7 @@ def test_config_rejects_more_than_a_turn() -> None:
     "field, value, message",
     [
         ("target_total_mass_kg", 0.0, "must be positive"),
-        ("motor_holding_torque_nm", -1.0, "must be positive"),
-        ("drivetrain_efficiency", 1.5, "must be in"),
-        ("drivetrain_efficiency", 0.0, "must be in"),
+        ("motor_torque_scale", -1.0, "must be positive"),
         ("max_velocity", 0.0, "must be positive"),
     ],
 )
@@ -112,31 +110,64 @@ def test_config_rejects_non_positive_ratio() -> None:
         Parol6UrdfConfig(reduction_ratios=ratios)
 
 
+@pytest.mark.parametrize("value", [1.5, 0.0])
+def test_config_rejects_an_out_of_range_efficiency(value: float) -> None:
+    efficiency = dict(Parol6UrdfConfig().drivetrain_efficiency)
+    efficiency["joint3"] = value
+    with pytest.raises(ValueError, match="must be in"):
+        Parol6UrdfConfig(drivetrain_efficiency=efficiency)
+
+
+def test_config_rejects_a_motor_that_is_not_in_the_bom() -> None:
+    """The assignment is the one unpublished input, so a typo in it must be loud."""
+    assignment = dict(Parol6UrdfConfig().motor_assignment)
+    assignment["joint2"] = "17HS99-9999S"
+    with pytest.raises(ValueError, match="not in the BOM"):
+        Parol6UrdfConfig(motor_assignment=assignment)
+
+
 # --- effort is derived from the published reductions, not guessed flat -------
 
 
-def test_effort_is_proportional_to_the_published_reduction() -> None:
-    """The *shape* of the effort table is published fact; only its scale is assumed.
+def test_effort_comes_from_each_joint_s_own_bom_motor() -> None:
+    """Motor x published reduction x that joint's own drivetrain, per joint.
 
-    Upstream authors a flat ``effort="300"`` on all six joints. If this ever goes
-    back to a constant, the shoulder and the wrist stop being distinguishable and
-    the payload prediction in ``parol6_sim_check`` means nothing.
+    **This assertion used to say something different and weaker**: that
+    ``effort / ratio`` was the same constant on all six joints, which is what one
+    invented motor torque across the whole arm produces. The BOM calls for three
+    different motors, so that constant-ratio property is now deliberately false --
+    if it ever comes back, the arm has been collapsed onto a single motor again.
+
+    Upstream authors a flat ``effort="300"``, so the non-flat check stays too.
     """
     config = Parol6UrdfConfig()
     efforts = {name: config.effort_nm(name) for name in ARM_JOINT_NAMES}
     assert len(set(round(v, 9) for v in efforts.values())) > 1, "effort is flat again"
     for name in ARM_JOINT_NAMES:
-        ratio = efforts[name] / REDUCTION_RATIOS[name]
-        assert math.isclose(ratio, efforts["joint1"] / REDUCTION_RATIOS["joint1"], rel_tol=1e-9)
-    # The shoulder is the strongest joint and the wrist pitch the weakest -- which
-    # is what makes "1 kg near the base, 0.5 kg across the workspace" testable.
+        stall = (
+            config.motor(name).holding_torque_nm
+            * REDUCTION_RATIOS[name]
+            * config.drivetrain_efficiency[name]
+        )
+        assert math.isclose(config.stall_torque_nm(name), stall, rel_tol=1e-12)
+        # ...and the effort is a DERATE of that, never the stall figure itself.
+        # Feeding stall torque in gave 8.5 kg of payload against a vendor claim of
+        # 1 kg, from entirely correct published inputs.
+        assert math.isclose(
+            efforts[name], stall * config.usable_torque_fraction, rel_tol=1e-12
+        )
+        assert efforts[name] < stall
+    # Three distinct motors reach the six joints, which is the whole correction.
+    assert len({config.motor(name).model for name in ARM_JOINT_NAMES}) == 3
+    # The shoulder is the strongest joint and the wrist the weakest -- which is what
+    # makes "1 kg near the base, 0.5 kg across the workspace" testable.
     assert max(efforts, key=efforts.get) == "joint2"
     assert efforts["joint2"] > 4.0 * efforts["joint5"]
 
 
-def test_effort_scales_with_the_assumed_motor_torque() -> None:
+def test_effort_scales_with_the_assumed_scale_factor() -> None:
     base = Parol6UrdfConfig()
-    doubled = Parol6UrdfConfig(motor_holding_torque_nm=2.0 * base.motor_holding_torque_nm)
+    doubled = Parol6UrdfConfig(motor_torque_scale=2.0 * base.motor_torque_scale)
     for name in ARM_JOINT_NAMES:
         assert math.isclose(doubled.effort_nm(name), 2.0 * base.effort_nm(name), rel_tol=1e-12)
 

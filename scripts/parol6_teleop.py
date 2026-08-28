@@ -203,15 +203,16 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--motor-torque",
+        "--motor-torque-scale",
         type=float,
         default=None,
-        metavar="NM",
+        metavar="FACTOR",
         help=(
-            "override the ASSUMED NEMA17 holding torque the per-joint efforts are derived "
-            "from. The vendor's reduction ratios it is multiplied by are published and are "
-            "not overridable, so this scales the whole effort table without changing its "
-            "shape"
+            "scale the whole derived effort table. A FACTOR, not a torque: the effort of "
+            "each joint comes from ITS OWN BOM motor (0.16/0.45/0.65 N m holding) through "
+            "its own published reduction, so there is no single torque left to override. "
+            "This is the last free scalar, and it must not be tuned to make the arm agree "
+            "with the vendor's payload claim"
         ),
     )
     parser.add_argument(
@@ -225,6 +226,68 @@ def _parse_args() -> argparse.Namespace:
             "video -- so there is much less reason to touch it here. Doing so re-derives the "
             "URDF AND invalidates the cached USD import (a 9 MB re-import), and every "
             "recorded reach number rests on the shipped value"
+        ),
+    )
+    parser.add_argument(
+        "--cube",
+        action=argparse.BooleanOptionalAction,
+        # None means "decide from the run": on for a live session, off for the two
+        # runs that assert on measured numbers. Passing --cube explicitly is what
+        # tells those two apart from an operator who actually wants it there.
+        default=None,
+        help=(
+            "spawn a free rigid cube on the work surface for the jaws to pick up. Sized to "
+            "the SSG-48's measured 0.0474 m fingertip gap and massed at the vendor's 1 kg "
+            "payload claim. ON by default for a live session; --no-cube leaves the work "
+            "zone empty. Off automatically under --scripted-test / --axis-check, whose "
+            "numbers are asserted and have to stay reproducible"
+        ),
+    )
+    parser.add_argument(
+        "--cube-kg",
+        type=float,
+        default=1.0,
+        metavar="KG",
+        help=(
+            "mass of the --cube (default: 1.0, the vendor's near-base payload figure). "
+            "Authored explicitly rather than as a density: the mass IS the experiment"
+        ),
+    )
+    parser.add_argument(
+        "--cube-size",
+        type=float,
+        # None so GraspCubeConfig stays the single source of the default, the same
+        # reason --cube-radius carries one.
+        default=None,
+        metavar="M",
+        help=(
+            "edge of the --cube (default: 0.030). Bounded by the jaws, not by the cube: "
+            "the fingertip gap measures 0.0474 m at its widest, and 0.040 was reported "
+            "as not going in. The config rejects anything over 0.0414 outright"
+        ),
+    )
+    parser.add_argument(
+        "--cube-radius",
+        type=float,
+        # None, not the constant: _parse_args() runs before SimulationApp exists and
+        # so before parol6_scene can be imported at all. Resolved in _cube_config().
+        default=None,
+        metavar="M",
+        help=(
+            "where the --cube sits, as a radius from the mount (default: 0.22, which is "
+            "0.04 m outboard of the home radius). Polar because the reachable set is a "
+            "half-annulus 0.10..0.31 m deep, which is the shape a radius can be checked "
+            "against and an x/y pair cannot"
+        ),
+    )
+    parser.add_argument(
+        "--cube-azimuth",
+        type=float,
+        default=0.0,
+        metavar="DEG",
+        help=(
+            "azimuth of the --cube about the mount (default: 0, straight in front). Grasps "
+            "stop solving outside +-80 deg, so that is the arc this accepts"
         ),
     )
     parser.add_argument(
@@ -292,8 +355,11 @@ from parol6_scene import (  # noqa: E402
     WORK_ZONE_KEEP_OUT_M,
     WORK_ZONE_RADIUS_M,
     WORK_ZONE_X,
+    GraspCubeConfig,
     Parol6MountConfig,
+    build_grasp_cube,
     build_parol6_cell,
+    verify_grasp_cube,
     verify_mount_is_translation_only,
 )
 from parol6_teleop_math import (  # noqa: E402
@@ -384,6 +450,42 @@ def _validate_args(mount: Parol6MountConfig) -> None:
         )
     if ARGS.scripted_test and not ARGS.headless:
         print("[parol6_teleop] note: --scripted-test normally runs --headless --no-render")
+    # The cube is on for a live session and off for the two runs that assert. Both
+    # of those take their numbers in an empty work zone, and CLAUDE.md records what
+    # it cost to make them reproducible in the first place -- a loose 1 kg body the
+    # arm can collide with is exactly the kind of thing that would move them without
+    # ever being suspected. Asked for explicitly, it is refused rather than ignored.
+    scripted = ARGS.scripted_test or ARGS.axis_check
+    if ARGS.cube and scripted:
+        raise SystemExit(
+            "--cube cannot be combined with --scripted-test or --axis-check: both assert "
+            "on measured numbers taken in an empty work zone, and a 1 kg body the arm can "
+            "collide with would move them silently"
+        )
+    ARGS.cube = (ARGS.cube is None and not scripted) or bool(ARGS.cube)
+    if ARGS.cube:
+        # Constructed here so a bad size or placement is a clean CLI error, minutes
+        # before the URDF build and the import rather than after them.
+        _cube_config()
+
+
+def _cube_config() -> GraspCubeConfig:
+    """The grasp cube the flags describe, with its own validation surfaced as SystemExit.
+
+    ``GraspCubeConfig`` raises ``ValueError`` for a cube the jaws cannot close on or
+    a placement outside the half-annulus. Those are operator mistakes, not bugs, so
+    they read better as an argparse-style exit than as a traceback out of main().
+    """
+    try:
+        defaults = GraspCubeConfig()
+        return GraspCubeConfig(
+            size=defaults.size if ARGS.cube_size is None else ARGS.cube_size,
+            mass=ARGS.cube_kg,
+            radius=defaults.radius if ARGS.cube_radius is None else ARGS.cube_radius,
+            azimuth_deg=ARGS.cube_azimuth,
+        )
+    except ValueError as error:
+        raise SystemExit(f"--cube: {error}") from error
 
 
 def _home_targets(mount: Parol6MountConfig) -> tuple[float, float, float]:
@@ -497,13 +599,93 @@ def _debug_line(controller, mount: Parol6MountConfig) -> str:
     )
 
 
-def _run_gamepad_session(world, controller, mount, *, render: bool) -> None:
+class _LoadWatch:
+    """Per-second readout of where a lifted payload's weight is actually going.
+
+    Written for a specific measured confusion and it is worth recording why. Driven
+    live, this arm lifts 3 kg and gives up around 5 kg **at the same masses whether
+    it is extended or tucked in**, which is the one thing a shoulder-torque limit
+    cannot do -- ``joint2``'s gravity moment scales directly with reach, so anything
+    bound by it has to get worse as the arm extends. Something reach-independent is
+    binding instead, and the scripted sweeps could not tell which:
+
+    * the **wrist**, ``joint4``/``joint5`` at 1.60 N m against the shoulder's 8.00.
+      Measured saturated at every mass from 2 kg up while ``joint2`` sat idle. What
+      it carries is the payload's moment about the tool, set by the 0.181 m TCP
+      offset and the wrist's tilt -- neither of which changes with reach.
+    * the **jaws**, whose grip is friction against a clamp of roughly 31 N a side
+      (2000 N/m against the ~15 mm the cube leaves them short of closing), i.e.
+      order 4 kg. Also independent of where the arm is pointing.
+
+    Both produce "it drops the load" and look identical from outside. These are the
+    four numbers that separate them: which joints are actually at their ceiling, how
+    far the jaws are from closing, whether the payload is still rising, and the
+    radius the tool is really at when it happens.
+    """
+
+    def __init__(self, controller, mount: Parol6MountConfig, payload=None) -> None:
+        self.controller = controller
+        self.mount = mount
+        self.payload = payload
+        self.robot = controller.robot
+        # Read once. A ceiling that changed under us would be a different bug, and
+        # parol6_sim_check is where that belongs.
+        self.max_efforts = np.atleast_2d(_as_numpy(self.robot.get_dof_max_efforts()))[0]
+        self.dof_names = list(self.robot.dof_names)
+        self.last_payload_z: float | None = None
+
+    def line(self) -> str:
+        efforts = np.atleast_2d(_as_numpy(self.robot.get_dof_projected_joint_forces()))[0]
+        # Reported as a fraction of each joint's own ceiling, because the ceilings
+        # differ by 5x across the chain and a raw N m column hides that the 1.60 N m
+        # wrist is in trouble while the 8.00 N m shoulder is not.
+        loads = []
+        for name in ARM_JOINT_NAMES:
+            index = self.dof_names.index(name)
+            ceiling = float(self.max_efforts[index])
+            if ceiling <= 0.0:
+                continue
+            fraction = abs(float(efforts[index])) / ceiling
+            if fraction >= 0.90:
+                loads.append(f"{name}={fraction * 100:.0f}%")
+        measured = self.controller.last_measured_tool_world
+        radius = math.hypot(measured[0] - self.mount.mount_x, measured[1] - self.mount.mount_y)
+
+        jaws = "-"
+        if self.controller.jaw_dof_indices:
+            positions = np.atleast_2d(_as_numpy(self.robot.get_dof_positions()))[0]
+            held = [float(positions[i]) for i in self.controller.jaw_dof_indices]
+            # Distance from the CLOSED endpoint. The jaws are commanded to close
+            # fully, so anything they stop short of that on is the thing they are
+            # gripping -- and that gap times the drive stiffness is the clamp force
+            # holding it. Jaws at the endpoint with a payload present are jaws that
+            # closed on nothing.
+            short = [abs(self.controller.jaw_closed - value) for value in held]
+            jaws = f"{min(short) * 1000:.1f}..{max(short) * 1000:.1f}mm from closed"
+
+        payload_text = "-"
+        if self.payload is not None:
+            z = float(_as_numpy(self.payload.get_world_poses()[0])[0][2])
+            above = (z - self.mount.surface_z) * 1000.0
+            rising = "" if self.last_payload_z is None else f" {(z - self.last_payload_z) * 1000:+.1f}mm/s"
+            self.last_payload_z = z
+            payload_text = f"{above:+.0f}mm above table{rising}"
+
+        return (
+            f"[parol6_teleop] LOAD radius={radius:.3f} "
+            f"at_ceiling={','.join(loads) if loads else 'none'} "
+            f"jaws={jaws} payload={payload_text}"
+        )
+
+
+def _run_gamepad_session(world, controller, mount, *, render: bool, payload=None) -> None:
     """Live teleop loop. Play/Stop recovery is kept deliberately in sync with
     ``rebot_vr_teleop._run_isaaclab_gamepad_session``; change both or neither."""
     last_time = time.monotonic()
     physics_step = 0
     last_debug = 0.0
     timeline_playing = True
+    load_watch = _LoadWatch(controller, mount, payload) if ARGS.debug_input else None
     while simulation_app.is_running():
         if not world.is_playing():
             if timeline_playing:
@@ -539,6 +721,7 @@ def _run_gamepad_session(world, controller, mount, *, render: bool) -> None:
         if ARGS.debug_input and now - last_debug >= 1.0:
             last_debug = now
             print(_debug_line(controller, mount), flush=True)
+            print(load_watch.line(), flush=True)
 
 
 def _scripted_schedule(controller) -> list[tuple[str, int, np.ndarray]]:
@@ -1085,8 +1268,8 @@ def main() -> int:
     home_x, home_y, tool_floor = _home_targets(mount)
 
     overrides = {}
-    if ARGS.motor_torque is not None:
-        overrides["motor_holding_torque_nm"] = ARGS.motor_torque
+    if ARGS.motor_torque_scale is not None:
+        overrides["motor_torque_scale"] = ARGS.motor_torque_scale
     if ARGS.max_velocity is not None:
         overrides["max_velocity"] = ARGS.max_velocity
     config = Parol6UrdfConfig(**overrides)
@@ -1127,6 +1310,7 @@ def main() -> int:
     # tensor view created after PhysX initializes them is invalidated.
     build_floor(stage, FloorConfig())
     build_work_table(stage, WorkTableConfig())
+    cube_info = build_grasp_cube(stage, mount, _cube_config()) if ARGS.cube else None
     for _ in range(8):
         simulation_app.update()
     cell = build_parol6_cell(stage, usd_path, mount)
@@ -1237,6 +1421,37 @@ def main() -> int:
         flush=True,
     )
 
+    cube_prim = None
+    if cube_info is not None:
+        # Both read off PhysX, not off the authoring: a mass that never reached the
+        # engine and a collider it silently discarded are the two ways this cube can
+        # be wrong, and neither reports itself. See verify_grasp_cube().
+        cube_prim = RigidPrim(cube_info.prim_path, reset_xform_op_properties=False)
+        cube_mass = float(np.atleast_2d(_as_numpy(cube_prim.get_masses()))[0][0])
+        cube_position = _as_numpy(cube_prim.get_world_poses()[0])[0]
+        print(verify_grasp_cube(cube_info, cube_mass, cube_position), flush=True)
+        # The arithmetic the operator needs to actually pick it up, spelled out
+        # because two of its three terms are measured numbers that live in other
+        # files. The floor is applied to the FLANGE (parol6_gamepad.step()), and in a
+        # top-down pose the fingertip plane hangs the TCP offset below it -- so the
+        # 0.080 m top-down floor does not stand between these jaws and the surface.
+        cube_config = cube_info.config
+        floor_point_z = tool_floor - float(np.linalg.norm(home_tcp_offset))
+        binding = (
+            "the table itself"
+            if floor_point_z <= cube_config.grasp_height
+            else f"the tool floor -- lower it with --tool-floor {cube_config.grasp_height:.3f}"
+        )
+        print(
+            f"[parol6_teleop] to grasp it: drive the commanded point to "
+            f"{cube_config.grasp_height * 1000:.0f} mm above the surface at radius "
+            f"{cube_config.radius:.3f} m, azimuth {cube_config.azimuth_deg:+.1f} deg, then "
+            f"the gripper button. The {tool_floor:.3f} m floor is applied to the FLANGE, "
+            f"which top-down leaves the commanded point free down to "
+            f"{floor_point_z * 1000:+.0f} mm, so what stops the descent first is {binding}",
+            flush=True,
+        )
+
     # Where the Arctos reads its jaw endpoints back off the live articulation --
     # a never-before-driven prismatic pair being exactly the shape of the six cases
     # this project has found of authored physics never reaching PhysX -- there is
@@ -1277,7 +1492,7 @@ def main() -> int:
                 target=[mount.mount_x + 0.2, 0.0, mount.surface_z + 0.1],
                 camera_prim_path="/OmniverseKit_Persp",
             )
-        _run_gamepad_session(world, controller, mount, render=render)
+        _run_gamepad_session(world, controller, mount, render=render, payload=cube_prim)
     finally:
         controller.close()
     return 0

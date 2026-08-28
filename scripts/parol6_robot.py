@@ -30,14 +30,26 @@ rename rather than a rewrite.
 
 **3. ``effort="300"`` on all six joints** is a placeholder -- 300 N m out of a
 NEMA17 is off by two orders of magnitude. Replaced with a per-joint figure
-**derived** from the vendor's published reduction ratios (6.4 belt, 20 planetary,
-18.095 planetary x belt, 4 belt, 4 belt, 10 planetary). The *shape* of that -- a
-shoulder five times stronger than a wrist -- is published fact; the motor's holding
-torque and the drivetrain efficiency behind the scale are assumed, and named as
-such in ``Parol6UrdfConfig``. It makes a falsifiable prediction, which is the point:
-J2 at ~8 N m should hold about 1 kg near the base and give up further out, which is
-exactly the "1 kg near the base, 0.5 kg across the workspace" split the vendor
-publishes. ``parol6_sim_check.py`` measures whether it does.
+**derived from the BOM's own motors** through the published reduction ratios
+(6.4 belt, 20 planetary, 18.095 planetary x belt, 4 belt, 4 belt, 10 planetary).
+
+This derivation was wrong once already and the correction is worth recording. The
+first version multiplied the published ratios by **one** motor holding torque of
+0.50 N m, justified by a comment claiming the BOM called for "six 48 mm 2 A
+NEMA17s". It does not. It calls for **three different motors** -- ``17HS08-1004S``
+at 0.16 N m, ``17HS16-2004S1`` at 0.45 and ``17HS24-2104S`` at 0.65, in 20/40/60 mm
+bodies, quantities 1/3/2 -- and their torques are published. Collapsing them to one
+figure did not merely get the table's scale wrong, it got its **shape** wrong,
+while this project recorded the opposite ("the shape is published fact; only the
+scale is a guess"). The efficiency was flat 0.80 for the same reason, though the
+mechanism is published per joint and a belt is not a planetary.
+
+What remains assumed is named as such in ``Parol6UrdfConfig``: which motor sits on
+which joint (``ASSUMED_MOTOR_ASSIGNMENT`` -- quantities and mechanism nearly force
+it, but nobody publishes it), the two efficiency *values*, and
+``motor_torque_scale``. It still makes a falsifiable prediction, which is the
+point: J2 at ~10.4 N m against J6 at ~1.28 says the wrist gives out long before
+the shoulder, and ``parol6_sim_check.py`` and ``parol6_payload.py`` measure it.
 
 **4. The masses are about 1.7x too light** -- the opposite sign to the Arctos's
 3.9x-too-heavy. Upstream's links total **3.1697 kg** against a vendor figure of
@@ -186,6 +198,122 @@ REDUCTION_RATIOS: dict[str, float] = {
     "joint6": 10.0,
 }
 
+
+@dataclass(frozen=True)
+class StepperMotor:
+    """One BOM line item, transcribed from the vendor's datasheet drawing.
+
+    ``holding_torque_nm`` is the datasheet's HOLDING TORQUE row: the torque the
+    motor resists at standstill, both phases energised at rated current. It is a
+    **stall** figure and is not what the joint can deliver -- see
+    ``ASSUMED_USABLE_TORQUE_FRACTION``, which is the whole reason that distinction
+    is spelled out here.
+    """
+
+    model: str
+    holding_torque_nm: float
+    current_a: float
+    resistance_ohm: float
+    inductance_mh: float
+    rotor_inertia_g_cm2: float
+    body_length_mm: float
+    mass_kg: float
+
+
+# PUBLISHED, from the hardware repository's BOM (Motors table):
+# github.com/Source-Robotics/PAROL6-Desktop-robot-arm/blob/main/BOM/BOM.md
+# Three variants, quantities 1 / 3 / 2, all NEMA 17 frames at different lengths.
+# Holding torque and current are the vendor's catalogue figures, cross-checked
+# against independent resellers.
+#
+# **This replaces a single invented 0.50 N m applied to all six joints.** The
+# comment that justified it claimed "six 48 mm 2 A NEMA17s ... typically 0.5-0.6
+# N m holding"; the BOM calls for 20/40/60 mm bodies at 1.0/2.0/2.1 A and three
+# different torques. Using one figure for six joints did not merely get the scale
+# wrong, it got the effort table's *shape* wrong -- which is the opposite of what
+# this project recorded about it.
+# Transcribed from the three StepperOnline datasheets, which is the correction that
+# matters: the BOM's catalogue line calls the small motor "16Ncm" and its datasheet
+# says **0.13 N m**. The catalogue was wrong, and this is why a datasheet beats a
+# parts list. The other two match the BOM at 0.45 and 0.65.
+#
+# ``mass_kg`` for 17HS16-2004S1 is the only field NOT from a datasheet -- its WEIGHT
+# row is blank -- so it stays the reseller figure and is flagged here rather than
+# silently blended in with the rest.
+MOTORS: dict[str, StepperMotor] = {
+    "17HS08-1004S": StepperMotor("17HS08-1004S", 0.13, 1.00, 3.50, 4.50, 15.0, 20.0, 0.150),
+    "17HS16-2004S1": StepperMotor("17HS16-2004S1", 0.45, 2.00, 1.30, 2.60, 54.0, 40.0, 0.350),
+    "17HS24-2104S": StepperMotor("17HS24-2104S", 0.65, 2.10, 1.60, 3.00, 82.0, 60.0, 0.500),
+}
+
+# **ASSUMED, and the single most important number in this file.**
+#
+# The datasheets publish HOLDING torque and nothing else -- there is no torque-speed
+# curve on any of the three, so the figure this project actually wants cannot be
+# read off them. Holding torque is what the motor resists at standstill at rated
+# current, i.e. the point at which it is about to lose synchronism. A positioning
+# drive cannot be operated there: any load that reaches it skips steps and loses
+# position, which on an open-loop stepper arm means the pose is simply wrong from
+# then on.
+#
+# Conventional practice is to size a stepper axis at about half its holding torque
+# and this is that convention, not a measurement. It is named, defaulted and
+# overridable precisely because it is the weakest link in the derivation.
+#
+# **What happens at 1.0 is why this exists.** Feeding raw holding torque in gives
+# joint2 a 10.4 N m ceiling and a computed payload of 8.5 kg near the base against
+# a vendor claim of 1 kg -- an answer nobody should believe, produced from entirely
+# correct published inputs by using the wrong *quantity*. Recorded because the
+# mistake was made here first.
+ASSUMED_USABLE_TORQUE_FRACTION = 0.5
+
+# **ASSUMED, and the only unpublished input in the effort derivation.** The BOM
+# gives quantities but never says which motor goes on which joint; the docs do not
+# either, and the 101-page assembly manual contains no motor text at all -- its
+# parts are called out visually.
+#
+# What pins it is the quantities against the published mechanism. The BOM's
+# gearbox rows are 2x EG17-G20 (20:1) and 1x EG17-G10 (10:1), and the docs put the
+# two 20:1 boxes on J2/J3 and the 10:1 on J6. So:
+#
+#   * the two 0.65 N m motors go on J2/J3, the only two 20:1 planetaries and the
+#     two axes carrying the whole arm's moment;
+#   * the single 0.16 N m motor goes on J6 -- the lightest axis, and the one whose
+#     10:1 reduction most makes up for a small motor;
+#   * the three 0.45 N m fill J1/J4/J5, which are belt-driven at 6.4 and 4:1.
+#
+# Correcting this is one edit here and everything downstream re-derives.
+ASSUMED_MOTOR_ASSIGNMENT: dict[str, str] = {
+    "joint1": "17HS16-2004S1",
+    "joint2": "17HS24-2104S",
+    "joint3": "17HS24-2104S",
+    "joint4": "17HS16-2004S1",
+    "joint5": "17HS16-2004S1",
+    "joint6": "17HS08-1004S",
+}
+
+# The *split* is PUBLISHED -- the vendor's specification page names the mechanism
+# on every joint, and the BOM's gearbox quantities corroborate it. The *values*
+# are ASSUMED: a toothed belt is taken at 0.95 and a planetary stage at 0.80, and
+# J3 runs a planetary through a belt so it carries both in series. Replacing one
+# flat 0.80 with this changes the table's shape using published structure.
+BELT_EFFICIENCY = 0.95
+# PUBLISHED: the EG17 series datasheet gives 94% efficiency (and a 12 N m maximum
+# permissible output torque -- joint2's usable 6.1 N m is well under it, though its
+# STALL figure of 12.2 N m is not, so the gearbox and the motor run out at the same
+# place and neither has headroom over the other). This replaces
+# an assumed 0.80 -- the only reason 0.80 was ever here is that the vendor page was
+# unreachable at the time.
+PLANETARY_EFFICIENCY = 0.94
+DRIVETRAIN_EFFICIENCY: dict[str, float] = {
+    "joint1": BELT_EFFICIENCY,
+    "joint2": PLANETARY_EFFICIENCY,
+    "joint3": PLANETARY_EFFICIENCY * BELT_EFFICIENCY,
+    "joint4": BELT_EFFICIENCY,
+    "joint5": BELT_EFFICIENCY,
+    "joint6": PLANETARY_EFFICIENCY,
+}
+
 # PUBLISHED: upstream authors velocity="3" on every joint, and the vendor's
 # max-speed video corroborates it (J2/J3 ~25 RPM = 2.6 rad/s, J4/J5 ~50 RPM =
 # 5.2 rad/s). Three times the Arctos's invented 1.0, and not our number.
@@ -214,14 +342,26 @@ class Parol6UrdfConfig:
         default_factory=lambda: dict(UPSTREAM_JOINT_LIMITS_RAD)
     )
     reduction_ratios: dict[str, float] = field(default_factory=lambda: dict(REDUCTION_RATIOS))
-    # ASSUMED, both of them, and the only assumed numbers in the effort derivation.
-    # The BOM calls for six 48 mm 2 A NEMA17s across three torque variants; that
-    # frame at that current is typically 0.5-0.6 N m holding, so 0.50 is the
-    # conservative end. Efficiency covers a two-stage planetary (~0.8) or a belt
-    # (~0.95); 0.80 is again the conservative end. The per-joint *ratio* between
-    # the six efforts is published fact -- only this overall scale is a guess.
-    motor_holding_torque_nm: float = 0.50
-    drivetrain_efficiency: float = 0.80
+    # Which BOM motor sits on which joint. PUBLISHED torques, ASSUMED assignment --
+    # see ASSUMED_MOTOR_ASSIGNMENT for what forces it and what would correct it.
+    motor_assignment: dict[str, str] = field(
+        default_factory=lambda: dict(ASSUMED_MOTOR_ASSIGNMENT)
+    )
+    # Per joint, not one flat number: the mechanism is published per joint and a
+    # belt and a planetary stage are not the same. See DRIVETRAIN_EFFICIENCY.
+    drivetrain_efficiency: dict[str, float] = field(
+        default_factory=lambda: dict(DRIVETRAIN_EFFICIENCY)
+    )
+    # ASSUMED, and now the only free scalar in the effort derivation. The motor
+    # torques themselves are published, so this is a knob for probing what the
+    # whole published table would have to be scaled by to explain an observation
+    # -- which is exactly what parol6_payload.py reports. It must never be tuned
+    # to make the model agree with the vendor's payload claim; that would convert
+    # this branch's one independent check into a tautology.
+    motor_torque_scale: float = 1.0
+    # Holding torque -> usable continuous torque. See ASSUMED_USABLE_TORQUE_FRACTION;
+    # 1.0 gives the stall ceiling and a payload figure that is not credible.
+    usable_torque_fraction: float = ASSUMED_USABLE_TORQUE_FRACTION
     max_velocity: float = UPSTREAM_MAX_VELOCITY
     # The SSG-48 is fitted by default. `target_total_mass_kg` remains the **arm's**
     # 5.5 kg: the mass rescale runs before the graft, so the gripper's own published
@@ -238,6 +378,8 @@ class Parol6UrdfConfig:
         for label, table in (
             ("joint_limits_rad", self.joint_limits_rad),
             ("reduction_ratios", self.reduction_ratios),
+            ("motor_assignment", self.motor_assignment),
+            ("drivetrain_efficiency", self.drivetrain_efficiency),
         ):
             missing = [name for name in ARM_JOINT_NAMES if name not in table]
             if missing:
@@ -255,13 +397,26 @@ class Parol6UrdfConfig:
         for name, ratio in self.reduction_ratios.items():
             if ratio <= 0.0:
                 raise ValueError(f"{name} reduction ratio must be positive, got {ratio}")
-        if self.motor_holding_torque_nm <= 0.0:
+        for name, model in self.motor_assignment.items():
+            if model not in MOTORS:
+                raise ValueError(
+                    f"{name} is assigned motor {model!r}, which is not in the BOM. "
+                    f"Known models: {sorted(MOTORS)}"
+                )
+        for name, efficiency in self.drivetrain_efficiency.items():
+            if not 0.0 < efficiency <= 1.0:
+                raise ValueError(
+                    f"{name} drivetrain_efficiency must be in (0, 1], got {efficiency}"
+                )
+        if self.motor_torque_scale <= 0.0:
             raise ValueError(
-                f"motor_holding_torque_nm must be positive, got {self.motor_holding_torque_nm}"
+                f"motor_torque_scale must be positive, got {self.motor_torque_scale}"
             )
-        if not 0.0 < self.drivetrain_efficiency <= 1.0:
+        if not 0.0 < self.usable_torque_fraction <= 1.0:
             raise ValueError(
-                f"drivetrain_efficiency must be in (0, 1], got {self.drivetrain_efficiency}"
+                f"usable_torque_fraction must be in (0, 1], got "
+                f"{self.usable_torque_fraction}. 1.0 is the motor's stall torque and "
+                "is already optimistic; above it is not a stepper"
             )
         if self.max_velocity <= 0.0:
             raise ValueError(f"max_velocity must be positive, got {self.max_velocity}")
@@ -300,12 +455,34 @@ class Parol6UrdfConfig:
     def limit_rad(self, joint_name: str) -> tuple[float, float]:
         return self.joint_limits_rad[joint_name]
 
+    def motor(self, joint_name: str) -> StepperMotor:
+        """The BOM motor driving this joint."""
+        return MOTORS[self.motor_assignment[joint_name]]
+
     def effort_nm(self, joint_name: str) -> float:
-        """Joint torque derived from the published reduction, not guessed flat."""
+        """Joint torque from THIS joint's published motor through its own drivetrain.
+
+        Upstream authors a flat ``effort="300"`` on all six joints. This project's
+        first repair replaced that with the published reduction ratios times a
+        single invented motor torque, which fixed the ratios between the joints but
+        still assumed one motor. The BOM calls for three different motors, so the
+        torque is now per joint on both counts -- motor and drivetrain -- and the
+        only thing left of the old assumption is ``motor_torque_scale``.
+        """
+        return self.stall_torque_nm(joint_name) * self.usable_torque_fraction
+
+    def stall_torque_nm(self, joint_name: str) -> float:
+        """The joint torque at the motor's HOLDING torque -- an upper bound, not an effort.
+
+        Reported separately because it is the only part of the chain that is fully
+        published, and because the difference between it and ``effort_nm`` is exactly
+        the assumption a reader should be suspicious of.
+        """
         return (
-            self.reduction_ratios[joint_name]
-            * self.motor_holding_torque_nm
-            * self.drivetrain_efficiency
+            self.motor(joint_name).holding_torque_nm
+            * self.reduction_ratios[joint_name]
+            * self.drivetrain_efficiency[joint_name]
+            * self.motor_torque_scale
         )
 
 
@@ -619,6 +796,24 @@ def build_parol6_urdf(config: Parol6UrdfConfig | None = None) -> Path:
     return target
 
 
+def _author_gripper_sdf(usd_file_path: str, urdf_path: Path) -> None:
+    """Switch the SSG-48's colliders to a signed distance field, and say so.
+
+    Split out because it runs on both the fresh import and the cached one. See
+    ``parol6_gripper.author_sdf_collision()`` for why a convex hull is the wrong
+    approximation for a jaw, and why the edit has to go into the instance payload
+    rather than onto the composed stage.
+    """
+    from parol6_gripper import SDF_RESOLUTION, author_sdf_collision
+
+    paths = author_sdf_collision(usd_file_path, urdf_path)
+    print(
+        f"[parol6] gripper collision on SDF at resolution {SDF_RESOLUTION}: "
+        f"{len(paths)} mesh(es) -- {', '.join(Path(p).name for p in paths)}",
+        flush=True,
+    )
+
+
 def build_parol6_usd(
     config: Parol6UrdfConfig | None = None,
     *,
@@ -647,6 +842,10 @@ def build_parol6_usd(
     cached = usd_dir / stem / f"{stem}.usda"
     if cached.is_file() and cached.stat().st_mtime >= urdf_path.stat().st_mtime:
         print(f"[parol6] reusing cached derived USD: {cached}", flush=True)
+        # Re-applied on the cached asset too. It is idempotent and costs a layer
+        # open, and without it a cache written before the gripper went onto SDF
+        # would keep serving convex-hull jaws with nothing saying so.
+        _author_gripper_sdf(str(cached), urdf_path)
         return str(cached)
     if usd_dir.exists():
         shutil.rmtree(usd_dir)
@@ -664,6 +863,7 @@ def build_parol6_usd(
     print(f"[parol6] derived USD imported: {usd_file_path}", flush=True)
     meshes = author_face_normals(usd_file_path)
     print(f"[parol6] shading normals authored on {meshes} mesh(es)", flush=True)
+    _author_gripper_sdf(usd_file_path, urdf_path)
     return usd_file_path
 
 
@@ -674,10 +874,18 @@ if __name__ == "__main__":
     print(f"[parol6] links:  {[link.get('name') for link in parsed.findall('link')]}")
     print(f"[parol6] joints: {[j.get('name') for j in parsed.findall('joint')]}")
     print(f"[parol6] mass:   {measured_total_mass(parsed):.4f} kg")
-    print("[parol6] effort, derived from the published reductions:")
+    print("[parol6] effort, from the BOM's motors through the published reductions:")
+    print(f"           {'joint':<8}{'motor':<15}{'hold':>7}{'ratio':>11}{'eff':>7}{'effort':>10}")
     for joint_name in ARM_JOINT_NAMES:
+        motor = parol6_config.motor(joint_name)
         print(
-            f"           {joint_name}  {parol6_config.reduction_ratios[joint_name]:>10.4f}:1"
-            f"  ->  {parol6_config.effort_nm(joint_name):6.2f} N m"
+            f"           {joint_name:<8}{motor.model:<15}"
+            f"{motor.holding_torque_nm:>6.2f}N{parol6_config.reduction_ratios[joint_name]:>10.4f}:1"
+            f"{parol6_config.drivetrain_efficiency[joint_name]:>7.2f}"
+            f"{parol6_config.effort_nm(joint_name):>8.2f} N m"
         )
+    print(
+        "           motor torques are PUBLISHED (BOM); the joint->motor assignment "
+        "is inferred -- see ASSUMED_MOTOR_ASSIGNMENT"
+    )
     print(f"[parol6] upstream checkout: {ASSET_CHECKOUT}")
