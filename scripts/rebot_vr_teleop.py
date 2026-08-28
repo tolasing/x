@@ -3339,7 +3339,7 @@ def main() -> None:
                 # imported from, so the rail and the 180 degree inversion are
                 # already baked into it -- no separate frame correction needed.
                 urdf_path=str(
-                    build_gantry_urdf(GantryUrdfConfig(travel=ARGS.rail_travel))
+                    build_bench_urdf(BenchUrdfConfig(travel=ARGS.rail_travel))
                     if rail is not None
                     else ensure_source_urdf()
                 ),

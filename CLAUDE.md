@@ -374,12 +374,19 @@ its authored length, and nothing trips `FALL_Z`.
 - `mantra scanner/` — the SolidWorks CAD source for the Mefron scanner assembly
   and its PCB connectors. Reference material, not loaded by anything yet.
 - `scripts/arctos_asset.py`, `scripts/arctos_robot.py`, `scripts/arctos_probe.py`,
-  `scripts/arctos_scene.py`, `scripts/arctos_sim_check.py` — the Arctos work cell
+  `scripts/arctos_scene.py`, `scripts/arctos_sim_check.py`,
+  `scripts/arctos_teleop_math.py`, `scripts/arctos_gamepad.py`,
+  `scripts/arctos_teleop.py` — the Arctos work cell
   (branch `arctos` only): fetch the pinned upstream description, repair its URDF,
   measure the kinematics with Pinocchio, build the arm a bench to stand on, and
-  verify in Isaac Sim that it reaches into it. No rail and no cable. Independent of
-  the B601 stack in both directions — nothing above imports them. Covered by
-  `tests/test_arctos_robot.py` and `tests/test_arctos_scene.py`.
+  verify in Isaac Sim that it reaches into it, then drive its end effector from a
+  gamepad. No rail and no cable. Independent of the B601 stack in both directions —
+  nothing above imports them. The control law is split across three files on
+  purpose: `arctos_teleop.py` builds a `SimulationApp` at import scope and is
+  unimportable by pytest, so the controller lives in `arctos_gamepad.py` and its
+  math in `arctos_teleop_math.py`, both with Isaac imports function-local. Covered
+  by `tests/test_arctos_robot.py`, `tests/test_arctos_scene.py`,
+  `tests/test_arctos_teleop_math.py` and `tests/test_arctos_gamepad.py`.
 
 ## Conventions
 
@@ -829,6 +836,164 @@ degrees between faces.
 The geometry payload grows 6 MB to 19 MB, which is fine for a gitignored build
 artifact. Physics is untouched: points and face indices are not modified, and the
 work-cell check reports the same 3.0 mm worst reach error either way.
+
+### Teleoperation: the stick heading has a sign, and it is not guessable
+
+The arm is driven from a gamepad by `scripts/arctos_teleop.py`, over the same
+control law as the B601's `--gamepad` -- accumulate an absolute Cartesian target
+from stick velocity, leash it against the measured tool, solve with
+`PinocchioArmIK` every tick, re-base onto the deliverable pose when the solve
+fails, latch the joint target once when the sticks are released. All of that
+ports unchanged. Four things do not.
+
+**The chain is square.** `joint1..joint6` against a 6-DOF task, with no rail and
+therefore no null space — the exact thing this file warns about for the B601
+("solving only `joint1..joint6` would make the task square"). Every B601 `min_sv`
+figure was taken *with* the rail's redundancy and none of them transfers.
+
+Measured, and this is the part that does not behave like the B601: conditioning
+dips **below `SINGULARITY_FLOOR` (2e-3) during perfectly ordinary driving**. A
+pitch-while-translating push reaches `min_sv` **1.7e-03** — while still tracking
+0.87 of commanded at `ik_err` 1.8e-03, and recovering immediately afterwards. Jam
+the stick past the reach envelope and it reaches **4.8e-06**.
+
+So `min_sv` is **reported and never acted on**, and the scripted test does not
+gate on it. Gating would fail a healthy arm: `SINGULARITY_FLOOR` is
+`bench_reach`'s threshold for certifying a *static* grasp cell, and a transient
+while slewing is a different claim. `SINGULARITY_FLOOR`'s stick fade is likewise
+not ported — on a square arm, fading authority near a singularity makes it feel
+dead exactly where the operator needs authority to steer out.
+
+That pitch-while-translating case is worth dwelling on, because it is the same
+command that wedged Isaac Lab's `DifferentialIKController` on the B601 at `min_sv`
+1.5e-05 with the arm never recovering. Here it dips and comes back, which is
+`PinocchioArmIK`'s backtracking line search doing the thing a single unconditional
+damped step cannot. On an arm with no null space to absorb a bad step, that
+difference is worth more, not less — which is why `DifferentialIKController` is
+dropped from this path entirely rather than kept behind a flag.
+
+What *is* asserted is **recovery**, the property the target re-base exists for:
+after the over-drive left the arm at `min_sv` 4.8e-06, a sustained push still moved
+it **189 mm, 0.84 of commanded**, with conditioning back to 1.07e-01. The B601's
+measured failure without that re-base was the arm "simply ceasing to respond",
+with the target parked against the leash cap and no way back. The assertion is on
+*responsiveness*, not direction: the over-drive can throw a square arm right across
+its workspace (measured: a +X over-drive ending 0.23 m in −X), and from wherever it
+lands "back along the stick" need not point home.
+
+The debug line also reports `sat`, the count of chain joints against a limit. On a
+square arm that is a **lost DOF**, not slack taken up elsewhere, and it reads to
+the operator exactly like a singularity while being a different fault.
+
+**The `tool-yaw` heading must be built from the measured gripper axes, and one
+branch must be negated.** The B601 picks whichever of the tool's raw X/Y *columns*
+keeps more of itself horizontal, because its reach axis is tool −X and its pitch
+axis is tool Y. Those indices mean nothing here. The Arctos equivalent is
+`approach` (fingers, ≈ −Y) and `normal` (≈ +X): `topdown_rotation` sends `approach`
+vertical leaving `normal` horizontal, `level_rotation` does the reverse, and they
+are orthogonal so the heading is always defined.
+
+But the two candidates point in **opposite directions**. Evaluated:
+
+| yaw | top-down `R@normal` | level `R@approach` |
+|---|---|---|
+| 0° | `(0, −1, 0)` | `(0, +1, 0)` |
+| +90° | `(+1, 0, 0)` | `(−1, 0, 0)` |
+
+So `tool_yaw_heading()` negates the `normal` branch. Without it the operator's
+"forward" flips 180° the instant they pitch the wrist between the two grasps --
+the same class of silent mapping break as the B601's measured `1.000 → 0.866 →
+0.500 → 0.000` heading collapse, and equally invisible until someone drives it.
+`tests/test_arctos_teleop_math.py` sweeps the handover and asserts continuity.
+
+A consequence: with the sign fixed the top-down heading at yaw *y* is
+`(−sin y, cos y, 0)`, so `--home-yaw` **defaults to −90°**, where stick-forward is
+world +X. The homing solve pins that yaw rather than fanning it, because a fan
+returns whichever solution is best conditioned and would leave the initial stick
+mapping arbitrary.
+
+**The floor on commanded tool height is orientation-aware, and it is partial.**
+`GRIPPER_BENCH_CLEARANCE_TOPDOWN_M` (0.080) is not enough on its own: the level
+clearance is *lower* (0.070) but the binding constraint in a level pose is the
+arm's own elbow going through the table, which is only known to clear at 0.200 m.
+So the floor interpolates from 0.080 to 0.200 on how well the approach axis aligns
+with world down. It bounds the **tool frame** -- that is the frame the 0.080 was
+measured on -- and not the fingers and not the elbow, so it is a measured-backed
+mitigation, not a proof of no collision. `--flat-floor` disables the
+interpolation for A/B.
+
+**The sticks drive the finger midpoint, not the tool frame.** `--tool-point`
+defaults to `fingers`: 0.0407 m out along `approach`, which `gripper_frame()`
+already measured. This is the B601's "the jaws are not at the tool frame" lesson
+applied before it could cost anything -- there, aiming `gripper_link` at a
+connector put the jaws 42 mm past it and closed them on air. `--tool-point frame`
+restores the B601's semantics exactly (the offset becomes the zero vector).
+
+The jaws are actuated here for the first time on this branch, as a binary toggle
+(`Se3Gamepad`'s gripper channel is a toggle, not an analog trigger).
+`vr_teleop_math.gripper_from_trigger()` is deliberately **not** reused: its 0.07 m
+open position is a B601 finger position on a joint whose upper limit is 0.0715 m,
+**4.7× this jaw's entire 0.015 m travel**, and PhysX would clamp it silently while
+the symptom read as "the gripper never opens". Both jaw endpoints are read back off
+the live articulation at startup -- a never-before-driven prismatic pair is exactly
+the shape of the five cases this project has found of authored physics never
+reaching PhysX.
+
+### What the teleop measured
+
+`--scripted-test` replays a fixed stick schedule with no pad and no display, and
+unlike the B601's equivalent it **asserts and exits non-zero**, so it is usable as
+a canonical check. It also needs no Isaac Lab at all: dropping
+`DifferentialIKController` (measured worse on the B601, and this arm has no null
+space to absorb a single unconditional damped step) leaves `Se3Gamepad` as the
+only Isaac Lab import, and the stub replaces it. So it runs on plain `x-base`.
+
+| quantity | measured |
+|---|---|
+| home pose | tool 0.9 mm, joint 0.0034 rad, solver FK 0.01 mm, `min_sv` 0.129 |
+| +X tracked fraction at 0.15 m/s | **0.94** |
+| idle droop after the sticks are released | 0.9–4.0 mm, of which **0.00 mm** in the settled second half |
+| worst `min_sv`, ordinary driving | 1.7e-03 (in `pitch+move`) |
+| worst `min_sv`, deliberate over-drive | 4.8e-06 — and recovered from |
+| responsiveness after the over-drive | **189 mm, 0.84 of commanded** |
+| solver-frame residual against the PhysX tool pose | **0.0 mm**, every phase |
+| rotation lead under sustained rotation | **0.1200**, exactly the cap |
+| lead after releasing the sticks | **0.0000 m** |
+| jaws | both endpoints within 0.1 mm |
+
+The frame A/B reads straight off `frame_pushB`, which pushes +X after a 90° yaw:
+under `tool-yaw` the displacement has rotated onto +Y (`[-0.008, 0.106, 0.000]`)
+because the push follows the tool's new heading, while under `base` it stays on X
+(`[0.031, -0.000, -0.007]`). That is the whole difference between the two,
+measured. Under `tool` neither the +X direction nor the floor is asserted at all —
+the sticks command the end-effector's own body frame there, so stick-forward is not
+world +X and the −Z stick does not drive downward.
+
+Two of the table's rows need reading carefully:Two of the table's rows need reading carefully:
+
+- **The 1.0 rad/s velocity limit is not binding at the shipped sensitivity.** That
+  limit is the trap that "faked three different bugs" and the reason `--reach-steps`
+  is 1500, so it was the main risk to the stick feel. At 0.15 m/s the arm tracks
+  0.95 of commanded, so `--max-velocity` exists but is not needed. It is still an
+  *assumed* number, and raising it re-derives the URDF and the cached import.
+- **The idle droop is the drive, not the latch.** Latching the joint target at the
+  measured pose leaves the drive with ~zero error, so the arm takes up load and
+  settles a millimetre or two low -- consistent with the 0.0019 rad of sag
+  `arctos_sim_check` already measures holding the home pose at stiffness 2000. The
+  property the latch actually guarantees is that it *settles* rather than sliding,
+  which is what the B601's measured 0.198 m of droop did not, so the check measures
+  the second half of each idle phase rather than the whole of it.
+
+**The scripted test steps at a fixed physics dt, and that is not a detail.** Its
+schedule is counted in *ticks*, but headless with no rendering the loop runs far
+faster than real time, so the live loop's `dt = min(physics_dt, wall_clock)` clamp
+hands each tick ~2 ms instead of a frame's 16.7 ms. Motion per phase then varies
+with machine load — measured `dt_mean` ranged 0.0021 to 0.0070 across runs, a 3×
+spread, which moved every reported number and made the conditioning checks flake
+in both directions. Stepping at `physics_dt` makes the run bit-for-bit
+reproducible, and it is also the *realistic* value: in a live session rendering
+takes longer than 16.7 ms, so the clamp saturates every frame anyway. The clamp is
+still computed and asserted each tick; it just no longer perturbs the motion.
 
 ### What is still assumed
 

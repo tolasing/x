@@ -111,17 +111,19 @@ simulation_app = SimulationApp(
     experience="/isaac-sim/apps/isaacsim.exp.full.kit",
 )
 
-import math  # noqa: E402
 import xml.etree.ElementTree as ElementTree  # noqa: E402
 
 import numpy as np  # noqa: E402
-import pinocchio as pin  # noqa: E402
 
-from arctos_probe import gripper_frame, level_rotation, topdown_rotation  # noqa: E402
+from arctos_probe import (  # noqa: E402
+    best_conditioned_grasp,
+    gripper_frame,
+    level_rotation,
+    topdown_rotation,
+)
 
 from arctos_robot import (  # noqa: E402
     ARM_JOINT_NAMES,
-    BASE_LINK_NAME,
     TOOL_LINK_NAME,
     JAW_JOINT_NAMES,
     ArctosUrdfConfig,
@@ -136,6 +138,8 @@ from arctos_scene import (  # noqa: E402
     WORK_ZONE_Y,
     ArctosMountConfig,
     build_arctos_cell,
+    find_articulation_root,
+    find_base_link,
 )
 
 ROBOT_ROOT = ARCTOS_ROOT
@@ -144,41 +148,6 @@ EXPECTED_DOFS = (*ARM_JOINT_NAMES, *JAW_JOINT_NAMES)
 
 def _as_numpy(value) -> np.ndarray:
     return np.asarray(value.numpy() if hasattr(value, "numpy") else value, dtype=np.float64)
-
-
-def find_articulation_root(stage) -> str:
-    """Locate the prim actually carrying ``PhysicsArticulationRootAPI``.
-
-    Not ``base_link``. The URDF importer applies the articulation root to the
-    intermediate ``Geometry`` scope that holds the link hierarchy, not to the root
-    link -- so ``Articulation("<root>/Geometry/base_link")`` resolves to nothing
-    and fails deep inside pxr with ``Path.IsValidPathString(NoneType)``, which
-    names neither the prim nor the problem. Searching for the API rather than
-    guessing a path is both the fix and the thing that survives the next importer
-    layout change.
-    """
-    from pxr import UsdPhysics
-
-    roots = [
-        str(prim.GetPath())
-        for prim in stage.Traverse()
-        if str(prim.GetPath()).startswith(ROBOT_ROOT)
-        and prim.HasAPI(UsdPhysics.ArticulationRootAPI)
-    ]
-    if not roots:
-        raise RuntimeError(f"No prim under {ROBOT_ROOT} carries PhysicsArticulationRootAPI")
-    if len(roots) > 1:
-        raise RuntimeError(f"More than one articulation root under {ROBOT_ROOT}: {roots}")
-    return roots[0]
-
-
-def find_base_link(stage) -> str:
-    """Locate the root link prim, by name rather than by path."""
-    for prim in stage.Traverse():
-        path = str(prim.GetPath())
-        if path.startswith(ROBOT_ROOT) and prim.GetName() == BASE_LINK_NAME:
-            return path
-    raise RuntimeError(f"No {BASE_LINK_NAME!r} prim composed under {ROBOT_ROOT}")
 
 
 def authored_limits(urdf_path: Path) -> dict[str, tuple[float, float]]:
@@ -192,30 +161,6 @@ def authored_limits(urdf_path: Path) -> dict[str, tuple[float, float]]:
                 float(limit.get("upper")),
             )
     return limits
-
-
-def _solve_grasp(solver, gripper, rotation_fn, local, *, restarts: int = 12, seed: int = 5):
-    """Best-conditioned IK solution for a grasp at ``local``, over a yaw fan.
-
-    Yaw is free -- a workpiece can sit any way round and the jaws only close
-    across it -- and the best-conditioned solution is kept rather than the first,
-    for the reason CLAUDE.md records against the kitchen sweep.
-    """
-    rng = np.random.default_rng(seed)
-    low, high = solver.controlled_limits
-    best_q, best_sv = None, -1.0
-    for yaw in (0.0, math.pi / 4, math.pi / 2, 3 * math.pi / 4):
-        target = pin.SE3(rotation_fn(yaw, gripper), local)
-        for attempt in range(restarts):
-            seed_q = np.zeros_like(low) if attempt == 0 else rng.uniform(low, high)
-            q = solver.solve(target, seed_q)
-            if solver.last_success:
-                sv = solver.min_singular_value(q)
-                if sv > best_sv:
-                    best_sv, best_q = sv, q
-        if best_sv >= 0.10:
-            break
-    return best_q, best_sv
 
 
 def _clearance_sweep(world, robot, tool, solver, gripper, mount, dof_names, render) -> None:
@@ -234,7 +179,9 @@ def _clearance_sweep(world, robot, tool, solver, gripper, mount, dof_names, rend
         print(f"{'commanded':>12}  {'measured':>10}  {'stall':>10}  {'min_sv':>8}")
         for above in (0.14, 0.12, 0.10, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.02):
             world_target = np.array([probe_x, probe_y, mount.surface_z + above])
-            best_q, best_sv = _solve_grasp(solver, gripper, rotation_fn, world_target - base)
+            best_q, best_sv = best_conditioned_grasp(
+                solver, gripper, rotation_fn, world_target - base
+            )
             if best_q is None:
                 print(f"{above:>12.3f}  {'no IK solution':>10}")
                 continue
@@ -483,22 +430,10 @@ def main() -> int:
         for world_x, world_y in targets:
             world_target = np.array([world_x, world_y, grasp_z], dtype=np.float64)
             local = world_target - base
-            best_q = None
-            best_sv = -1.0
-            rng = np.random.default_rng(3)
-            low, high = solver.controlled_limits
-            for yaw in (0.0, math.pi / 4, math.pi / 2, 3 * math.pi / 4):
-                rotation_fn = level_rotation if ARGS.approach == "level" else topdown_rotation
-                target_pose = pin.SE3(rotation_fn(yaw, gripper), local)
-                for attempt in range(10):
-                    seed = np.zeros_like(low) if attempt == 0 else rng.uniform(low, high)
-                    q = solver.solve(target_pose, seed)
-                    if solver.last_success:
-                        sv = solver.min_singular_value(q)
-                        if sv > best_sv:
-                            best_sv, best_q = sv, q
-                if best_sv >= 0.10:
-                    break
+            rotation_fn = level_rotation if ARGS.approach == "level" else topdown_rotation
+            best_q, best_sv = best_conditioned_grasp(
+                solver, gripper, rotation_fn, local, restarts=10, seed=3
+            )
             if best_q is None:
                 failures.append(
                     f"FAIL: arctos reach -- no IK solution for work-zone point "

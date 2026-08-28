@@ -165,7 +165,8 @@ cd /workspace/x
 /isaac-sim/python.sh scripts/arctos_probe.py --footprint    # work-surface coverage by mount
 /isaac-sim/python.sh scripts/arctos_sim_check.py --headless --no-render           # bare robot
 /isaac-sim/python.sh scripts/arctos_sim_check.py --scene --headless --no-render   # full cell
-/isaac-sim/python.sh -m pytest -q tests/test_arctos_robot.py tests/test_arctos_scene.py
+/isaac-sim/python.sh -m pytest -q tests/test_arctos_robot.py tests/test_arctos_scene.py \
+    tests/test_arctos_teleop_math.py tests/test_arctos_gamepad.py
 ```
 
 `arctos_probe.py` takes ~2 min at its default 400k samples; `--samples 20000`
@@ -212,6 +213,70 @@ Re-measure the gripper's bench clearance (the numbers behind
    as a failed solve, and it faked a torque bug and a frame bug before it was
    found. `--reach-steps` defaults to 1500. Report FK error, joint error and tool
    error separately — any one alone points at the wrong culprit.
+
+### Arctos gamepad teleoperation
+
+Cartesian end-effector teleop of the arm in its work cell. Same control law as the
+B601's `--gamepad` — an absolute target accumulated from stick velocity, leashed,
+and solved by `PinocchioArmIK` every tick — over a **square 6-DOF chain** with no
+rail and no null space.
+
+```bash
+cd /workspace/x
+# live: needs a display and a pad, and the x-isaaclab profile for Se3Gamepad
+/isaac-sim/python.sh scripts/arctos_teleop.py --debug-input
+
+# headless diagnostic: no pad, no display, and no Isaac Lab -- plain x-base works
+/isaac-sim/python.sh scripts/arctos_teleop.py --scripted-test --headless --no-render
+```
+
+Only the live path needs `x-isaaclab`. `--scripted-test` swaps a stub in for
+`Se3Gamepad` and the controller imports Isaac Lab nowhere else, so it runs on the
+base profile — which is what makes it the canonical check here.
+
+The sticks drive the **finger midpoint**, not the `Gripper_1` frame
+(`--tool-point frame` restores the B601's semantics). `--gamepad-frame` defaults to
+`tool-yaw`. `--tool-floor` bounds commanded tool height at the measured 0.080 m
+top-down clearance and **rises toward 0.200 m as the wrist levels**, because a
+level pose at bench height is a measured self-collision on this arm, not a
+hypothetical; `--flat-floor` disables the interpolation.
+
+Measured by `--scripted-test`, which steps at a fixed physics dt and is therefore
+bit-for-bit reproducible: +X tracks **0.94** of commanded at the shipped 0.15 m/s,
+idle droop settles to **0.00 mm** of further slide, the solver frame stays within
+**0.0 mm** of world every phase, the rotation leash pins at exactly its 0.1200 cap
+under sustained rotation, releasing the sticks retires the lead to **0.0000 m**,
+and the jaws reach both endpoints.
+
+`min_sv` is **reported, never gated**. It dips to 1.7e-03 under ordinary
+pitch-while-translating and 4.8e-06 under a deliberate over-drive, both below
+`SINGULARITY_FLOOR` — a square 6-DOF chain has no null space and gating on that
+would fail a healthy arm, since the floor is `bench_reach`'s threshold for a
+*static* grasp cell. What is gated is **recovery**: after the over-drive the arm
+still moves **189 mm at 0.84 of commanded**. That is the property the target
+re-base exists for, and its absence is what left the B601 "simply ceasing to
+respond".
+
+**Three things specific to this path:**
+
+1. **The stick heading is built from the arm's measured `approach`/`normal` axes,
+   and one of them must be negated.** Raw, the two grasp poses' candidate headings
+   point in exactly opposite directions — `(0,-1,0)` against `(0,+1,0)` at yaw 0 —
+   so without the sign fix in `tool_yaw_heading()` the operator's "forward" flips
+   180° the instant they pitch the wrist between top-down and level. Do not port
+   the B601's raw-X/Y-column rule; those indices mean nothing here.
+2. **`--home-yaw` is pinned, not fanned.** At −90° the top-down heading is world
+   +X, so stick-forward drives across the table's depth. A yaw fan would return
+   whichever solution is best conditioned and leave the initial mapping arbitrary.
+3. **`gripper_from_trigger()` must not be reused for the jaws.** Its 0.07 m open
+   position is a B601 finger position, 4.7× this jaw's entire 0.015 m travel; PhysX
+   clamps it silently and the symptom reads as "the gripper never opens".
+
+The control law lives in `scripts/arctos_gamepad.py` and its math in
+`scripts/arctos_teleop_math.py`, both free of Isaac imports at module scope, so
+`tests/test_arctos_gamepad.py` drives `step()` end to end on a plain interpreter.
+`scripts/arctos_teleop.py` builds a `SimulationApp` at import and is unimportable
+by pytest — keep anything worth testing out of it.
 
 ## Canonical validation
 

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from arctos_robot import BASE_LINK_NAME
 from bench_scene import TABLE_DEPTH, TABLE_LENGTH, TABLE_TOP_Z
 
 ARCTOS_ROOT = "/World/Arctos"
@@ -171,6 +172,106 @@ def link_path(articulation_path: str, link_name: str) -> str:
     raise ValueError(f"{link_name!r} is not a link of the Arctos chain")
 
 
+def find_articulation_root(stage: object, root: str = ARCTOS_ROOT) -> str:
+    """Locate the prim actually carrying ``PhysicsArticulationRootAPI``.
+
+    Not ``base_link``. The URDF importer applies the articulation root to the
+    intermediate ``Geometry`` scope that holds the link hierarchy, not to the root
+    link -- so ``Articulation("<root>/Geometry/base_link")`` resolves to nothing
+    and fails deep inside pxr with ``Path.IsValidPathString(NoneType)``, which
+    names neither the prim nor the problem. Worse, ``simulation_app.close()`` then
+    turns the raised exception into exit code 0. Searching for the API rather than
+    guessing a path is both the fix and the thing that survives the next importer
+    layout change.
+
+    Lives here rather than in an entrypoint because both ``arctos_sim_check.py``
+    and ``arctos_teleop.py`` need it, and a second copy is a second thing to get
+    wrong. There is deliberately no fallback to the guessed path: that would
+    reintroduce the trap with the diagnostic removed.
+    """
+    from pxr import UsdPhysics
+
+    roots = [
+        str(prim.GetPath())
+        for prim in stage.Traverse()
+        if str(prim.GetPath()).startswith(root)
+        and prim.HasAPI(UsdPhysics.ArticulationRootAPI)
+    ]
+    if not roots:
+        raise RuntimeError(f"No prim under {root} carries PhysicsArticulationRootAPI")
+    if len(roots) > 1:
+        raise RuntimeError(f"More than one articulation root under {root}: {roots}")
+    return roots[0]
+
+
+def find_base_link(stage: object, root: str = ARCTOS_ROOT) -> str:
+    """Locate the root link prim, by name rather than by path."""
+    for prim in stage.Traverse():
+        path = str(prim.GetPath())
+        if path.startswith(root) and prim.GetName() == BASE_LINK_NAME:
+            return path
+    raise RuntimeError(f"No {BASE_LINK_NAME!r} prim composed under {root}")
+
+
+def verify_mount_is_translation_only(
+    stage: object, config: ArctosMountConfig | None = None
+) -> float:
+    """Assert the mount adds no rotation, on the composed stage.
+
+    Teleoperation reads its stick heading in the *solver's* root frame and
+    projects it onto "the horizontal plane". That is the world horizontal plane
+    only while ``base_link``'s world orientation is identity, which holds because
+    ``build_arctos_cell`` authors a translate op and nothing else -- but that is an
+    assumption the whole control mapping rests on, so it is checked rather than
+    trusted. Returns the measured rotation residual.
+
+    This is the direct analogue of the B601's ``controller_pose_to_root()``, which
+    CLAUDE.md keeps as "the guard that would fire immediately if that joint origin
+    ever picked up a rotation again". The day someone yaws this mount to face the
+    arm across the table's long axis, the failure would otherwise be silent and
+    shaped exactly like "the sticks feel rotated".
+    """
+    from pxr import UsdGeom
+
+    config = config or ArctosMountConfig()
+    prim = stage.GetPrimAtPath(ARCTOS_ROOT)
+    if not prim or not prim.IsValid():
+        raise RuntimeError(f"Arctos asset did not compose at {ARCTOS_ROOT}")
+
+    ops = UsdGeom.Xformable(prim).GetOrderedXformOps()
+    op_names = [op.GetOpName() for op in ops]
+    if op_names != ["xformOp:translate"]:
+        raise RuntimeError(
+            f"{ARCTOS_ROOT} must carry exactly one translate op for the solver "
+            f"frame to stay world-aligned, found {op_names}"
+        )
+    authored = tuple(float(v) for v in ops[0].Get())
+    expected = config.mount_position
+    if max(abs(a - b) for a, b in zip(authored, expected)) > 1e-9:
+        raise RuntimeError(f"mount translate {authored} does not match {expected}")
+
+    base_path = find_base_link(stage)
+    transform = UsdGeom.Xformable(
+        stage.GetPrimAtPath(base_path)
+    ).ComputeLocalToWorldTransform(0.0)
+    residual = max(
+        abs(float(transform[row][col]) - (1.0 if row == col else 0.0))
+        for row in range(3)
+        for col in range(3)
+    )
+    if residual > 1e-9:
+        raise RuntimeError(
+            f"{base_path} composed with a rotation (residual {residual:.3e}); the "
+            "teleop stick mapping and the tool-height floor both assume world axes"
+        )
+    print(
+        f"[arctos_scene] PASS: mount is translation-only "
+        f"(1 xform op, rotation residual {residual:.6f})",
+        flush=True,
+    )
+    return residual
+
+
 def build_arctos_cell(
     stage: object,
     usd_path: str,
@@ -200,7 +301,10 @@ def build_arctos_cell(
     xformable.ClearXformOpOrder()
     xformable.AddTranslateOp().Set(Gf.Vec3d(*config.mount_position))
 
-    articulation_path = f"{ARCTOS_ROOT}/Geometry"
+    # Searched for, not guessed: the importer puts PhysicsArticulationRootAPI on
+    # an intermediate scope rather than on base_link, and the path it picks is not
+    # this module's to predict. See find_articulation_root's docstring.
+    articulation_path = find_articulation_root(stage)
     if not stage.GetPrimAtPath(Sdf.Path(articulation_path)).IsValid():
         raise RuntimeError(f"Arctos articulation scope did not compose at {articulation_path}")
 

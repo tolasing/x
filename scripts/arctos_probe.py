@@ -241,6 +241,55 @@ def level_rotation(yaw: float, frame: GripperFrame) -> np.ndarray:
     )
 
 
+def best_conditioned_grasp(
+    solver: PinocchioArmIK,
+    frame: GripperFrame,
+    rotation_fn,
+    local: np.ndarray,
+    *,
+    yaws: tuple[float, ...] = (0.0, math.pi / 4, math.pi / 2, 3 * math.pi / 4),
+    restarts: int = 12,
+    seed: int = 5,
+    target_sv: float = 0.10,
+):
+    """Best-conditioned IK solution for a grasp at ``local``, over a yaw fan.
+
+    Returns ``(q, min_sv)``, or ``(None, -1.0)`` if nothing solved. ``local`` is
+    relative to the mount, because the Pinocchio model is rooted at the fixed
+    ``base_link``.
+
+    Two properties matter and neither is the obvious one:
+
+    * **Yaw is free, by default.** A workpiece can sit any way round and the jaws
+      only close across it, so the fan tries several and stops early once one is
+      well enough conditioned. Callers that need a *specific* heading -- the teleop
+      homing pose, whose yaw fixes the initial stick mapping -- pass a single-entry
+      ``yaws`` instead, because a fan would return whichever happened to be best
+      conditioned and leave the mapping arbitrary.
+    * **The best-conditioned solution is kept, not the first.** CLAUDE.md records
+      what taking the first cost on the kitchen sweep: it dragged a cell to
+      ``min_sv`` 0.0010, under ``SINGULARITY_FLOOR``, while a 0.15 solution existed
+      at the same cell.
+    """
+    import pinocchio as pin
+
+    rng = np.random.default_rng(seed)
+    low, high = solver.controlled_limits
+    best_q, best_sv = None, -1.0
+    for yaw in yaws:
+        target = pin.SE3(rotation_fn(yaw, frame), np.asarray(local, dtype=np.float64))
+        for attempt in range(restarts):
+            seed_q = np.zeros_like(low) if attempt == 0 else rng.uniform(low, high)
+            q = solver.solve(target, seed_q)
+            if solver.last_success:
+                sv = solver.min_singular_value(q)
+                if sv > best_sv:
+                    best_sv, best_q = sv, q
+        if best_sv >= target_sv:
+            break
+    return best_q, best_sv
+
+
 def work_band_sweep(
     ik: PinocchioArmIK,
     rotation_fn,
