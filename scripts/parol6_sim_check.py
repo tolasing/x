@@ -184,7 +184,7 @@ from parol6_scene import (  # noqa: E402
     build_parol6_cell,
     find_articulation_root,
     find_base_link,
-    verify_mount_is_translation_only,
+    verify_mount_frame,
 )
 
 ROBOT_ROOT = PAROL6_ROOT
@@ -287,8 +287,10 @@ def _payload_sweep(world, robot, tool, solver, frame, mount, dof_names, render, 
     )
     print(f"{'radius':>8}  {'commanded z':>12}  {'measured z':>11}  {'droop':>9}  {'j2 error':>9}")
     for radius in PAYLOAD_RADII:
+        # to_world(): a radius laid off along world +X points away from the counter.
+        target_x, target_y = mount.to_world(radius, 0.0)
         world_target = np.array(
-            [mount.mount_x + radius, mount.mount_y, mount.surface_z + WORK_ZONE_GRASP_HEIGHT_M]
+            [target_x, target_y, mount.surface_z + WORK_ZONE_GRASP_HEIGHT_M]
         )
         best_q, best_sv = best_conditioned_grasp(
             solver, frame, topdown_rotation, world_target - base, restarts=10, seed=3
@@ -316,27 +318,44 @@ def _payload_sweep(world, robot, tool, solver, frame, mount, dof_names, render, 
 def _clearance_sweep(world, robot, tool, solver, frame, mount, dof_names, render) -> None:
     """Where does the arm stop tracking as the commanded pose approaches the bench?
 
-    The same experiment ``CLAUDE.md`` records for the B601 (0.040 m, gripper body)
-    and the Arctos (0.080 / 0.070 m, gripper body). **On this arm it measures
-    something different and the difference has to be said out loud:** there is no
-    gripper, so nothing here is a gripper-clearance figure. What bottoms out is the
-    bare flange against its own kinematic floor -- the flange cannot reach below
-    +0.0261 m relative to the base plane at any orientation. Fitting the SSG-48
-    would add a gripper body below this and raise the number.
+    The same experiment ``CLAUDE.md`` records for the B601 (0.040 m) and the Arctos
+    (0.080 / 0.070 m). **It measures the TCP, and that is a change**: the earlier
+    version of this function commanded the bare flange and said so ("there is no
+    gripper"), which was true then. With the SSG-48 fitted the lowest point of the
+    tool is the fingertip plane -- ``tool_tcp`` -- 0.181 m below the flange, and it
+    is what the sticks drive and what would hit the counter. A flange floor of
+    0.080 m puts those fingertips 0.101 m *below* the work surface.
+
+    So the ladder below is a **gripper clearance**, comparable with the other two
+    arms' numbers for the first time on this branch.
     """
     base = np.array(mount.mount_position, dtype=np.float64)
-    probe_x, probe_y = mount.mount_x + 0.20, 0.0
+    mount_rotation = np.array(mount.rotation_matrix, dtype=np.float64)
+    tcp_offset = tcp_offset_vector(frame)
+    probe_x, probe_y = mount.to_world(0.20, 0.0)
     print()
-    print(f"=== flange bench clearance at work-zone point ({probe_x:+.2f}, {probe_y:+.2f}) ===")
-    print("NOTE: a *flange* floor, not a gripper clearance -- there is no gripper here")
+    print(f"=== SSG-48 fingertip clearance at work-zone point ({probe_x:+.2f}, {probe_y:+.2f}) ===")
+    print(f"NOTE: a TCP floor, {float(np.linalg.norm(tcp_offset)):.4f} m below the flange")
     for label, rotation_fn in (("top-down", topdown_rotation), ("level", level_rotation)):
         print(f"--- {label} approach")
         print(f"{'commanded':>12}  {'measured':>10}  {'stall':>11}  {'min_sv':>8}")
         for above in (0.20, 0.16, 0.14, 0.12, 0.10, 0.08, 0.06, 0.05, 0.04, 0.03, 0.02):
-            world_target = np.array([probe_x, probe_y, mount.surface_z + above])
-            best_q, best_sv = best_conditioned_grasp(
-                solver, frame, rotation_fn, world_target - base
-            )
+            tcp_world = np.array([probe_x, probe_y, mount.surface_z + above])
+            best_q, best_sv, best_roll = None, -1.0, None
+            for roll in GRASP_ROLLS:
+                world_rotation = rotation_fn(roll, frame)
+                flange_world = tool_from_tcp(world_rotation, tcp_world, tcp_offset)
+
+                def local_fn(r, fl, _R=world_rotation):
+                    return mount_rotation.T @ _R
+
+                candidate_q, candidate_sv = best_conditioned_grasp(
+                    solver, frame, local_fn,
+                    mount_rotation.T @ (flange_world - base),
+                    rolls=(roll,),
+                )
+                if candidate_q is not None and candidate_sv > best_sv:
+                    best_q, best_sv, best_roll = candidate_q, candidate_sv, world_rotation
             if best_q is None:
                 print(f"{above:>12.3f}  {'no IK solution':>10}")
                 continue
@@ -346,7 +365,9 @@ def _clearance_sweep(world, robot, tool, solver, frame, mount, dof_names, render
             robot.set_dof_position_targets(command)
             for _ in range(ARGS.reach_steps):
                 world.step(render=render)
-            measured = _as_numpy(tool.get_world_poses()[0])[0][2] - mount.surface_z
+            flange = _as_numpy(tool.get_world_poses()[0])[0]
+            rotation = _quat_to_matrix(_as_numpy(tool.get_world_poses()[1])[0])
+            measured = float(tcp_from_tool(rotation, flange, tcp_offset)[2]) - mount.surface_z
             print(
                 f"{above:>12.3f}  {measured:>10.4f}  {(measured - above) * 1000:>+10.1f}mm  "
                 f"{best_sv:>8.4f}",
@@ -484,15 +505,17 @@ def main() -> int:
     cell = None
     if ARGS.scene:
         # Everything physics-related lands before World()/world.reset().
-        from bench_floor import FloorConfig, build_floor
-        from bench_scene import WorkTableConfig, build_work_table
+        from kitchen_scene import build_kitchen
+        from parol6_rail import build_parol6_rail
 
-        build_floor(stage, FloorConfig())
-        build_work_table(stage, WorkTableConfig())
+        build_kitchen(stage)
+        # The rail the arm stands on, in front of the counter. Static hardware
+        # only -- the sliding DOF is not built yet; see parol6_rail's docstring.
+        build_parol6_rail(stage)
         for _ in range(8):
             simulation_app.update()
         cell = build_parol6_cell(stage, usd_path, mount)
-        verify_mount_is_translation_only(stage, mount)
+        verify_mount_frame(stage, mount)
     else:
         add_reference_to_stage(usd_path=usd_path, prim_path=ROBOT_ROOT)
     for _ in range(8):
@@ -702,8 +725,10 @@ def main() -> int:
         # 180 deg. Taking it as a target asks the arm to reach a point inside
         # itself, from behind. The first version of this list did exactly that, and
         # the in_work_zone() guard below is what caught it.
+        # Through mount.to_world(): the arm is yawed to face the counter, so a polar
+        # offset taken about world axes would land behind it.
         targets = [
-            (mount.mount_x + radius * math.cos(azimuth), mount.mount_y + radius * math.sin(azimuth))
+            mount.to_world(radius * math.cos(azimuth), radius * math.sin(azimuth))
             for radius, azimuth in (
                 (0.14, 0.0),
                 (0.22, 0.0),
@@ -718,6 +743,7 @@ def main() -> int:
                 f"FAIL: parol6 reach -- the check's own targets {outside} are outside "
                 "the measured work zone; fix the targets, not the zone"
             )
+        mount_rotation = np.array(mount.rotation_matrix, dtype=np.float64)
         errors = []
         for world_x, world_y in targets:
             tcp_target = np.array([world_x, world_y, grasp_z], dtype=np.float64)
@@ -728,15 +754,24 @@ def main() -> int:
             # whatever the roll), but in a level one it does not, and solving the fan
             # against a single flange target would quietly mis-place every level cell.
             best_q, best_sv, world_target = None, -1.0, None
+            # The solver is rooted at base_link, which is YAWED to face the counter,
+            # so both halves of the pose are carried into that frame: the position
+            # through mount_rotation.T, and the grasp rotation with it. Passing a
+            # world rotation through unchanged asks for a pose the arm cannot make,
+            # and the solver reports it as "no IK solution", not as a frame error.
+            def local_rotation_fn(roll, flange, _fn=rotation_fn):
+                return mount_rotation.T @ _fn(roll, flange)
+
             for roll in GRASP_ROLLS:
                 flange_world = tool_from_tcp(rotation_fn(roll, frame), tcp_target, tcp_offset)
                 candidate_q, candidate_sv = best_conditioned_grasp(
-                    solver, frame, rotation_fn, flange_world - base,
+                    solver, frame, local_rotation_fn,
+                    mount_rotation.T @ (flange_world - base),
                     rolls=(roll,), restarts=10, seed=3,
                 )
                 if candidate_q is not None and candidate_sv > best_sv:
                     best_q, best_sv, world_target = candidate_q, candidate_sv, flange_world
-            local = None if world_target is None else world_target - base
+            local = None if world_target is None else mount_rotation.T @ (world_target - base)
             if best_q is None:
                 failures.append(
                     f"FAIL: parol6 reach -- no IK solution for work-zone point "

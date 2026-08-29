@@ -140,6 +140,10 @@ class Parol6GamepadController:
         solver,
         *,
         mount_position,
+        # The mount's world rotation. Defaults to identity so a stub-driven test
+        # keeps the old semantics; the rail cell passes a 180 degree yaw, because
+        # the arm faces the counter it stands in front of.
+        mount_rotation=None,
         flange,
         deadzone: float,
         pos_sensitivity: float,
@@ -233,6 +237,11 @@ class Parol6GamepadController:
         self.rot_lead_limit = float(lead_limit)
 
         self.mount = np.asarray(mount_position, dtype=np.float64)
+        self.mount_rotation = (
+            np.eye(3, dtype=np.float64)
+            if mount_rotation is None
+            else np.asarray(mount_rotation, dtype=np.float64)
+        )
         self.tool_floor_z = float(tool_floor_z)
         self.level_floor_z = float(level_floor_z)
         self.flat_floor = bool(flat_floor)
@@ -295,8 +304,22 @@ class Parol6GamepadController:
         self.last_ik_iterations = 0
         self.last_floor_clamped = False
         self.last_saturated_joints = 0
-        self.last_world_translation = self.target_translation + self.mount
+        self.last_world_translation = self.to_world(self.target_translation)
         self.last_measured_tool_world = self.mount.copy()
+
+    # -- frames ------------------------------------------------------------
+
+    def to_world(self, local) -> np.ndarray:
+        """A point in the solver's root frame, in world coordinates.
+
+        **Rotate, then translate.** The control law runs entirely in ``base_link``'s
+        frame, and while the arm was bolted flat facing world +X that frame differed
+        from the world only by ``self.mount``, so every crossing was a bare addition.
+        On the rail the arm is yawed to face the counter and a bare addition reports
+        a tool that is mirrored about the mount -- silently, because the number is
+        the right magnitude and only the direction is wrong.
+        """
+        return self.mount_rotation @ np.asarray(local, dtype=np.float64) + self.mount
 
     # -- measurement -------------------------------------------------------
 
@@ -344,7 +367,7 @@ class Parol6GamepadController:
         measured_rotation = np.asarray(measured_pose.rotation, dtype=np.float64)
         measured_tool = np.asarray(measured_pose.translation, dtype=np.float64)
         measured_point = tcp_from_tool(measured_rotation, measured_tool, self.tcp_offset)
-        self.last_measured_tool_world = measured_tool + self.mount
+        self.last_measured_tool_world = self.to_world(measured_tool)
         # Straight from the solver, not from a PhysX tensor read: Pinocchio reports
         # the tool *frame*, so this needs no centre-of-mass correction. The B601's
         # 0.114 m shift_jacobian_reference_point() is structurally unnecessary here.
@@ -398,11 +421,16 @@ class Parol6GamepadController:
             # Floor FIRST, leash second. Clamping afterwards would let a target
             # pinned at the floor also count as lead the arm is failing to close,
             # which reads as a stall the operator cannot explain.
-            tool_translation, self.last_floor_clamped = clamp_above_floor(
-                tool_from_tcp(rotation, translation, self.tcp_offset),
-                self.floor_z_solver(rotation),
+            #
+            # The floor bounds the COMMANDED POINT -- the TCP, the fingertip plane
+            # -- not the flange. It used to clamp the flange, which was the same
+            # thing on a bare arm and is not with the SSG-48 fitted: its fingertips
+            # hang 0.1811 m below the flange, so a flange held at the old 0.080 m
+            # floor put them 0.101 m through the counter. Same lesson as the home
+            # pose, which already records "the home height is the TOOL POINT's".
+            translation, self.last_floor_clamped = clamp_above_floor(
+                translation, self.floor_z_solver(rotation)
             )
-            translation = tcp_from_tool(rotation, tool_translation, self.tcp_offset)
 
             translation, self.last_lead = leash_translation(
                 translation, measured_point, self.lead_limit
@@ -480,7 +508,7 @@ class Parol6GamepadController:
                 (measured_q - self.arm_lower < 1e-3) | (self.arm_upper - measured_q < 1e-3)
             )
         )
-        self.last_world_translation = self.target_translation + self.mount
+        self.last_world_translation = self.to_world(self.target_translation)
 
     def _apply_jaws(self) -> None:
         """Drive the jaws from the toggle, writing only when the value changes.

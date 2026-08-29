@@ -52,3 +52,10 @@ Thumbs.db
 .env
 .env.local
 *.token
+
+# NVIDIA SimReady kitchen bundles, fetched on first use by
+# kitchen_scene.ensure_kitchen_assets(). The scene file and its provenance are
+# tracked; the ~400 MB of vendored USD and textures are not.
+assets/kitchen/*
+!assets/kitchen/SOURCE.md
+!assets/kitchen/counter_with_sink.usda

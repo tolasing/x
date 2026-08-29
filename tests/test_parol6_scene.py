@@ -20,10 +20,15 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from bench_scene import TABLE_DEPTH, TABLE_LENGTH, TABLE_TOP_Z  # noqa: E402
+from parol6_rail import COUNTER_BACK_X, COUNTER_FRONT_X, Parol6RailConfig  # noqa: E402
 from parol6_scene import (  # noqa: E402
+    COUNTER_DEPTH,
     DEFAULT_MOUNT_X,
+    DEFAULT_MOUNT_Y,
+    DEFAULT_MOUNT_Z,
     JOINT1_LIMIT_RAD,
+    MEASURED_MOUNT_X,
+    MEASURED_MOUNT_Y,
     MAX_RADIAL_REACH_M,
     MIN_HEIGHT_ABOVE_BASE_M,
     WORK_ZONE_AZIMUTH_RAD,
@@ -39,57 +44,90 @@ from parol6_scene import (  # noqa: E402
 # --- the mount ---------------------------------------------------------------
 
 
-def test_default_mount_sits_on_the_work_surface() -> None:
-    config = Parol6MountConfig()
-    assert config.mount_position == (DEFAULT_MOUNT_X, 0.0, TABLE_TOP_Z)
+def test_the_mount_is_on_the_rail_not_on_the_work_surface() -> None:
+    """The arm stands in FRONT of the counter, not on it.
 
-
-def test_the_default_mount_cannot_cover_the_table_depth_and_says_so() -> None:
-    """The headline limitation, asserted rather than left as prose.
-
-    The Arctos's equivalent test is ``test_default_mount_reaches_the_full_table_depth``
-    and it *passes* on that arm. Here the opposite is true at every mount, which is
-    why ``Parol6MountConfig`` does not carry the Arctos's ``reach_margin_x >= 0``
-    assertion: it would reject every valid configuration.
+    ``mount_z`` and ``surface_z`` are separate fields even though the shipped rail
+    happens to set them equal -- the mount is level with the counter top, which is
+    a choice, not an identity. They were one number while the arm was bolted to the
+    surface it worked, and conflating them again is what put a tool floor 101 mm
+    through the counter. What makes them independent is checked directly.
     """
     config = Parol6MountConfig()
-    assert not config.covers_full_table_depth
-    assert config.max_edge_distance_x > MAX_RADIAL_REACH_M
+    rail = Parol6RailConfig()
+    assert config.mount_position == (DEFAULT_MOUNT_X, DEFAULT_MOUNT_Y, DEFAULT_MOUNT_Z)
+    assert config.mount_position == rail.mount_position
+    # Separate fields: moving the rail must not move the work surface with it.
+    raised = Parol6MountConfig(mount_z=DEFAULT_MOUNT_Z + 0.05)
+    assert raised.surface_z == config.surface_z
+    assert raised.mount_z != config.mount_z
+    # And the arm stands off the counter entirely, clear of its front face.
+    assert config.mount_x > COUNTER_FRONT_X
+    assert config.mount_x - config.keep_out_radius > COUNTER_BACK_X
 
 
-def test_no_mount_anywhere_on_the_table_covers_its_depth() -> None:
-    """Not a bad default -- the arm. Checked across the whole table."""
-    half_depth = TABLE_DEPTH / 2.0
-    for step in range(-20, 21):
-        mount_x = half_depth * step / 20.0
+def test_the_mount_faces_the_counter() -> None:
+    """A half-annulus about the arm's own +X is useless pointed into the room."""
+    config = Parol6MountConfig()
+    assert config.mount_yaw == pytest.approx(math.pi)
+    # Straight ahead of the arm is toward the counter, i.e. decreasing world x.
+    ahead_x, ahead_y = config.to_world(0.20, 0.0)
+    assert ahead_x < config.mount_x
+    assert ahead_y == pytest.approx(config.mount_y)
+    assert config.in_work_zone(ahead_x, ahead_y)
+
+
+def test_the_mount_rotation_is_a_pure_yaw() -> None:
+    """No roll, no pitch: the stick mapping and the height floor both rest on it."""
+    rows = Parol6MountConfig().rotation_matrix
+    assert rows[2] == (0.0, 0.0, 1.0)
+    assert rows[0][2] == 0.0 and rows[1][2] == 0.0
+
+
+def test_the_default_mount_cannot_cover_the_counter_depth_and_says_so() -> None:
+    """The headline limitation, asserted rather than left as prose.
+
+    The Arctos's equivalent test *passes* on that arm. Here the opposite is true at
+    every mount, which is why ``Parol6MountConfig`` does not carry the Arctos's
+    ``reach_margin_x >= 0`` assertion: it would reject every valid configuration.
+    """
+    config = Parol6MountConfig()
+    assert not config.covers_full_counter_depth
+    assert 0.0 < config.counter_depth_covered < COUNTER_DEPTH
+
+
+def test_no_mount_in_front_of_the_counter_covers_its_depth() -> None:
+    """Not a bad default -- the arm. Checked across every standoff that composes."""
+    for step in range(0, 21):
+        mount_x = COUNTER_FRONT_X + 0.30 * step / 20.0
         config = Parol6MountConfig.__new__(Parol6MountConfig)
         object.__setattr__(config, "mount_x", mount_x)
         object.__setattr__(config, "mount_y", 0.0)
-        object.__setattr__(config, "surface_z", TABLE_TOP_Z)
+        object.__setattr__(config, "mount_z", DEFAULT_MOUNT_Z)
+        object.__setattr__(config, "mount_yaw", math.pi)
+        object.__setattr__(config, "surface_z", Parol6RailConfig().counter_top_z)
         object.__setattr__(config, "keep_out_radius", WORK_ZONE_KEEP_OUT_M)
-        assert not config.covers_full_table_depth, mount_x
+        assert not config.covers_full_counter_depth, mount_x
 
 
-@pytest.mark.parametrize("mount_x", [-0.5, 0.5])
-def test_mount_off_the_table_is_rejected(mount_x: float) -> None:
-    with pytest.raises(ValueError, match="off the table"):
-        Parol6MountConfig(mount_x=mount_x)
+def test_a_mount_that_cannot_reach_the_counter_at_all_is_rejected() -> None:
+    """The check that replaces the Arctos's reach-margin assertion.
+
+    Note what it does NOT assert: that the mount is on the work surface. It
+    deliberately is not -- the arm stands in front of the counter, off it.
+    """
+    with pytest.raises(ValueError, match="off the counter"):
+        Parol6MountConfig(mount_x=2.0)
 
 
-def test_mount_off_the_table_length_is_rejected() -> None:
-    with pytest.raises(ValueError, match="off the table"):
-        Parol6MountConfig(mount_y=TABLE_LENGTH)
+def test_a_mount_far_down_the_counter_length_is_rejected() -> None:
+    with pytest.raises(ValueError, match="off the counter"):
+        Parol6MountConfig(mount_y=50.0)
 
 
 def test_mount_below_the_floor_is_rejected() -> None:
     with pytest.raises(ValueError, match="above the floor"):
         Parol6MountConfig(surface_z=-1.0)
-
-
-def test_a_mount_that_pushes_the_work_zone_off_the_table_is_rejected() -> None:
-    """The check that replaces the Arctos's reach-margin assertion."""
-    with pytest.raises(ValueError, match="off the table"):
-        Parol6MountConfig(mount_x=0.30)
 
 
 @pytest.mark.parametrize("keep_out", [-0.01, WORK_ZONE_RADIUS_M, 1.0])
@@ -124,13 +162,15 @@ def test_work_zone_bounding_box_corners_are_not_reachable() -> None:
     config = Parol6MountConfig()
     rejected_by_radius = 0
     rejected_by_azimuth = 0
-    for x in WORK_ZONE_X:
-        for y in WORK_ZONE_Y:
+    # The measured box is in the ARM's frame, so its corners are built there and
+    # carried out through the mount yaw -- not read off world axes.
+    for local_x in (WORK_ZONE_X[0] - MEASURED_MOUNT_X, WORK_ZONE_X[1] - MEASURED_MOUNT_X):
+        for local_y in (WORK_ZONE_Y[0] - MEASURED_MOUNT_Y, WORK_ZONE_Y[1] - MEASURED_MOUNT_Y):
+            x, y = config.to_world(local_x, local_y)
             assert not config.in_work_zone(x, y), (x, y)
-            dx, dy = x - config.mount_x, y - config.mount_y
-            if math.hypot(dx, dy) > WORK_ZONE_RADIUS_M:
+            if math.hypot(local_x, local_y) > WORK_ZONE_RADIUS_M:
                 rejected_by_radius += 1
-            if abs(math.atan2(dy, dx)) > WORK_ZONE_AZIMUTH_RAD:
+            if abs(math.atan2(local_y, local_x)) > WORK_ZONE_AZIMUTH_RAD:
                 rejected_by_azimuth += 1
     # Neither condition alone accounts for all four, which is the whole point.
     assert rejected_by_radius > 0 and rejected_by_radius < 4
@@ -148,8 +188,7 @@ def test_everything_behind_the_arm_is_rejected() -> None:
     good_radius = 0.5 * (WORK_ZONE_KEEP_OUT_M + WORK_ZONE_RADIUS_M)
     for azimuth_deg in (100.0, 135.0, 180.0, -135.0, -100.0):
         azimuth = math.radians(azimuth_deg)
-        x = config.mount_x + good_radius * math.cos(azimuth)
-        y = config.mount_y + good_radius * math.sin(azimuth)
+        x, y = config.to_world(good_radius * math.cos(azimuth), good_radius * math.sin(azimuth))
         assert WORK_ZONE_KEEP_OUT_M <= math.hypot(x - config.mount_x, y - config.mount_y)
         assert not config.in_work_zone(x, y), azimuth_deg
 
@@ -159,8 +198,7 @@ def test_the_forward_arc_is_accepted_across_its_whole_span() -> None:
     good_radius = 0.5 * (WORK_ZONE_KEEP_OUT_M + WORK_ZONE_RADIUS_M)
     for azimuth_deg in (-75.0, -45.0, 0.0, 45.0, 75.0):
         azimuth = math.radians(azimuth_deg)
-        x = config.mount_x + good_radius * math.cos(azimuth)
-        y = config.mount_y + good_radius * math.sin(azimuth)
+        x, y = config.to_world(good_radius * math.cos(azimuth), good_radius * math.sin(azimuth))
         assert config.in_work_zone(x, y), azimuth_deg
 
 
@@ -175,11 +213,19 @@ def test_work_zone_radius_is_within_the_arm_s_reach() -> None:
 
 
 def test_the_work_zone_slides_with_the_mount() -> None:
-    shifted = Parol6MountConfig(mount_x=0.0)
-    assert shifted.work_zone_x == pytest.approx(
-        (WORK_ZONE_X[0] - DEFAULT_MOUNT_X, WORK_ZONE_X[1] - DEFAULT_MOUNT_X)
+    """Sliding the carriage along the rail carries the whole zone with it."""
+    shifted = Parol6MountConfig(mount_y=DEFAULT_MOUNT_Y + 0.30)
+    base = Parol6MountConfig()
+    assert shifted.work_zone_x == pytest.approx(base.work_zone_x)
+    assert shifted.work_zone_y == pytest.approx(
+        (base.work_zone_y[0] + 0.30, base.work_zone_y[1] + 0.30)
     )
-    assert shifted.work_zone_is_on_the_table
+    assert shifted.work_zone_reaches_the_counter
+    # And a point that was reachable moves with it, rather than staying put.
+    ahead = base.to_world(0.20, 0.0)
+    assert base.in_work_zone(*ahead)
+    assert not shifted.in_work_zone(*ahead)
+    assert shifted.in_work_zone(ahead[0], ahead[1] + 0.30)
 
 
 # --- the vertical band -------------------------------------------------------

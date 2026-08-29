@@ -164,8 +164,14 @@ def _parse_args() -> argparse.Namespace:
             "Top-down is the only approach that works at bench height on this arm"
         ),
     )
+    # Both default to None, meaning "relative to wherever the arm is mounted":
+    # home_x = mount_x + HOME_RADIUS_M, home_y = mount_y. --home-y used to default
+    # to a literal 0.0, which meant "straight in front of the arm" only while the
+    # mount happened to sit on the world Y axis; on this counter the mount is at
+    # y = +0.66, and that default put the home point 0.66 m off to one side of a
+    # work zone 0.31 m deep.
     parser.add_argument("--home-x", type=float, default=None, metavar="M")
-    parser.add_argument("--home-y", type=float, default=0.0, metavar="M")
+    parser.add_argument("--home-y", type=float, default=None, metavar="M")
     parser.add_argument(
         "--home-height",
         type=float,
@@ -360,7 +366,7 @@ from parol6_scene import (  # noqa: E402
     build_grasp_cube,
     build_parol6_cell,
     verify_grasp_cube,
-    verify_mount_is_translation_only,
+    verify_mount_frame,
 )
 from parol6_teleop_math import (  # noqa: E402
     LEVEL_FLOOR_M,
@@ -441,10 +447,14 @@ def _validate_args(mount: Parol6MountConfig) -> None:
             "links through the surface it is bolted to, measured at 2 of 5 work-zone "
             "points. Pass --flat-floor to override"
         )
-    home_x = mount.mount_x + HOME_RADIUS_M if ARGS.home_x is None else ARGS.home_x
-    if not mount.in_work_zone(home_x, ARGS.home_y):
+    # to_world(), not mount_x + HOME_RADIUS_M: the arm is yawed to face the counter,
+    # so a radius laid off along world +X puts the home point behind it.
+    default_x, default_y = mount.to_world(HOME_RADIUS_M, 0.0)
+    home_x = default_x if ARGS.home_x is None else ARGS.home_x
+    home_y = default_y if ARGS.home_y is None else ARGS.home_y
+    if not mount.in_work_zone(home_x, home_y):
         raise SystemExit(
-            f"home point ({home_x:+.3f}, {ARGS.home_y:+.3f}) is outside the measured work "
+            f"home point ({home_x:+.3f}, {home_y:+.3f}) is outside the measured work "
             f"zone. That zone is an ANNULUS about the mount, not the bounding box "
             f"x{WORK_ZONE_X}: points inside the box but past the arm's reach are rejected"
         )
@@ -489,9 +499,11 @@ def _cube_config() -> GraspCubeConfig:
 
 
 def _home_targets(mount: Parol6MountConfig) -> tuple[float, float, float]:
-    home_x = mount.mount_x + HOME_RADIUS_M if ARGS.home_x is None else ARGS.home_x
+    default_x, default_y = mount.to_world(HOME_RADIUS_M, 0.0)
+    home_x = default_x if ARGS.home_x is None else ARGS.home_x
+    home_y = default_y if ARGS.home_y is None else ARGS.home_y
     floor = TOPDOWN_FLOOR_M if ARGS.tool_floor is None else ARGS.tool_floor
-    return float(home_x), float(ARGS.home_y), float(floor)
+    return float(home_x), float(home_y), float(floor)
 
 
 # The dead band around roll == azimuth, and how far to step out of it. Measured at
@@ -982,12 +994,10 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
             )
         expected_drot = vector[3:6] * phase_dt
 
-        # A9: the solver frame really is the world frame, offset by the mount.
+        # A9: the solver frame really is the mount frame -- world, yawed and offset.
         world_tool = _as_numpy(tool.get_world_poses()[0])[0]
         residual = float(
-            np.linalg.norm(
-                world_tool - (np.asarray(end_pose.translation) + np.asarray(mount.mount_position))
-            )
+            np.linalg.norm(world_tool - controller.to_world(end_pose.translation))
         )
         frame_residuals.append(residual)
 
@@ -1260,8 +1270,8 @@ def main() -> int:
     from pxr import Gf, Sdf, UsdGeom, UsdLux, UsdPhysics
 
     from arm_ik import PinocchioArmIK
-    from bench_floor import FloorConfig, build_floor
-    from bench_scene import WorkTableConfig, build_work_table
+    from kitchen_scene import build_kitchen
+    from parol6_rail import build_parol6_rail
 
     mount = Parol6MountConfig()
     _validate_args(mount)
@@ -1308,8 +1318,9 @@ def main() -> int:
 
     # Everything physics-related lands before World()/world.reset(): a physics
     # tensor view created after PhysX initializes them is invalidated.
-    build_floor(stage, FloorConfig())
-    build_work_table(stage, WorkTableConfig())
+    build_kitchen(stage)
+    # The rail the arm stands on. Static hardware only -- the slide is not a DOF.
+    build_parol6_rail(stage)
     cube_info = build_grasp_cube(stage, mount, _cube_config()) if ARGS.cube else None
     for _ in range(8):
         simulation_app.update()
@@ -1320,7 +1331,7 @@ def main() -> int:
     # The stick heading is projected onto "the horizontal plane" of the SOLVER's
     # root frame, and the tool floor is a world height. Both are only meaningful
     # while the mount adds no rotation, so it is asserted rather than assumed.
-    verify_mount_is_translation_only(stage, mount)
+    verify_mount_frame(stage, mount)
 
     world = World()
     robot = Articulation(cell.articulation_path)
@@ -1349,20 +1360,31 @@ def main() -> int:
     # Measured half of the inert-mount guard. fix_base pins the base, so this
     # carries no tracking error at all and can be asserted sharply.
     base_position, base_orientation = (_as_numpy(v)[0] for v in robot.get_world_poses())
+    # The mount is a pure yaw now, not identity: the arm faces the counter it stands
+    # in front of. Compared allowing q and -q, which are the same rotation -- the
+    # old form dodged that with an elementwise abs() against identity, which does
+    # not generalise to any other angle.
+    expected_quaternion = np.array(mount.mount_quat_wxyz, dtype=np.float64)
     quaternion_error = float(
-        np.max(np.abs(np.abs(base_orientation) - np.array([1.0, 0.0, 0.0, 0.0])))
+        min(
+            np.max(np.abs(base_orientation - expected_quaternion)),
+            np.max(np.abs(base_orientation + expected_quaternion)),
+        )
     )
     offset_error = float(np.max(np.abs(base_position - np.array(mount.mount_position))))
     if quaternion_error > 1e-6 or offset_error > 1e-6:
         raise RuntimeError(
             f"base composed at {base_position} / {base_orientation}, expected "
-            f"{mount.mount_position} with identity orientation"
+            f"{mount.mount_position} with a {math.degrees(mount.mount_yaw):.1f} deg "
+            f"yaw about Z ({tuple(expected_quaternion)})"
         )
     print(
-        f"PASS: parol6 solver frame is world-aligned (quaternion residual "
+        f"PASS: parol6 solver frame is the mount frame "
+        f"({math.degrees(mount.mount_yaw):.1f} deg yaw about Z, quaternion residual "
         f"{quaternion_error:.2e}, mount residual {offset_error:.2e})",
         flush=True,
     )
+    mount_rotation = np.array(mount.rotation_matrix, dtype=np.float64)
 
     solver = PinocchioArmIK(str(urdf_path), list(ARM_JOINT_NAMES), ee_frame=TOOL_LINK_NAME)
     rotation_fn = topdown_rotation if ARGS.approach == "top-down" else level_rotation
@@ -1372,12 +1394,20 @@ def main() -> int:
     world_home = np.array(
         [home_x, home_y, mount.surface_z + ARGS.home_height], dtype=np.float64
     )
-    tcp_local = world_home - np.array(mount.mount_position, dtype=np.float64)
+    # Into the SOLVER's frame -- rotated, not just offset. base_link is yawed to
+    # face the counter, so a bare subtraction gives a point mirrored about the
+    # mount, which the solver answers with a plausible pose in the wrong place.
+    tcp_local = mount_rotation.T @ (world_home - np.array(mount.mount_position, dtype=np.float64))
     home_tcp_offset = (
         tcp_offset_vector(flange) if ARGS.tool_point == "tcp" else np.zeros(3, dtype=np.float64)
     )
+    # The grasp rotation is built in world terms (approach -> world down), so it
+    # is carried into the solver frame with the same matrix as the position.
+    def solver_rotation_fn(roll, flange_frame, _fn=rotation_fn):
+        return mount_rotation.T @ _fn(roll, flange_frame)
+
     q_home, home_sv, home_yaw_used, local_home = _solve_home(
-        solver, flange, rotation_fn, tcp_local, home_yaw, home_tcp_offset
+        solver, flange, solver_rotation_fn, tcp_local, home_yaw, home_tcp_offset
     )
     if q_home is None:
         azimuth = math.degrees(math.atan2(tcp_local[1], tcp_local[0]))
@@ -1463,6 +1493,7 @@ def main() -> int:
         robot,
         solver,
         mount_position=mount.mount_position,
+        mount_rotation=mount.rotation_matrix,
         flange=flange,
         deadzone=ARGS.gamepad_deadzone,
         pos_sensitivity=ARGS.gamepad_pos_sensitivity,
@@ -1487,9 +1518,12 @@ def main() -> int:
         if not ARGS.headless:
             from isaacsim.core.utils.viewports import set_camera_view
 
+            # The eye stays out in the room; the target follows the yaw onto the
+            # work area, which is now on the counter side of the arm.
+            look_x, look_y = mount.to_world(0.2, 0.0)
             set_camera_view(
                 eye=[mount.mount_x + 1.1, -0.9, mount.surface_z + 0.75],
-                target=[mount.mount_x + 0.2, 0.0, mount.surface_z + 0.1],
+                target=[look_x, look_y, mount.surface_z + 0.1],
                 camera_prim_path="/OmniverseKit_Persp",
             )
         _run_gamepad_session(world, controller, mount, render=render, payload=cube_prim)

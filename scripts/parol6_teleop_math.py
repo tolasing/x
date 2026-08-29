@@ -52,28 +52,40 @@ import numpy as np
 from parol6_gripper import JAW_CLOSED_M, JAW_OPEN_M
 
 # Measured on the **composed scene** by parol6_sim_check.py --clearance-sweep:
-# command the tool to a ladder of heights over the table at a work-zone point and
-# read where it stops tracking. Free-space IK is not the constraint and says
-# something different -- pure Pinocchio puts the top-down floor at 0.030 m here,
-# where PhysX puts it at 0.080. Solving a pose and reaching it are different
-# claims, and only the second one is a floor.
+# command the tool to a ladder of heights over the work surface at a work-zone
+# point and read where it stops tracking.
+#
+# **These are TCP floors. The previous pair were flange floors and are not
+# comparable**, because the SSG-48 hangs its fingertip plane 0.1811 m below the
+# flange. Re-measured with the gripper fitted, on the rail in front of the counter:
 #
 #   commanded   top-down measured        level measured
-#   0.200..0.080   tracks, -0.3 mm       tracks, -0.3 mm
-#   0.060          stalls at 0.0757      tracks, -0.3 mm
-#   0.050          stalls at 0.0765      tracks, -0.2 mm
-#   0.040          stalls at 0.0775      tracks, -0.1 mm
-#   0.030          stalls at 0.0783      +2.5 mm
-#   0.020          no IK solution        no IK solution
+#   0.200..0.060   tracks, -0.5 mm       tracks, -0.4 mm
+#   0.050          tracks, -0.5 mm       stalls at 0.0531 (+3.1 mm)
+#   0.030          tracks, -0.5 mm       stalls at 0.0571 (+27.1 mm)
+#   0.020          tracks, -0.5 mm       no IK solution
 #
-# **Level reaches lower than top-down here, which is the reverse of the Arctos**
-# and the reverse of what porting that arm's constants would have assumed. There,
-# level was the *worse* of the two at bench height (2 of 5 work-zone points) because
-# a horizontal approach drove the arm's own elbow through the table, and it was only
-# known to clear at 0.200 m. That does not happen on this arm: level tracks to
-# 0.3 mm all the way down to 0.040 m.
-TOPDOWN_FLOOR_M = 0.080
-LEVEL_FLOOR_M = 0.040
+# Re-measured after the rail dropped to counter height (it was 53 mm above). That
+# moved the level floor 0.100 -> 0.060: holding the wrist horizontal while reaching
+# down needs less folding when the base is not above the surface. Top-down did not
+# move -- it never stalls at any height tried, because the fingertips hang below
+# the flange and reach the surface while the flange stays high.
+#
+# **Top-down reaches lower than level here, which is the reverse of the previous
+# (flange) table and back to the Arctos's ordering** -- for a different reason than
+# either. Top-down never stalls at all down to 0.020 m: the fingertips hang below
+# the flange, so the flange stays high while the TCP comes right down to the
+# surface. Level runs out of *IK*, not of clearance, because holding the wrist
+# horizontal while reaching down needs the arm to fold further than joint2/joint3
+# allow at this radius.
+#
+# The old flange pair (0.080 / 0.040) is actively dangerous now: a flange held at
+# surface + 0.080 puts the fingertips at surface - 0.101, i.e. 101 mm THROUGH the
+# counter. The scripted test caught it as "the tool floor never engaged", which is
+# the same defect seen from the other end -- the floor sat so far below the arm
+# that 0.150 m of commanded descent could not reach it.
+TOPDOWN_FLOOR_M = 0.020
+LEVEL_FLOOR_M = 0.060
 
 WORLD_DOWN = np.array([0.0, 0.0, -1.0])
 
@@ -413,22 +425,17 @@ def orientation_floor(
 ) -> float:
     """How low the tool frame may be commanded, given how it is pointing.
 
-    A single constant floor cannot be right for both approaches. **On this arm the
-    interpolation runs the opposite way from the Arctos's**, and that is measured,
-    not a sign slip: see the table against ``TOPDOWN_FLOOR_M``. Level is the lower
-    floor here (0.040 m against top-down's 0.080), where on the Arctos level was the
-    *higher* one (0.200 m against 0.080) because a horizontal approach put its elbow
-    through the table. Porting that arm's constants across would have banned exactly
-    the poses this one is best at.
+    A single constant floor cannot be right for both approaches. Top-down is the
+    lower floor here (0.020 m against level's 0.060) -- see the measured ladder
+    against ``TOPDOWN_FLOOR_M``, and note this is the reverse of the flange-era
+    numbers this file used to carry.
 
-    Neither number here is a gripper clearance, because **there is no gripper**. The
-    top-down floor is where the bare flange stops tracking in the composed scene;
-    the flange cannot reach below +0.0261 m relative to the base plane at any
-    orientation, and a constrained top-down grasp bottoms out well above that.
-    Fitting the SSG-48 would hang a gripper body below the flange and raise both.
-
-    It bounds the **tool frame**, not the fingers (there are none) and not the
-    elbow, so it is a measurement-backed mitigation and not a proof of no collision.
+    **It bounds the TCP, which with the SSG-48 fitted is the fingertip plane** --
+    the lowest point of the tool and the thing that would actually hit the surface.
+    That is a real change from the bare-flange version, where the tool frame and
+    the tool point coincided and a flange floor was the only floor available. It
+    still does not bound the elbow, so it remains a measurement-backed mitigation
+    and not a proof of no collision.
     """
     rotation = np.asarray(tool_rotation, dtype=np.float64)
     reach = rotation @ np.asarray(approach_local, dtype=np.float64)

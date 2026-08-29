@@ -88,7 +88,17 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from bench_scene import TABLE_DEPTH, TABLE_LENGTH, TABLE_TOP_Z
+# The work surface is the kitchen counter now, not the packing table. The
+# counter's own footprint is what the mount and work-zone checks below are
+# against; COUNTER_* are read straight out of the scene file.
+from kitchen_scene import COUNTER_TOP_Z, SINK_BASIN_Z, is_over_the_sink
+from parol6_rail import (
+    COUNTER_BACK_X,
+    COUNTER_FRONT_X,
+    COUNTER_HALF_LENGTH_Y,
+    MOUNT_YAW_DEG,
+    Parol6RailConfig,
+)
 from parol6_robot import BASE_LINK_NAME, TOOL_LINK_NAME
 from parol6_gripper import (
     MEASURED_JAW_PAD_SPAN_M,
@@ -98,8 +108,7 @@ from parol6_gripper import (
 
 PAROL6_ROOT = "/World/Parol6"
 
-TABLE_HALF_DEPTH_X = TABLE_DEPTH / 2.0
-TABLE_HALF_LENGTH_Y = TABLE_LENGTH / 2.0
+COUNTER_DEPTH = COUNTER_FRONT_X - COUNTER_BACK_X
 
 # Measured by sampling 400k configurations of the derived URDF (parol6_probe.py),
 # relative to base_link. The radial figure is to the **bare flange**; the vendor's
@@ -131,11 +140,27 @@ WORK_ZONE_KEEP_OUT_M = 0.10
 # because the flange bottoms out at +0.0261 above the base plane.
 WORK_ZONE_GRASP_HEIGHT_M = 0.10
 
-# -0.10 centres the half-annulus on the table's depth. See the docstring for why
-# the choice is worth less here than on the Arctos: every mount covers about the
-# same 0.30 m of the table's 0.762 m depth, just in a different place.
-DEFAULT_MOUNT_X = -0.10
-DEFAULT_MOUNT_Y = 0.0
+# **Two different mounts, and they must not be conflated.**
+#
+# MEASURED_MOUNT_* is where the arm stood when WORK_ZONE_X/Y above were swept, so
+# it is what turns that absolute box back into an offset from wherever the arm
+# actually is. It is a property of the measurement and never changes.
+#
+# DEFAULT_MOUNT_* is where the arm stands now: on the rail in front of the counter,
+# read from Parol6RailConfig so the rail hardware and the arm cannot drift apart.
+#
+# These were one constant while the arm sat at the packing table's origin, which is
+# exactly why moving the mount silently shifted the whole work zone with it.
+MEASURED_MOUNT_X = -0.10
+MEASURED_MOUNT_Y = 0.0
+_RAIL = Parol6RailConfig()
+DEFAULT_MOUNT_X = _RAIL.rail_x
+DEFAULT_MOUNT_Y = _RAIL.carriage_y
+DEFAULT_MOUNT_Z = _RAIL.mount_z
+# The arm faces the counter. Its reachable set is a half-annulus about its own +X
+# and on the rail the counter is behind that, so without this the work zone points
+# out into the room. parol6_rail's docstring has the measurement behind the angle.
+DEFAULT_MOUNT_YAW_RAD = math.radians(MOUNT_YAW_DEG)
 
 # Chain nesting produced by the URDF importer, rooted at the articulation scope:
 # /Parol6_Fixed/Geometry/base_link/L1/L2/L3/L4/L5/L6.
@@ -145,92 +170,153 @@ TOOL_LINK = TOOL_LINK_NAME
 
 @dataclass(frozen=True)
 class Parol6MountConfig:
-    """Where the arm is bolted, and the geometry that follows from it."""
+    """Where the arm is bolted, and the geometry that follows from it.
+
+    The arm no longer stands on the surface it works. It stands on a rail in front
+    of the counter, yawed to face it, so ``surface_z`` is the **counter top** while
+    ``mount_z`` is the rail's mounting plane, and the two are different numbers.
+    """
 
     mount_x: float = DEFAULT_MOUNT_X
     mount_y: float = DEFAULT_MOUNT_Y
-    # The arm stands *on* the work surface, so the mounting plane is the surface.
-    # There is no plate and no beam to add, unlike the B601's carriage.
-    surface_z: float = TABLE_TOP_Z
+    mount_z: float = DEFAULT_MOUNT_Z
+    # The angle the arm is turned through about world Z. Everything mount-relative
+    # below is expressed in the arm's own frame and rotated out through this, which
+    # is the whole reason the work zone still means something once the arm turns.
+    mount_yaw: float = DEFAULT_MOUNT_YAW_RAD
+    # The surface being worked, which is no longer the surface being stood on.
+    surface_z: float = COUNTER_TOP_Z
     keep_out_radius: float = WORK_ZONE_KEEP_OUT_M
 
     def __post_init__(self) -> None:
-        if abs(self.mount_x) > TABLE_HALF_DEPTH_X:
-            raise ValueError(
-                f"mount_x {self.mount_x} is off the table (half depth {TABLE_HALF_DEPTH_X:.4f})"
-            )
-        if abs(self.mount_y) > TABLE_HALF_LENGTH_Y:
-            raise ValueError(
-                f"mount_y {self.mount_y} is off the table (half length {TABLE_HALF_LENGTH_Y:.4f})"
-            )
         if self.surface_z <= 0.0:
             raise ValueError(f"surface_z must be above the floor, got {self.surface_z}")
+        if self.mount_z <= 0.0:
+            raise ValueError(f"mount_z must be above the floor, got {self.mount_z}")
         if not 0.0 <= self.keep_out_radius < WORK_ZONE_RADIUS_M:
             raise ValueError(
                 f"keep_out_radius must be in [0, {WORK_ZONE_RADIUS_M}), "
                 f"got {self.keep_out_radius}"
             )
-        # NOT the Arctos's `reach_margin_x >= 0`. That check asserts the arm can
-        # reach the table's far edge, which this arm cannot do from any mount --
-        # see the module docstring. Asserting it would turn a measurement into a
-        # spurious configuration error. What must hold is that the working area
-        # lands on the table it is bolted to, and that is checked instead.
-        if not self.work_zone_is_on_the_table:
+        # NOT "the mount is on the work surface" -- it deliberately is not any more,
+        # and NOT the Arctos's `reach_margin_x >= 0`, which asserts the arm reaches
+        # the far edge and would reject every mount on this counter. What has to
+        # hold is that the arm can reach some of the counter at all.
+        if not self.work_zone_reaches_the_counter:
             raise ValueError(
-                f"mount ({self.mount_x}, {self.mount_y}) puts the working area off "
-                f"the table: x {self.work_zone_x} against a table half-depth of "
-                f"{TABLE_HALF_DEPTH_X:.4f}, y {self.work_zone_y} against a half-length "
-                f"of {TABLE_HALF_LENGTH_Y:.4f}"
+                f"mount ({self.mount_x}, {self.mount_y}) yawed "
+                f"{math.degrees(self.mount_yaw):.0f} deg puts the working area "
+                f"x {self.work_zone_x} y {self.work_zone_y} off the counter "
+                f"(x [{COUNTER_BACK_X}, {COUNTER_FRONT_X}], "
+                f"y +-{COUNTER_HALF_LENGTH_Y})"
             )
 
     @property
     def mount_position(self) -> tuple[float, float, float]:
-        return (float(self.mount_x), float(self.mount_y), float(self.surface_z))
+        """Where base_link's origin goes -- on the rail, not on the counter."""
+        return (float(self.mount_x), float(self.mount_y), float(self.mount_z))
+
+    @property
+    def mount_quat_wxyz(self) -> tuple[float, float, float, float]:
+        """The mount rotation, as a pure yaw about world Z."""
+        half = 0.5 * self.mount_yaw
+        return (math.cos(half), 0.0, 0.0, math.sin(half))
+
+    @property
+    def rotation_matrix(self) -> tuple[tuple[float, float, float], ...]:
+        """The mount's world rotation, as rows. A pure yaw about Z.
+
+        The solver's model is rooted at ``base_link``, so a world pose has to be
+        carried into this frame before it is handed over -- position **and**
+        orientation. While the arm was bolted flat facing world +X this was the
+        identity and every call site got away with ``world - mount``; it is not any
+        more, and a world rotation passed through unchanged asks for a pose the arm
+        cannot make, which reads as "no IK solution" rather than as a frame error.
+        """
+        cos_y, sin_y = math.cos(self.mount_yaw), math.sin(self.mount_yaw)
+        return (
+            (cos_y, -sin_y, 0.0),
+            (sin_y, cos_y, 0.0),
+            (0.0, 0.0, 1.0),
+        )
+
+    def to_local(self, x: float, y: float) -> tuple[float, float]:
+        """A world point, as an offset in the arm's own (unyawed) frame."""
+        dx, dy = x - self.mount_x, y - self.mount_y
+        cos_y, sin_y = math.cos(-self.mount_yaw), math.sin(-self.mount_yaw)
+        return cos_y * dx - sin_y * dy, sin_y * dx + cos_y * dy
+
+    def to_world(self, local_x: float, local_y: float) -> tuple[float, float]:
+        """The inverse of ``to_local``."""
+        cos_y, sin_y = math.cos(self.mount_yaw), math.sin(self.mount_yaw)
+        return (
+            self.mount_x + cos_y * local_x - sin_y * local_y,
+            self.mount_y + sin_y * local_x + cos_y * local_y,
+        )
+
+    @property
+    def _local_box(self) -> tuple[float, float, float, float]:
+        """The measured work-zone box as offsets in the arm's own frame."""
+        return (
+            WORK_ZONE_X[0] - MEASURED_MOUNT_X,
+            WORK_ZONE_X[1] - MEASURED_MOUNT_X,
+            WORK_ZONE_Y[0] - MEASURED_MOUNT_Y,
+            WORK_ZONE_Y[1] - MEASURED_MOUNT_Y,
+        )
+
+    @property
+    def _world_box(self) -> tuple[tuple[float, float], tuple[float, float]]:
+        """That box carried out to world axes -- the AABB of the rotated rectangle.
+
+        Reported, and used for reporting only. ``in_work_zone`` tests the box in the
+        arm's own frame instead, because once the mount is yawed the axis-aligned
+        hull of a rotated rectangle is strictly larger than the rectangle.
+        """
+        low_x, high_x, low_y, high_y = self._local_box
+        corners = [
+            self.to_world(cx, cy)
+            for cx in (low_x, high_x)
+            for cy in (low_y, high_y)
+        ]
+        xs = [c[0] for c in corners]
+        ys = [c[1] for c in corners]
+        return (min(xs), max(xs)), (min(ys), max(ys))
 
     @property
     def work_zone_x(self) -> tuple[float, float]:
-        """The measured working span, slid to this mount."""
-        return (
-            self.mount_x + (WORK_ZONE_X[0] - DEFAULT_MOUNT_X),
-            self.mount_x + (WORK_ZONE_X[1] - DEFAULT_MOUNT_X),
-        )
+        return self._world_box[0]
 
     @property
     def work_zone_y(self) -> tuple[float, float]:
+        return self._world_box[1]
+
+    @property
+    def work_zone_reaches_the_counter(self) -> bool:
+        """Does the working area overlap the counter at all?"""
+        (low_x, high_x), (low_y, high_y) = self._world_box
         return (
-            self.mount_y + (WORK_ZONE_Y[0] - DEFAULT_MOUNT_Y),
-            self.mount_y + (WORK_ZONE_Y[1] - DEFAULT_MOUNT_Y),
+            low_x <= COUNTER_FRONT_X
+            and high_x >= COUNTER_BACK_X
+            and low_y <= COUNTER_HALF_LENGTH_Y
+            and high_y >= -COUNTER_HALF_LENGTH_Y
         )
 
     @property
-    def work_zone_is_on_the_table(self) -> bool:
+    def counter_depth_covered(self) -> float:
+        """How much of the counter's depth the working area actually spans."""
         low_x, high_x = self.work_zone_x
-        low_y, high_y = self.work_zone_y
-        return (
-            -TABLE_HALF_DEPTH_X <= low_x
-            and high_x <= TABLE_HALF_DEPTH_X
-            and -TABLE_HALF_LENGTH_Y <= low_y
-            and high_y <= TABLE_HALF_LENGTH_Y
-        )
+        return max(0.0, min(high_x, COUNTER_FRONT_X) - max(low_x, COUNTER_BACK_X))
 
     @property
-    def max_edge_distance_x(self) -> float:
-        """Distance to the further of the two table edges across the depth."""
-        return max(
-            abs(TABLE_HALF_DEPTH_X - self.mount_x),
-            abs(-TABLE_HALF_DEPTH_X - self.mount_x),
-        )
-
-    @property
-    def covers_full_table_depth(self) -> bool:
-        """False on this arm at every mount, and reported rather than asserted."""
-        return self.max_edge_distance_x <= MAX_RADIAL_REACH_M
+    def covers_full_counter_depth(self) -> bool:
+        """False at every mount. Reported rather than asserted -- it is the arm."""
+        return self.counter_depth_covered >= COUNTER_DEPTH - 1e-9
 
     def in_work_zone(self, x: float, y: float) -> bool:
         """Is this world point inside the measured working area?
 
         **Four conditions, and the azimuth one is this arm's own.** The working
-        area is a half-annulus in front of the arm clipped to the table, so:
+        area is a half-annulus in front of the arm, so:
 
         * a bounding-box test alone hands out the box's corners, which are outside
           the annulus (the Arctos's warning, and it applies here too);
@@ -238,17 +324,18 @@ class Parol6MountConfig:
           is the larger error here -- ``joint1`` stops at +-97.4 deg and grasps stop
           solving at about +-80, so a full half of the annulus is unreachable and a
           radius test says nothing about it.
+
+        All four are applied in the arm's own frame, which is what keeps them true
+        once the mount is yawed to face the counter.
         """
-        dx = x - self.mount_x
-        dy = y - self.mount_y
-        radius = math.hypot(dx, dy)
+        local_x, local_y = self.to_local(x, y)
+        radius = math.hypot(local_x, local_y)
         if not self.keep_out_radius <= radius <= WORK_ZONE_RADIUS_M:
             return False
-        if abs(math.atan2(dy, dx)) > WORK_ZONE_AZIMUTH_RAD:
+        if abs(math.atan2(local_y, local_x)) > WORK_ZONE_AZIMUTH_RAD:
             return False
-        low_x, high_x = self.work_zone_x
-        low_y, high_y = self.work_zone_y
-        return low_x <= x <= high_x and low_y <= y <= high_y
+        low_x, high_x, low_y, high_y = self._local_box
+        return low_x <= local_x <= high_x and low_y <= local_y <= high_y
 
 
 @dataclass(frozen=True)
@@ -325,24 +412,21 @@ def find_base_link(stage: object, root: str = PAROL6_ROOT) -> str:
     raise RuntimeError(f"No {BASE_LINK_NAME!r} prim composed under {root}")
 
 
-def verify_mount_is_translation_only(
-    stage: object, config: Parol6MountConfig | None = None
-) -> float:
-    """Assert the mount adds no rotation, on the composed stage.
+def verify_mount_frame(stage: object, config: Parol6MountConfig | None = None) -> float:
+    """Assert the mount adds a pure yaw and nothing else, on the composed stage.
 
-    Teleoperation reads its stick heading in the *solver's* root frame and projects
-    it onto "the horizontal plane". That is the world horizontal plane only while
-    ``base_link``'s world orientation is identity, which holds because
-    ``build_parol6_cell`` authors a translate op and nothing else -- but the whole
-    control mapping rests on it, so it is checked rather than trusted. Returns the
-    measured rotation residual.
+    Was ``verify_mount_is_translation_only``, which asserted a translate op and no
+    rotation at all. That held while the arm was bolted flat to the surface it
+    worked; on the rail it faces the counter, so a rotation is now *required* and
+    the property to guard is that it is a **yaw about world Z** -- no roll, no
+    pitch, and the exact angle the config asked for. Returns the residual.
 
-    The direct analogue of the B601's ``controller_pose_to_root()``, which
-    ``CLAUDE.md`` keeps as "the guard that would fire immediately if that joint
-    origin ever picked up a rotation again". It matters more on this arm than on the
-    Arctos: the working area here is a half-annulus that faces world +X, so yawing
-    the mount would move *which half of the table the arm can reach*, and
-    ``in_work_zone()`` would go on answering about the old one.
+    Teleoperation reads its stick heading in the solver's root frame and projects
+    it onto "the horizontal plane", which is the world horizontal plane only while
+    the mount's rotation is about Z. The work-zone azimuth test and the tool-height
+    floor rest on the same thing. The direct analogue of the B601's
+    ``controller_pose_to_root()``, which ``CLAUDE.md`` keeps as "the guard that
+    would fire immediately if that joint origin ever picked up a rotation again".
     """
     from pxr import UsdGeom
 
@@ -353,10 +437,10 @@ def verify_mount_is_translation_only(
 
     ops = UsdGeom.Xformable(prim).GetOrderedXformOps()
     op_names = [op.GetOpName() for op in ops]
-    if op_names != ["xformOp:translate"]:
+    if op_names != ["xformOp:translate", "xformOp:orient"]:
         raise RuntimeError(
-            f"{PAROL6_ROOT} must carry exactly one translate op for the solver "
-            f"frame to stay world-aligned, found {op_names}"
+            f"{PAROL6_ROOT} must carry exactly a translate then an orient op for the "
+            f"solver frame to stay world-aligned, found {op_names}"
         )
     authored = tuple(float(v) for v in ops[0].Get())
     expected = config.mount_position
@@ -365,20 +449,26 @@ def verify_mount_is_translation_only(
 
     base_path = find_base_link(stage)
     transform = UsdGeom.Xformable(stage.GetPrimAtPath(base_path)).ComputeLocalToWorldTransform(0.0)
+    cos_y, sin_y = math.cos(config.mount_yaw), math.sin(config.mount_yaw)
+    wanted = (
+        (cos_y, sin_y, 0.0),
+        (-sin_y, cos_y, 0.0),
+        (0.0, 0.0, 1.0),
+    )
     residual = max(
-        abs(float(transform[row][col]) - (1.0 if row == col else 0.0))
+        abs(float(transform[row][col]) - wanted[row][col])
         for row in range(3)
         for col in range(3)
     )
-    if residual > 1e-9:
+    if residual > 1e-6:
         raise RuntimeError(
-            f"{base_path} composed with a rotation (residual {residual:.3e}); the "
-            "teleop stick mapping, the work-zone azimuth test and the tool-height "
-            "floor all assume world axes"
+            f"{base_path} did not compose as a pure {math.degrees(config.mount_yaw):.1f} deg "
+            f"yaw about world Z (residual {residual:.3e}); the teleop stick mapping, the "
+            "work-zone azimuth test and the tool-height floor all assume that"
         )
     print(
-        f"[parol6_scene] PASS: mount is translation-only "
-        f"(1 xform op, rotation residual {residual:.6f})",
+        f"[parol6_scene] PASS: mount is a pure yaw about Z "
+        f"({math.degrees(config.mount_yaw):.1f} deg, residual {residual:.9f})",
         flush=True,
     )
     return residual
@@ -398,7 +488,8 @@ def build_parol6_cell(
     The imported asset's root link is ``base_link`` -- upstream's ``world`` link and
     its fixed joint are stripped by ``parol6_robot`` -- and its URDF origin is the
     underside of the base casting, so placing the referenced prim at the mount point
-    is the whole mounting step: no re-posing of inner prims, and no rotation.
+    and turning it to face the counter is the whole mounting step: no re-posing of
+    inner prims, and no rotation other than the yaw.
     """
     from isaacsim.core.utils.stage import add_reference_to_stage
     from pxr import Gf, Sdf, UsdGeom
@@ -412,6 +503,10 @@ def build_parol6_cell(
     xformable = UsdGeom.Xformable(robot_prim)
     xformable.ClearXformOpOrder()
     xformable.AddTranslateOp().Set(Gf.Vec3d(*config.mount_position))
+    # A yaw, and only a yaw: the arm has to face the counter it stands in front of.
+    # verify_mount_frame() re-reads this off the composed stage.
+    quat_w, quat_x, quat_y, quat_z = config.mount_quat_wxyz
+    xformable.AddOrientOp().Set(Gf.Quatf(quat_w, Gf.Vec3f(quat_x, quat_y, quat_z)))
 
     # Searched for, not guessed: the importer puts PhysicsArticulationRootAPI on an
     # intermediate scope rather than on base_link. See find_articulation_root.
@@ -429,19 +524,20 @@ def build_parol6_cell(
     )
     zone_x, zone_y = info.config.work_zone_x, info.config.work_zone_y
     print(
-        f"[parol6_scene] PAROL6 bolted at {info.mount_position} on a work surface at "
+        f"[parol6_scene] PAROL6 mounted at {info.mount_position} yawed "
+        f"{math.degrees(config.mount_yaw):.0f} deg to face a work surface at "
         f"z={config.surface_z:.5f}; measured working zone "
         f"x [{zone_x[0]:+.2f}, {zone_x[1]:+.2f}] y [{zone_y[0]:+.2f}, {zone_y[1]:+.2f}] "
         f"at a {WORK_ZONE_GRASP_HEIGHT_M:.2f} m grasp height, "
         f"azimuth +-{math.degrees(WORK_ZONE_AZIMUTH_RAD):.0f} deg",
         flush=True,
     )
-    if not config.covers_full_table_depth:
+    if not config.covers_full_counter_depth:
         print(
-            f"[parol6_scene] NOTE: the far table edge is {config.max_edge_distance_x:.3f} m "
-            f"away against a {MAX_RADIAL_REACH_M:.4f} m reach, so this arm covers about "
-            f"{zone_x[1] - zone_x[0]:.2f} m of the table's {TABLE_DEPTH:.3f} m depth. "
-            "No mount fixes that; it is the arm.",
+            f"[parol6_scene] NOTE: this cell covers {config.counter_depth_covered:.2f} m of the "
+            f"counter's {COUNTER_DEPTH:.3f} m depth, a band along its front edge. The arm "
+            f"reaches {MAX_RADIAL_REACH_M:.4f} m and the standoff spends part of it; no mount "
+            "or height fixes that.",
             flush=True,
         )
     return info
@@ -467,6 +563,12 @@ MIN_GRASP_CUBE_SIZE_M = 0.010
 # Mid-annulus and 0.04 m outboard of the teleop home radius, so the operator has a
 # short drive out and down to it rather than starting on top of it.
 DEFAULT_GRASP_CUBE_RADIUS_M = 0.22
+# **Not 0, and the sink is why.** Straight ahead of the arm at this radius is over
+# the basin, where the cube drops 0.164 m instead of resting on the counter. -45
+# swings it onto solid worktop with 0.10 m of margin, still mid-annulus and still
+# well inside the +-80 deg span. It was 0 while the arm stood elsewhere on the
+# counter and pointed the other way; moving the mount moved this with it.
+DEFAULT_GRASP_CUBE_AZIMUTH_DEG = -45.0
 
 # Densities to compare a cube against when reporting one. A 1 kg cube that fits
 # these jaws is denser than any of them, which is a fact about the exercise rather
@@ -520,7 +622,7 @@ class GraspCubeConfig:
     # and this is the parameterisation that can be checked against it. The world
     # point follows from a mount via world_position().
     radius: float = DEFAULT_GRASP_CUBE_RADIUS_M
-    azimuth_deg: float = 0.0
+    azimuth_deg: float = DEFAULT_GRASP_CUBE_AZIMUTH_DEG
     # The table authors 0.9/0.8 and PhysX combines the two bodies' materials, so
     # leaving this unauthored would fall back to the engine default on the cube's
     # side of every contact -- including the one that has to hold 1 kg. CLAUDE.md
@@ -598,9 +700,14 @@ class GraspCubeConfig:
     def world_position(self, mount: Parol6MountConfig) -> tuple[float, float, float]:
         """Centre of the cube in world coordinates, resting on ``mount``'s surface."""
         angle = math.radians(self.azimuth_deg)
+        # Through to_world(): radius and azimuth are in the ARM's frame, and the arm
+        # is yawed to face the counter it stands in front of.
+        world_x, world_y = mount.to_world(
+            self.radius * math.cos(angle), self.radius * math.sin(angle)
+        )
         return (
-            float(mount.mount_x + self.radius * math.cos(angle)),
-            float(mount.mount_y + self.radius * math.sin(angle)),
+            float(world_x),
+            float(world_y),
             float(mount.surface_z + self.resting_center_z_offset),
         )
 

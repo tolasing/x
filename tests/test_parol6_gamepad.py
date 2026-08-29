@@ -357,17 +357,23 @@ def test_an_unreachable_target_rebases_onto_what_the_solver_delivered(urdf_path,
 # --------------------------------------------------------------------------
 
 
-def test_driving_down_cannot_push_the_tool_through_the_bench(urdf_path, gripper):
-    """The bound is the ORIENTATION-AWARE floor, not the top-down constant.
+def test_driving_down_cannot_push_the_tool_point_through_the_bench(urdf_path, gripper):
+    """The bound is the ORIENTATION-AWARE floor, applied to the TOOL POINT.
 
-    Asserting against ``TOOL_FLOOR_Z`` -- which is what the Arctos version does --
-    fails here by 1 mm, and the failure is the guard working rather than leaking.
-    Driving straight down tilts the wrist off vertical as the arm folds, and on
-    this arm the floor FALLS as that happens (0.080 m top-down to 0.040 m level),
-    so a tool legitimately below the top-down constant is still above its own
-    floor. Measured over this descent: the worst (tool_z - its own floor) is
-    +0.0000 mm and the lowest commanded height is exactly the level floor. The arm
-    rides its floor down and stops on it.
+    Two things changed here together, and the second is the substantive one.
+
+    The floor now bounds the **TCP** -- the SSG-48's fingertip plane -- rather than
+    the flange. On a bare arm the two coincided; with the gripper fitted the
+    fingertips hang 0.1811 m below the flange, so bounding the flange left the
+    fingers 0.101 m through the counter. This test therefore watches
+    ``target_translation`` (the commanded point) rather than
+    ``tool_target_translation()`` (the flange), which is now legitimately free to
+    go wherever the wrist puts it.
+
+    And the floor RISES as the wrist levels (0.020 m top-down to 0.100 m level),
+    the reverse of the flange-era numbers. Driving straight down tilts the wrist
+    off vertical as the arm folds, so the tool point rides a floor that climbs
+    under it and stops on it.
     """
     _, controller = make_controller(
         urdf_path,
@@ -379,17 +385,26 @@ def test_driving_down_cannot_push_the_tool_through_the_bench(urdf_path, gripper)
     lowest = float("inf")
     for _ in range(600):
         controller.step(DT)
-        world_tool_z = controller.tool_target_translation()[2] + MOUNT[2]
+        world_point_z = controller.target_translation[2] + MOUNT[2]
         own_floor = controller.floor_z_solver(controller.target_rotation) + MOUNT[2]
-        assert world_tool_z >= own_floor - 1e-9
-        # ...and the level floor is the hard bound underneath every orientation.
-        assert world_tool_z >= LEVEL_FLOOR_Z - 1e-9
-        lowest = min(lowest, world_tool_z)
+        assert world_point_z >= own_floor - 1e-9
+        # ...and the top-down floor is the hard bound underneath every orientation,
+        # because it is now the LOWER of the two.
+        assert world_point_z >= TOOL_FLOOR_Z - 1e-9
+        lowest = min(lowest, world_point_z)
         engaged |= controller.last_floor_clamped
     assert engaged, "the floor never engaged, so this proved nothing"
-    assert lowest < TOOL_FLOOR_Z, (
-        "the descent never went below the top-down constant, so it never exercised "
-        "the orientation-aware branch this test exists for"
+    # The wrist tilts off vertical as the arm folds, so the floor CLIMBS under the
+    # descending tool and stops it above the top-down constant. That gap is the
+    # orientation-aware branch doing something: a flat floor would have let it all
+    # the way down to TOOL_FLOOR_Z.
+    assert lowest > TOOL_FLOOR_Z + 1e-6, (
+        "the descent reached the top-down constant, so the orientation-aware branch "
+        "never bound anything"
+    )
+    assert lowest == pytest.approx(LEVEL_FLOOR_Z), (
+        "the tool should come to rest exactly on the floor for the orientation it "
+        "ends up in, which for this descent is level"
     )
 
 
@@ -400,7 +415,7 @@ def test_the_flat_floor_option_uses_the_constant_clearance(urdf_path, gripper):
     )
 
 
-def test_the_default_floor_falls_when_the_wrist_is_level(urdf_path, gripper):
+def test_the_default_floor_rises_when_the_wrist_is_level(urdf_path, gripper):
     from parol6_probe import level_rotation, topdown_rotation
 
     _, controller = make_controller(urdf_path, gripper)
@@ -408,9 +423,11 @@ def test_the_default_floor_falls_when_the_wrist_is_level(urdf_path, gripper):
     level = controller.floor_z_solver(level_rotation(0.0, gripper))
     assert topdown == pytest.approx(TOOL_FLOOR_Z - MOUNT[2])
     assert level == pytest.approx(LEVEL_FLOOR_Z - MOUNT[2])
-    # FALLS, not rises -- the reverse of the Arctos, and measured. See
+    # RISES as the wrist levels. These are TCP floors now, not the flange floors
+    # this assertion was written against, and the direction flipped with them:
+    # top-down reaches lower because the fingertips hang below the flange. See
     # parol6_teleop_math.TOPDOWN_FLOOR_M for the clearance ladder behind it.
-    assert level < topdown
+    assert topdown < level
 
 
 # --------------------------------------------------------------------------

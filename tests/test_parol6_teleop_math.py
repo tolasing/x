@@ -333,25 +333,25 @@ def test_orientation_floor_hits_the_measured_endpoints(flange):
     assert level == pytest.approx(tm.LEVEL_FLOOR_M)
 
 
-def test_the_floor_FALLS_as_the_wrist_levels_unlike_the_arctos(flange):
-    """The interpolation runs the OPPOSITE way from the Arctos's, by measurement.
+def test_the_floor_RISES_as_the_wrist_levels(flange):
+    """The direction is asserted rather than left implicit, because it has flipped.
 
-    There, level was the higher floor (0.200 m against 0.080) because a horizontal
-    approach drove the arm's own elbow through the table. Measured on this arm's
-    composed scene, level tracks cleanly to 0.040 m while top-down bottoms out at
-    0.080 -- so the floor falls rather than rises. Porting that arm's constants
-    across would have banned exactly the poses this one is best at, which is why
-    the direction is asserted rather than left implicit.
+    It used to fall (0.080 top-down to 0.040 level) while these were **flange**
+    floors on a bare arm. Re-measured as **TCP** floors with the SSG-48 fitted, it
+    rises: top-down never stalls down to 0.020 m, because the fingertips hang
+    0.1811 m below the flange and reach the surface while the flange stays high,
+    whereas level runs out of IK below 0.080 m. Both numbers come from
+    ``parol6_sim_check.py --clearance-sweep``; see ``TOPDOWN_FLOOR_M``.
     """
     base = topdown_rotation(0.0, flange)
     floors = [
         tm.orientation_floor(rot_x(angle) @ base, flange.approach)
         for angle in np.linspace(0.0, math.pi / 2, 20)
     ]
-    assert all(later <= earlier + 1e-12 for earlier, later in zip(floors, floors[1:]))
+    assert all(later >= earlier - 1e-12 for earlier, later in zip(floors, floors[1:]))
     assert floors[0] == pytest.approx(tm.TOPDOWN_FLOOR_M)
     assert floors[-1] == pytest.approx(tm.LEVEL_FLOOR_M)
-    assert tm.LEVEL_FLOOR_M < tm.TOPDOWN_FLOOR_M
+    assert tm.TOPDOWN_FLOOR_M < tm.LEVEL_FLOOR_M
 
 
 def test_a_wrist_pointing_up_gets_the_level_floor_not_a_negative_one(flange):
