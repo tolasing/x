@@ -68,6 +68,17 @@ SPILL_ROOT = "/World/Spill"
 PARTICLE_SYSTEM_PATH = f"{SPILL_ROOT}/ParticleSystem"
 PBD_MATERIAL_PATH = f"{SPILL_ROOT}/Water"
 LIQUID_POINTS_PATH = f"{SPILL_ROOT}/Liquid"
+
+
+def liquid_points_path(index: int = 0) -> str:
+    """Path of patch ``index``'s particle set.
+
+    **One particle system, many sets.** ``add_physx_particleset_points`` takes the
+    system as an argument, so every patch shares ``PARTICLE_SYSTEM_PATH`` and only the
+    point sets multiply -- which is what keeps the offsets, the material and the GPU
+    buffers single-sourced across the whole spill.
+    """
+    return f"{SPILL_ROOT}/Liquid{int(index):02d}"
 DIRT_ROOT = f"{SPILL_ROOT}/Dirt"
 DIRT_PHYSICS_MATERIAL_PATH = f"{SPILL_ROOT}/DirtPhysicsMaterial"
 
@@ -381,6 +392,18 @@ class SpillConfig:
     # sponge's own 90 mm band at +0.130..+0.220 -- inside the basin at both ends.
     radius: float = 0.233
     azimuth_deg: float = -31.0
+    # **Where the CARRIAGE has to be to work this patch**, along world Y.
+    #
+    # The radius and azimuth above are about the shoulder, and the shoulder rides the
+    # rail -- 1.3713 m either way. So a patch is fully specified by "slide the
+    # carriage to here, then it is at this radius and azimuth", which is also exactly
+    # the sequence the operator performs. 0.0 is rail centre and reproduces the single
+    # patch every measured number here was taken against.
+    #
+    # Note only the patch at rail centre can be pushed straight into the sink: the
+    # basin spans y -0.6647..+0.0551 and does not travel. A patch further down the
+    # counter has to be swept along it first, which is a much longer job.
+    carriage_y: float = 0.0
     # Footprint on the worktop, and how many particle layers deep. Two layers reads as
     # a spill rather than a film while keeping the count small.
     # **0.06, and the sponge is why -- twice over.** The sponge is 0.090 m along the
@@ -520,10 +543,25 @@ class SpillConfig:
         """kg/m3 this mass and spacing imply. Reported, never used to derive anything."""
         return float(self.particle_mass) / (self.particle_spacing ** 3)
 
+    def mount_at_patch(self, mount):
+        """``mount`` with the shoulder slid to this patch's carriage position.
+
+        Everything polar here is about the SHOULDER, which rides the rail, so a patch
+        away from rail centre is only meaningful against the mount the arm will
+        actually have when it works that patch. ``parol6_teleop._live_mount`` does the
+        same thing from the live joint; this is its authoring-time twin.
+        """
+        from dataclasses import replace
+
+        return replace(mount, mount_y=float(self.carriage_y))
+
     def world_center(self, mount) -> tuple[float, float]:
         """Centre of the puddle on the worktop, in world coordinates."""
         angle = math.radians(self.azimuth_deg)
-        return mount.to_world(self.radius * math.cos(angle), self.radius * math.sin(angle))
+        at_patch = self.mount_at_patch(mount)
+        return at_patch.to_world(
+            self.radius * math.cos(angle), self.radius * math.sin(angle)
+        )
 
     def particle_positions(self, mount, surface_z: float) -> list[tuple[float, float, float]]:
         """The seeded grid, in world coordinates, resting on ``surface_z``.
@@ -531,7 +569,7 @@ class SpillConfig:
         The first layer sits one fluid rest offset above the surface so the puddle
         starts in contact rather than dropping into it.
         """
-        center_x, center_y = self.world_center(mount)
+        center_x, center_y = self.world_center(mount)  # already at the patch carriage
         dim_x, dim_y, dim_z = self.grid_dims
         spacing = self.particle_spacing
         low_x = center_x - 0.5 * (dim_x - 1) * spacing
@@ -582,6 +620,7 @@ class SpillConfig:
         while it settles and a seed-time snapshot is not a promise about where it ends
         up.
         """
+        at_patch = self.mount_at_patch(mount)
         center_x, center_y = self.world_center(mount)
         seeds = self.particle_positions(mount, mount.surface_z)
         over_sink = [p for p in seeds if is_over_the_sink(p[0], p[1])]
@@ -593,14 +632,15 @@ class SpillConfig:
                 f"footprint is {self.span_x:.3f} x {self.span_y:.3f} m; seed it on solid "
                 "worktop and let the arm push it in"
             )
-        if not mount.in_work_zone(center_x, center_y):
+        if not at_patch.in_work_zone(center_x, center_y):
             raise ValueError(
                 f"the puddle centre ({center_x:+.3f}, {center_y:+.3f}) is outside the "
                 f"measured work zone (radius {self.radius:.3f} m, azimuth "
-                f"{self.azimuth_deg:+.1f} deg). That zone is a HALF-ANNULUS about the "
+                f"{self.azimuth_deg:+.1f} deg) even with the carriage at "
+                f"{self.carriage_y:+.3f} m. That zone is a HALF-ANNULUS about the "
                 "shoulder -- radius, azimuth and the box clip all have to pass"
             )
-        unreachable = [p for p in seeds if not mount.in_work_zone(p[0], p[1])]
+        unreachable = [p for p in seeds if not at_patch.in_work_zone(p[0], p[1])]
         if unreachable:
             print(
                 f"[kitchen_spill] NOTE: {len(unreachable)} of {len(seeds)} seeded particles "
@@ -622,26 +662,20 @@ class SpillInfo:
     particle_count: int
     config: SpillConfig = field(repr=False, default_factory=SpillConfig)
 
+def _ensure_particle_system(stage: object, config: "SpillConfig") -> None:
+    """Author the one particle system, its material and its post-processing.
 
-def build_spill(stage: object, mount, config: SpillConfig | None = None) -> SpillInfo:
-    """Author a PBD water puddle resting on the work surface.
-
-    Must run before ``World()``/``world.reset()``, like everything else physical on
-    this stage: a physics tensor view created after PhysX initializes them is
-    invalidated.
-
-    The ``UsdGeom.Points`` prim is deliberately authored with **no transform ops at
-    all**, so the ``points`` attribute PhysX writes back each step is already in world
-    coordinates and ``sink_score`` can consume it directly. A stray xform op here
-    would offset every measurement silently, so it is asserted rather than assumed.
+    **One system, many point sets.** ``add_physx_particleset_points`` takes the system
+    as an argument, so every patch of the spill shares this -- which is what keeps the
+    offsets, the PBD material and the isosurface single-sourced across the whole mess
+    rather than being re-derived per patch. Returns immediately if it already exists,
+    so the caller can just call it per patch.
     """
     from omni.physx.scripts import particleUtils, physicsUtils
-    from pxr import Gf, Sdf, UsdGeom, UsdShade
+    from pxr import Gf, Sdf, UsdShade
 
-    config = config or SpillConfig()
-    config.validate_placement(mount)
-
-    UsdGeom.Xform.Define(stage, Sdf.Path(SPILL_ROOT))
+    if stage.GetPrimAtPath(Sdf.Path(PARTICLE_SYSTEM_PATH)).IsValid():
+        return
 
     scene_path = Sdf.Path("/World/PhysicsScene")
     if not stage.GetPrimAtPath(scene_path).IsValid():
@@ -726,16 +760,46 @@ def build_spill(stage: object, mount, config: SpillConfig | None = None) -> Spil
             stage, Sdf.Path(PARTICLE_SYSTEM_PATH), scale=5.0, min=1.0, max=2.0
         )
 
+
+def build_spill(
+    stage: object, mount, config: SpillConfig | None = None, *, index: int = 0
+) -> SpillInfo:
+    """Author one patch of PBD water resting on the work surface.
+
+    Must run before ``World()``/``world.reset()``, like everything else physical on
+    this stage: a physics tensor view created after PhysX initializes them is
+    invalidated.
+
+    Call it once per patch with a distinct ``index``; the particle system, its
+    material and its post-processing are authored on the first call and shared.
+
+    The ``UsdGeom.Points`` prim is deliberately authored with **no transform ops at
+    all**, so the ``points`` attribute PhysX writes back each step is already in world
+    coordinates and ``sink_score`` can consume it directly. A stray xform op here
+    would offset every measurement silently, so it is asserted rather than assumed.
+    """
+    from omni.physx.scripts import particleUtils
+    from pxr import Gf, Sdf, UsdGeom
+
+    config = config or SpillConfig()
+    config.validate_placement(mount)
+
+    UsdGeom.Xform.Define(stage, Sdf.Path(SPILL_ROOT))
+    _ensure_particle_system(stage, config)
+    points_path = liquid_points_path(index)
+
     positions = config.particle_positions(mount, mount.surface_z)
     points = particleUtils.add_physx_particleset_points(
         stage,
-        Sdf.Path(LIQUID_POINTS_PATH),
+        Sdf.Path(points_path),
         [Gf.Vec3f(*p) for p in positions],
         [Gf.Vec3f(0.0)] * len(positions),
         [config.fluid_rest_offset * 2.0] * len(positions),
         Sdf.Path(PARTICLE_SYSTEM_PATH),
         self_collision=True,
         fluid=True,
+        # Patches share a group so they merge into one body of liquid if the operator
+        # ever pushes two together, which is what real puddles do.
         particle_group=0,
         particle_mass=float(config.particle_mass),
         density=0.0,
@@ -745,52 +809,63 @@ def build_spill(stage: object, mount, config: SpillConfig | None = None) -> Spil
     ops = UsdGeom.Xformable(points.GetPrim()).GetOrderedXformOps()
     if ops:
         raise RuntimeError(
-            f"{LIQUID_POINTS_PATH} carries transform ops {[op.GetOpName() for op in ops]}. "
+            f"{points_path} carries transform ops {[op.GetOpName() for op in ops]}. "
             "The points attribute is read back as world coordinates by sink_score, and an "
             "xform op here would offset every measurement without reporting anything"
         )
 
     center = config.world_center(mount)
-    print(
-        f"[kitchen_spill] puddle at ({center[0]:+.3f}, {center[1]:+.3f}) on the worktop: "
-        f"{config.particle_count} particles, {config.span_x * 1000:.0f}x{config.span_y * 1000:.0f} mm "
-        f"x {config.layers} layers, {config.total_mass * 1000:.0f} g, spacing "
-        f"{config.particle_spacing * 1000:.1f} mm, particle contact offset "
-        f"{config.particle_contact_offset * 1000:.1f} mm (fluid rest "
-        f"{config.fluid_rest_offset * 1000:.1f} mm)",
-        flush=True,
-    )
     deliverable = config.deliverable_fraction(mount)
     print(
-        f"[kitchen_spill] the sink's near lip is {center[1] - SINK_OPENING_Y[1]:.3f} m away "
-        f"in -Y, and {deliverable * 100:.0f}% of the puddle sits on x-columns that cross the "
-        f"basin ({SINK_OPENING_X[0]:+.3f}..{SINK_OPENING_X[1]:+.3f}) -- a straight push "
-        f"cannot deliver the rest",
+        f"[kitchen_spill] puddle {index} at ({center[0]:+.3f}, {center[1]:+.3f}) with the "
+        f"carriage at {config.carriage_y:+.3f}: {config.particle_count} particles, "
+        f"{config.span_x * 1000:.0f}x{config.span_y * 1000:.0f} mm x {config.layers} "
+        f"layer(s), {config.total_mass * 1000:.0f} g, spacing "
+        f"{config.particle_spacing * 1000:.1f} mm, particle contact offset "
+        f"{config.particle_contact_offset * 1000:.1f} mm",
         flush=True,
     )
+    # Which way the basin is, and how far. **Signed, and named**: the basin spans
+    # y -0.6647..+0.0551 and does not travel, so a patch below it needs pushing in +Y
+    # and one above it in -Y. Printing "-Y" for every patch was wrong for exactly the
+    # ones furthest from the sink, which are the ones an operator most needs told.
+    if center[1] > SINK_OPENING_Y[1]:
+        gap, direction = center[1] - SINK_OPENING_Y[1], "-Y"
+    elif center[1] < SINK_OPENING_Y[0]:
+        gap, direction = SINK_OPENING_Y[0] - center[1], "+Y"
+    else:
+        gap, direction = 0.0, "none -- it is already level with the basin"
     print(
-        "[kitchen_spill] isosurface on (with smoothing and anisotropy): the puddle "
-        "renders as an extracted surface rather than as the solver's own spheres"
-        if config.isosurface
-        else "[kitchen_spill] isosurface OFF: the puddle renders as the solver spheres it is",
+        f"[kitchen_spill]   the basin is {gap * 1000:.0f} mm away, push {direction}; "
+        f"{deliverable * 100:.0f}% of the patch sits on x-columns that cross it "
+        f"({SINK_OPENING_X[0]:+.3f}..{SINK_OPENING_X[1]:+.3f})"
+        + ("" if deliverable > 0.99 else " -- a straight push cannot deliver the rest"),
         flush=True,
     )
-    print(
-        f"[kitchen_spill] that implies {config.density:.0f} kg/m3 against water's "
-        f"{WATER_DENSITY:.0f}; the mass is authored, not derived from a density, and this "
-        "line reports the consequence rather than hiding it",
-        flush=True,
-    )
+    if index == 0:
+        print(
+            f"[kitchen_spill] {config.density:.0f} kg/m3 against water's {WATER_DENSITY:.0f}; "
+            "the mass is authored, not derived from a density, and this line reports the "
+            "consequence rather than hiding it",
+            flush=True,
+        )
+        print(
+            "[kitchen_spill] isosurface on (with smoothing and anisotropy): the puddle "
+            "renders as an extracted surface rather than as the solver's own spheres"
+            if config.isosurface
+            else "[kitchen_spill] isosurface OFF: the puddle renders as the solver spheres it is",
+            flush=True,
+        )
     return SpillInfo(
         particle_system_path=PARTICLE_SYSTEM_PATH,
-        points_path=LIQUID_POINTS_PATH,
+        points_path=points_path,
         center=(float(center[0]), float(center[1])),
         particle_count=config.particle_count,
         config=config,
     )
 
 
-def read_particle_positions(stage: object, points_path: str = LIQUID_POINTS_PATH):
+def read_particle_positions(stage: object, points_path: str | None = None):
     """The live particle positions, as a list of ``(x, y, z)`` world tuples.
 
     World, because ``build_spill`` asserts the points prim carries no transform ops.
@@ -803,14 +878,34 @@ def read_particle_positions(stage: object, points_path: str = LIQUID_POINTS_PATH
     """
     from pxr import UsdGeom
 
-    prim = stage.GetPrimAtPath(points_path)
-    if not prim or not prim.IsValid():
-        return []
-    attribute = UsdGeom.Points(prim).GetPointsAttr()
-    if not attribute:
-        return []
-    value = attribute.Get()
-    return [] if value is None else [(float(p[0]), float(p[1]), float(p[2])) for p in value]
+    if points_path is not None:
+        paths = [points_path]
+    else:
+        # Every patch, gathered. The spill is one population as far as the score is
+        # concerned -- an operator who pushes two puddles together has one puddle.
+        root = stage.GetPrimAtPath(SPILL_ROOT)
+        paths = (
+            [
+                str(child.GetPath())
+                for child in root.GetChildren()
+                if child.GetName().startswith("Liquid")
+            ]
+            if root and root.IsValid()
+            else []
+        )
+    gathered = []
+    for path in sorted(paths):
+        prim = stage.GetPrimAtPath(path)
+        if not prim or not prim.IsValid():
+            continue
+        attribute = UsdGeom.Points(prim).GetPointsAttr()
+        if not attribute:
+            continue
+        value = attribute.Get()
+        if value is None:
+            continue
+        gathered.extend((float(q[0]), float(q[1]), float(q[2])) for q in value)
+    return gathered
 
 
 # --------------------------------------------------------------------------------
@@ -945,6 +1040,7 @@ def build_dirt(
     config: DirtConfig | None = None,
     *,
     mount=None,
+    index: int = 0,
 ) -> DirtInfo:
     """Author the loose crumbs, resting on the work surface.
 
@@ -973,8 +1069,8 @@ def build_dirt(
     positions = config.world_positions(center, surface_z)
     paths: list[str] = []
     half = 0.5 * float(config.size)
-    for index, position in enumerate(positions):
-        path = f"{DIRT_ROOT}/Crumb{index:02d}"
+    for i, position in enumerate(positions):
+        path = f"{DIRT_ROOT}/Crumb{int(index):02d}_{i:02d}"
         cube = UsdGeom.Cube.Define(stage, Sdf.Path(path))
         cube.CreateSizeAttr(float(config.size))
         cube.CreateExtentAttr([Gf.Vec3f(-half, -half, -half), Gf.Vec3f(half, half, half)])

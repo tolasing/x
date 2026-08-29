@@ -2,9 +2,18 @@
 
 The `gamepad` branch's kitchen scene, brought across unchanged except that the
 B601 is gone. `assets/kitchen/counter_with_sink.usda` is that branch's own file
-with its `reBot_B601_DM` prim removed and nothing else touched, so the counter,
-the sink, the blue grid environment, the bowl and the onion all compose at
-exactly the transforms they had there. The PAROL6 is referenced onto it at
+with its `reBot_B601_DM` prim removed, so the counter, the sink, the blue grid
+environment and the bowl all compose at exactly the transforms they had there.
+
+**One further edit since:** the onion is now a zucchini, at the same transform and
+scaled 0.70. The onion is 80-95 mm across and the SSG-48's jaws open to a measured
+47.4 mm, so it was set dressing the arm could never pick up -- the same objection
+`CLAUDE.md` raises against this gripper and a mug body. The zucchini asset is
+205 x 52 mm at native scale, which is still too fat; 0.70 makes it **144 mm long
+and 36.3 mm across**, matching the width the sponge already proves these jaws close
+on. Its origin sits at its base and its long axis is local X, so it drops straight
+into the onion's transform. It composes with `RigidBodyAPI`, so it is a free body
+like the onion was, not scenery. The PAROL6 is referenced onto it at
 runtime, at the spot the B601 used to occupy.
 
 The two vendored SimReady bundles it references (`counter_a01/`,
@@ -114,6 +123,14 @@ def is_over_the_sink(x: float, y: float) -> bool:
     )
 ROBOT_MOUNT_XY = (0.003746023867279291, 0.6600190997123718)
 
+# The produce on the worktop, and the width the SSG-48 can actually close on.
+# `parol6_gripper` measures the fingertip gap at 0.0474 m and `parol6_scene` takes
+# 3 mm of clearance a side off it; that number is duplicated here rather than
+# imported because this module is arm-agnostic and must stay importable without the
+# PAROL6 stack. verify_produce() reports rather than raises if it drifts.
+PRODUCE_PATH = f"{KITCHEN_ROOT}/sm_food_produce_zucchini_a01_01"
+GRASPABLE_WIDTH_M = 0.0414
+
 
 def ensure_kitchen_assets() -> Path:
     """Fetch both SimReady bundles into ``assets/kitchen/``; return the scene file."""
@@ -201,6 +218,49 @@ def _anchor_fixture_to_world(stage: object, prim_path: str, joint_path: str) -> 
     print(f"[kitchen_scene] anchored {prim_path} via {joint_path}", flush=True)
 
 
+def verify_produce(stage: object) -> tuple[float, float, float]:
+    """Assert the produce composed, and report whether the jaws could close on it.
+
+    The onion this replaced was 80-95 mm across against a 47.4 mm jaw opening, i.e.
+    scenery the arm could never pick up. The zucchini is here to be graspable, so the
+    thing worth checking is not that a prim exists but that it is still **narrow
+    enough** -- a payload that silently reverts to native scale is 52 mm and back to
+    being scenery, and nothing else in this scene would notice.
+
+    Raises if it did not compose at all (a remote payload that 404s composes as an
+    empty prim, with no error anywhere), and reports the width otherwise.
+    """
+    from pxr import Usd, UsdGeom
+
+    prim = stage.GetPrimAtPath(PRODUCE_PATH)
+    if not prim or not prim.IsValid():
+        raise RuntimeError(
+            f"the produce did not compose at {PRODUCE_PATH}. Its payload is fetched from "
+            "the SimReady bucket at load time, so this is usually a network failure or a "
+            "renamed upstream asset rather than a scene error"
+        )
+    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default", "render", "proxy", "guide"])
+    box = cache.ComputeWorldBound(prim).ComputeAlignedRange()
+    size = tuple(float(box.GetMax()[i] - box.GetMin()[i]) for i in range(3))
+    if max(size) <= 0.0:
+        raise RuntimeError(
+            f"{PRODUCE_PATH} composed with an empty bound, so its payload resolved to "
+            "nothing. USD reports no error for a payload it cannot fetch"
+        )
+    width = sorted(size)[1]
+    verdict = (
+        f"the jaws close on it ({GRASPABLE_WIDTH_M * 1000:.1f} mm max)"
+        if width <= GRASPABLE_WIDTH_M
+        else f"TOO FAT for the jaws' {GRASPABLE_WIDTH_M * 1000:.1f} mm -- it is scenery, not a target"
+    )
+    print(
+        f"[kitchen_scene] produce composed at {PRODUCE_PATH}: "
+        f"{max(size) * 1000:.0f} mm long, {width * 1000:.1f} mm across -- {verdict}",
+        flush=True,
+    )
+    return size
+
+
 def build_kitchen(stage: object) -> str:
     """Reference the kitchen scene, anchor its fixtures, and return its root path.
 
@@ -216,6 +276,7 @@ def build_kitchen(stage: object) -> str:
     if not root or not root.IsValid():
         raise RuntimeError(f"Kitchen scene did not compose at {KITCHEN_ROOT}: {scene_path}")
 
+    verify_produce(stage)
     _fix_counter_collision_offsets(stage)
     _anchor_fixture_to_world(stage, COUNTER_BODY_PATH, f"{KITCHEN_ROOT}/CounterAnchor")
     _anchor_fixture_to_world(stage, SINK_BODY_PATH, f"{KITCHEN_ROOT}/SinkAnchor")

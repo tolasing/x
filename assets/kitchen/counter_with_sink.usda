@@ -70,12 +70,12 @@ def Xform "CounterWithSink" (
         uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
     }
 
-    def "sm_food_produce_onion_a01_01" (
-        prepend payload = @https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.0/Isaac/SimReady/Residential/Kitchen/Food/Vegetables/Onion_A01/sm_food_produce_onion_a01_01.usd@
+    def "sm_food_produce_zucchini_a01_01" (
+        prepend payload = @https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.0/Isaac/SimReady/Residential/Kitchen/Food/Vegetables/Zucchini_A01/sm_food_produce_zucchini_a01_01.usd@
     )
     {
         quatf xformOp:orient = (1, 0, 0, 0)
-        float3 xformOp:scale = (1, 1, 1)
+        float3 xformOp:scale = (0.7, 0.7, 0.7)
         double3 xformOp:translate = (0.1408410668373108, 0.44864189624786377, 0.9271004796028137)
         uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
     }

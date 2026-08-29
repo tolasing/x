@@ -378,6 +378,21 @@ def _parse_args() -> argparse.Namespace:
         help="approximate particle budget for the puddle. PBD is GPU-only on an 8 GB card",
     )
     parser.add_argument(
+        "--spill-patches",
+        type=int,
+        default=3,
+        metavar="N",
+        help=(
+            "how many separate patches of spill and dirt to sprinkle along the counter "
+            "(default 3). Each is placed by a CARRIAGE position plus a radius and "
+            "azimuth, so working it means sliding the rail to it first -- which is the "
+            "whole point of having a rail. Only the patch at rail centre can be pushed "
+            "straight into the sink; the basin does not travel, so the others have to "
+            "be swept along the counter to it. 1 gives the single patch every measured "
+            "number here was taken against"
+        ),
+    )
+    parser.add_argument(
         "--no-dirt",
         action="store_true",
         help="liquid only, no crumbs",
@@ -492,6 +507,7 @@ from kitchen_spill import (  # noqa: E402
     verify_spill_settled,
 )
 from parol6_sponge import SpongeConfig, build_sponge, verify_sponge  # noqa: E402
+from parol6_rail import DEFAULT_TRAVEL as RAIL_TRAVEL_M  # noqa: E402
 from bench_reach import SINGULARITY_FLOOR  # noqa: E402
 
 # Isaac sets this to True whenever the physics device is CUDA, which is exactly when a
@@ -605,11 +621,18 @@ def _validate_args(mount: Parol6MountConfig) -> None:
             ARGS.cube = False
         # Constructed here so a bad placement is a clean CLI error, minutes before the
         # URDF build and the import rather than after them.
-        spill = _spill_config()
-        spill.validate_placement(mount)
         _sponge_config().validate_placement(mount)
-        if not ARGS.no_dirt:
-            DirtConfig().validate_placement(spill.world_center(mount), mount.surface_z, mount)
+        for patch in _spill_configs():
+            if abs(patch.carriage_y) > RAIL_TRAVEL_M:
+                raise SystemExit(
+                    f"--spill: a patch wants the carriage at {patch.carriage_y:+.3f} m, "
+                    f"past the rail's +-{RAIL_TRAVEL_M:.4f} m travel"
+                )
+            patch.validate_placement(mount)
+            if not ARGS.no_dirt:
+                DirtConfig().validate_placement(
+                    patch.world_center(mount), mount.surface_z, patch.mount_at_patch(mount)
+                )
     if ARGS.cube and scripted:
         raise SystemExit(
             "--cube cannot be combined with --scripted-test or --axis-check: both assert "
@@ -640,6 +663,49 @@ def _cube_config() -> GraspCubeConfig:
         )
     except ValueError as error:
         raise SystemExit(f"--cube: {error}") from error
+
+
+# Where the patches go, as (carriage position along the rail, radius, azimuth).
+#
+# Chosen against the fixed geometry rather than spread evenly, and two constraints do
+# all the work. The **basin does not travel**: it spans world y -0.6647..+0.0551, so a
+# patch may not be seeded over it, which rules out most of the negative side near
+# centre. And the **zucchini sits at y +0.449**, so the second patch is pushed out to
+# +0.55 to leave it clear rather than seeded on top of it.
+#
+# Patch 0 is the one at rail centre, unchanged, and is the only one with a short push
+# to the sink. The others are a genuine job: slide, sweep along the counter, and only
+# then in.
+SPILL_PATCHES = (
+    (0.00, 0.233, -31.0),
+    (0.55, 0.220, 0.0),
+    (-0.90, 0.220, 0.0),
+    (0.95, 0.220, 0.0),
+    (-1.20, 0.220, 0.0),
+)
+
+
+def _spill_configs() -> list[SpillConfig]:
+    """One config per patch, in ``SPILL_PATCHES`` order."""
+    count = max(1, int(ARGS.spill_patches))
+    if count > len(SPILL_PATCHES):
+        raise SystemExit(
+            f"--spill-patches {count} is more than the {len(SPILL_PATCHES)} placements "
+            "this cell has. They are chosen against the sink's fixed footprint and the "
+            "zucchini's, not spread evenly, so there is no obvious next one to add"
+        )
+    base = _spill_config()
+    out = []
+    for carriage_y, radius, azimuth in SPILL_PATCHES[:count]:
+        try:
+            out.append(
+                replace(base, carriage_y=carriage_y, radius=radius, azimuth_deg=azimuth)
+                if ARGS.spill_radius is None and ARGS.spill_azimuth is None
+                else replace(base, carriage_y=carriage_y)
+            )
+        except ValueError as error:
+            raise SystemExit(f"--spill-patches: {error}") from error
+    return out
 
 
 def _spill_config() -> SpillConfig:
@@ -1717,18 +1783,25 @@ def main() -> int:
     # The rail the arm stands on. Static hardware only -- the slide is not a DOF.
     build_parol6_rail(stage)
     cube_info = build_grasp_cube(stage, mount, _cube_config()) if ARGS.cube else None
-    spill_config = sponge_info = spill_info = dirt_info = None
+    spill_configs: list = []
+    spill_infos: list = []
+    dirt_infos: list = []
+    sponge_info = None
     if ARGS.spill:
-        spill_config = _spill_config()
-        spill_info = build_spill(stage, mount, spill_config)
-        if not ARGS.no_dirt:
-            dirt_info = build_dirt(
-                stage,
-                spill_config.world_center(mount),
-                mount.surface_z,
-                DirtConfig(),
-                mount=mount,
-            )
+        spill_configs = _spill_configs()
+        for index, patch in enumerate(spill_configs):
+            spill_infos.append(build_spill(stage, mount, patch, index=index))
+            if not ARGS.no_dirt:
+                dirt_infos.append(
+                    build_dirt(
+                        stage,
+                        patch.world_center(mount),
+                        mount.surface_z,
+                        DirtConfig(),
+                        mount=patch.mount_at_patch(mount),
+                        index=index,
+                    )
+                )
         # Dynamic here, unlike kitchen_spill_check's kinematic one: the whole point on
         # this path is that the arm has to hold it.
         sponge_info = build_sponge(stage, mount, _sponge_config())
@@ -1946,9 +2019,13 @@ def main() -> int:
     spill_watch = None
     if ARGS.spill:
         sponge_prim = RigidPrim(sponge_info.prim_path, reset_xform_op_properties=False)
+        dirt_prims = [
+            RigidPrim(f"{DIRT_ROOT}/Crumb{index:02d}_.*", reset_xform_op_properties=False)
+            for index in range(len(dirt_infos))
+        ]
         dirt_prim = (
             RigidPrim(f"{DIRT_ROOT}/Crumb.*", reset_xform_op_properties=False)
-            if dirt_info is not None
+            if dirt_infos
             else None
         )
         # Settle before reading anything: the puddle is seeded as a grid and has to
@@ -1968,24 +2045,27 @@ def main() -> int:
         # enough to leave the puddle simulating somewhere this cannot see it, and none
         # of them reports itself -- see verify_particles_are_live.
         liquid = read_particle_positions(stage)
-        seeded = spill_config.particle_positions(mount, mount.surface_z)
+        seeded = [
+            point
+            for patch in spill_configs
+            for point in patch.particle_positions(mount, mount.surface_z)
+        ]
         if ARGS.isosurface:
             print(
                 f"[parol6_teleop] --isosurface is on: PhysX renders the extracted mesh "
                 f"and stops writing particle positions to USD ({len(liquid)} read back "
-                f"of {spill_info.particle_count}), so the live liquid percentage is "
-                "blind. The wipe itself is unaffected",
+                f"of {len(seeded)}), so the live liquid percentage is blind. The wipe "
+                "itself is unaffected",
                 flush=True,
             )
         else:
             print(verify_particles_are_live(seeded, liquid), flush=True)
             print(verify_spill_settled(liquid, surface_z=mount.surface_z), flush=True)
-        if dirt_info is not None:
+        for info, prim in zip(dirt_infos, dirt_prims):
             crumbs = [
-                tuple(float(v) for v in q)
-                for q in _as_numpy(dirt_prim.get_world_poses()[0])
+                tuple(float(v) for v in q) for q in _as_numpy(prim.get_world_poses()[0])
             ]
-            print(verify_dirt_settled(dirt_info, crumbs), flush=True)
+            print(verify_dirt_settled(info, crumbs), flush=True)
         sponge_mass = float(np.atleast_2d(_as_numpy(sponge_prim.get_masses()))[0][0])
         print(
             verify_sponge(
@@ -2003,7 +2083,7 @@ def main() -> int:
         # The arithmetic for actually doing the job, spelled out, because three of its
         # numbers are measured in other files and one of them is easy to get backwards.
         sponge_config = sponge_info.config
-        puddle_x, puddle_y = spill_config.world_center(mount)
+        puddle_x, puddle_y = spill_configs[0].world_center(mount)
         print(
             f"[parol6_teleop] to wipe: grab the sponge at radius "
             f"{sponge_config.radius:.3f} m, azimuth {sponge_config.azimuth_deg:+.1f} deg "
@@ -2016,7 +2096,7 @@ def main() -> int:
             flush=True,
         )
         print(
-            f"[parol6_teleop] then carry it to the spill at ({puddle_x:+.3f}, "
+            f"[parol6_teleop] then carry it to the nearest spill at ({puddle_x:+.3f}, "
             f"{puddle_y:+.3f}) and push in -Y: the sink's near lip is at y="
             f"{SINK_OPENING_Y[1]:+.4f}, about "
             f"{(puddle_y - SINK_OPENING_Y[1]) * 1000:.0f} mm away. Keep the sponge inside "
@@ -2024,6 +2104,19 @@ def main() -> int:
             f"lands on solid worktop instead of in the basin",
             flush=True,
         )
+        if len(spill_configs) > 1:
+            rows = ", ".join(
+                f"#{i} carriage {c.carriage_y:+.2f} -> ({c.world_center(mount)[0]:+.3f}, "
+                f"{c.world_center(mount)[1]:+.3f})"
+                for i, c in enumerate(spill_configs)
+            )
+            print(
+                f"[parol6_teleop] {len(spill_configs)} patches: {rows}. **The basin does "
+                "not travel** -- only patch #0 is beside it, so the others have to be "
+                "swept along the counter before they can go in. The triggers slide the "
+                "carriage; the work zone rides with it",
+                flush=True,
+            )
 
     # Where the Arctos reads its jaw endpoints back off the live articulation --
     # a never-before-driven prismatic pair being exactly the shape of the six cases
@@ -2067,7 +2160,7 @@ def main() -> int:
             # The eye stays out in the room; the target follows the yaw onto the
             # work area, which is now on the counter side of the arm.
             look_x, look_y = (
-                spill_config.world_center(mount)
+                spill_configs[0].world_center(mount)
                 if ARGS.spill
                 else mount.to_world(0.2, 0.0)
             )

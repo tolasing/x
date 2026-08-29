@@ -455,6 +455,21 @@ the crumbs and sponge read back off PhysX. `--dry-run` displaces the same stroke
 sideways to miss the spill and asserts **0%** reaches the sink — without that control,
 a puddle that slid off on its own would read as a successful wipe.
 
+**The mess comes in patches, and working them is what the rail is for.**
+`--spill-patches` defaults to 3: one beside the sink at rail centre, the others down
+the counter at carriage +0.55 and −0.90 m. Each is placed by a *carriage position*
+plus a radius and azimuth, because the work zone is a half-annulus about the shoulder
+and the shoulder rides the rail — so working a patch means sliding to it first. **The
+basin does not travel** (it spans y −0.6647…+0.0551), so only patch 0 has a short push
+in; the others have to be swept along the counter first. `--spill-patches 1` gives the
+single patch every measured number here was taken against.
+
+The onion is now a **zucchini**, scaled 0.70 to 144 × 36.3 mm. An onion is 80–95 mm
+across against a 47.4 mm jaw opening — scenery the arm could never pick up.
+`kitchen_scene.verify_produce()` reports the composed size against the graspable width
+every run, because a payload that silently reverts to native scale is 52 mm and back to
+being scenery with nothing else noticing.
+
 Then drive it:
 
 ```bash
