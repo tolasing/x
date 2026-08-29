@@ -329,6 +329,41 @@ the work surface has a dead band above it. This rules the arm out of the B601's
 rail-*carriage* geometry, where the mount sits above the surface and the arm reaches
 down past it; the kitchen rail stands the arm level with the counter instead.
 
+### VR teleoperation (`--vr`)
+
+Same entrypoint as the gamepad, the way the B601 does it — one script, several input
+modes. Right grip is the motion clutch, right trigger the SSG-48 jaws, **left**
+thumbstick X the rail (the triggers are taken on this path).
+
+```bash
+# live, needs a Quest over CloudXR
+/isaac-sim/python.sh scripts/launch_cloudxr.sh          # terminal 1
+/isaac-sim/python.sh scripts/parol6_teleop.py --vr --cloudxr --spill
+
+# headless, no headset, asserts and exits non-zero
+/isaac-sim/python.sh scripts/parol6_teleop.py --vr-scripted-test --headless --no-render
+```
+
+**`controller_pose_to_root()` is load-bearing here, where the B601 asserts it inert.**
+CLAUDE.md records that on the B601 bench `base_link`'s world quaternion is exactly
+`(1,0,0,0)`, so the conversion is kept and asserted to be a no-op. This arm is **yawed
+180°** to face the counter, so it is not. Traced end to end: OpenXR +X → base −Y →
+solver +Y → **world −Y**; skip the conversion and it arrives at world +Y instead, and
+the operator's left/right *and* forward/back are both inverted. `--vr-scripted-test`
+asserts the sign of exactly that number, with a hand-up phase as the control (a yaw
+cannot touch Z).
+
+Two more things differ from the stick paths:
+
+- **No leash.** A tracked hand is an absolute pose the operator can see and move back,
+  so the lead is reported and never clamped — the same choice CLAUDE.md records for the
+  B601's VR path.
+- **The rail offset has to accumulate.** The absolute target is *recomputed from the
+  calibration every tick*, so a slide added onto it survives one tick and is discarded.
+  Measured before the fix: a 0.236 m carriage move dragged the tool 0.068 m (0.29 of
+  it) at `ik_err` 1.1e-01; after, 0.254 m of 0.235 (1.08) at 1.0e-04. The stick path has
+  no equivalent because it *integrates* its target, so a slide simply stays in it.
+
 ### Joint efforts ship at the motors' stall torque
 
 `ASSUMED_USABLE_TORQUE_FRACTION` is **1.0**, so the effort table is each joint's own

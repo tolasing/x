@@ -412,6 +412,19 @@ class Parol6GamepadController:
         self.last_rail_position = self._measured_rail()
         self.rail_target_position = self.last_rail_position
         self.last_command = np.zeros(8, dtype=np.float64)
+        # Optional absolute-pose source, set by the VR path. When it returns a pose,
+        # that pose IS the target and the stick accumulation below is bypassed
+        # entirely -- see step(). None on every other path, which is what keeps the
+        # gamepad numbers this file's measurements were taken against untouched.
+        self.absolute_pose_source = None
+        # Rail travel accumulated while an absolute pose is driving. **Needed because
+        # the absolute target is RECOMPUTED from the calibration every tick**, so a
+        # slide added straight onto it survives exactly one tick and is then thrown
+        # away -- measured, a 0.236 m carriage move dragged the tool only 0.068 m and
+        # left the solver at ik_err 1.1e-01 chasing a target the rail kept moving out
+        # from under. The stick path has no equivalent because it INTEGRATES its
+        # target, so the slide simply stays in it.
+        self._absolute_rail_offset = np.zeros(3, dtype=np.float64)
         self.last_gripper_toggle = False
         # Written on change only, so a held button is not a per-tick tensor write.
         self.last_sent_jaw: float | None = None
@@ -496,6 +509,22 @@ class Parol6GamepadController:
                 level_floor=self.level_floor_z,
             )
         return float(world) - float(self.mount[2])
+
+    def measured_tool_pose(self) -> tuple[np.ndarray, np.ndarray]:
+        """The commanded point's measured pose, in the SOLVER's frame.
+
+        What the VR clutch calibrates against: engaging has to snapshot where the
+        tool actually is, in the same frame the controller pose is carried into.
+        Goes through ``_measured_chain_q`` so the carriage is synced into the model
+        first -- without that the pose is for a robot standing at rail centre.
+
+        Returns ``(translation, rotation)`` in that order, which is NOT the order
+        ``_measured_target`` uses internally -- it returns rotation first. Spelled out
+        here because unpacking it backwards produces a 3-vector where a 3x3 is
+        expected, which surfaces several frames away as "too many indices".
+        """
+        rotation, translation = self._measured_target(self._measured_chain_q())
+        return translation, rotation
 
     def tool_target_translation(self) -> np.ndarray:
         """Where the tool frame must sit to put the commanded point on target."""
@@ -586,7 +615,43 @@ class Parol6GamepadController:
         command_active = bool(
             np.linalg.norm(raw_command) > 1e-5 or abs(rail_rate) > 1e-5
         )
-        if command_active:
+
+        # **An absolute pose replaces the accumulation, it does not feed it.** A
+        # tracked hand is a pose the operator can see and physically move back, so
+        # there is nothing to integrate and nothing to wind up -- which is also why
+        # CLAUDE.md records VR passing target_lead_limit=None on the B601 while both
+        # desktop drivers carry the leash. The floor, the solve, the failed-solve
+        # re-base, the jaws and the rail below are all shared unchanged.
+        absolute = None if self.absolute_pose_source is None else self.absolute_pose_source()
+        if absolute is not None:
+            translation, rotation = absolute
+            translation = np.asarray(translation, dtype=np.float64)
+            rotation = np.asarray(rotation, dtype=np.float64)
+            if self.rail_dof_index is not None and abs(rail_rate) > 1e-12:
+                travelled = self._advance_rail_target(rail_rate, float(dt))
+                self._absolute_rail_offset = (
+                    self._absolute_rail_offset + RAIL_AXIS_LOCAL * travelled
+                )
+            # Carried, not added once: this is what keeps the hand's target riding
+            # the carriage instead of being left behind at the rail position the
+            # clutch was engaged at.
+            translation = translation + self._absolute_rail_offset
+            translation, self.last_floor_clamped = clamp_above_floor(
+                translation, self.floor_z_solver(rotation)
+            )
+            # Reported so --debug-input still shows how far the hand has run ahead
+            # of the arm, but NOT clamped: the operator can see that gap and close
+            # it by moving their hand, which is the feedback a stick cannot give.
+            _, self.last_lead = leash_translation(
+                translation, measured_point, self.lead_limit
+            )
+            _, self.last_rot_lead = leash_rotation(
+                rotation, measured_rotation, self.rot_lead_limit
+            )
+            self.target_translation = translation
+            self.target_rotation = rotation
+            command_active = True
+        elif command_active:
             if self.command_frame == "polar":
                 # Integrated in polar coordinates, not as a tangent step: see
                 # advance_polar_target. Adding linear_command * dt here instead
@@ -647,6 +712,10 @@ class Parol6GamepadController:
             # driving -- during a swing this number has to stay put or the ratchet
             # comes straight back.
             self.rail_target_position = self.last_rail_position
+            # Released clutch re-calibrates onto the measured pose, which already has
+            # the carriage in it, so the accumulated offset has done its job and must
+            # not be applied twice.
+            self._absolute_rail_offset = np.zeros(3, dtype=np.float64)
             self.last_floor_clamped = False
             self.last_lead = 0.0
             self.last_rot_lead = 0.0

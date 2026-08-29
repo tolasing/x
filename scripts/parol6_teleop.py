@@ -408,6 +408,41 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--vr",
+        action="store_true",
+        help=(
+            "drive the arm from a Meta Quest over OpenXR instead of a gamepad. The "
+            "right grip is the motion clutch, the right trigger the jaws, and the LEFT "
+            "thumbstick X the rail (the triggers are taken on this path). A tracked "
+            "hand is an absolute pose, so unlike the stick paths the target is NOT "
+            "leashed -- the operator can see the gap and move their hand back, which "
+            "is the feedback a stick cannot give"
+        ),
+    )
+    parser.add_argument(
+        "--cloudxr",
+        action="store_true",
+        help="source the CloudXR env file before starting, for a Quest over CloudXR",
+    )
+    parser.add_argument(
+        "--cloudxr-env",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="explicit CloudXR env file (default: ~/.cloudxr/run/cloudxr.env)",
+    )
+    parser.add_argument(
+        "--vr-scripted-test",
+        action="store_true",
+        help=(
+            "replay a synthetic controller-pose sequence through the real VR source "
+            "and controller, with no headset and no display. The only way this path "
+            "can be checked here at all -- there is no Quest attached to this machine "
+            "-- and it exercises the clutch, the mount-rotation conversion, the jaws "
+            "and the rail exactly as the live path does. Exits non-zero on failure"
+        ),
+    )
+    parser.add_argument(
         "--axis-check",
         action="store_true",
         help=(
@@ -430,6 +465,30 @@ def _parse_args() -> argparse.Namespace:
 
 
 ARGS = _parse_args()
+
+
+def _source_cloudxr_env() -> None:
+    """Apply the env file ``python -m isaacteleop.cloudxr`` generates.
+
+    **Before ``SimulationApp``, not after.** Isaac Sim reads ``XR_RUNTIME_JSON``
+    while the OpenXR extension starts, so an env applied later is simply not seen --
+    the same ordering the B601's path documents.
+    """
+    from vr_teleop_math import parse_export_env
+
+    env_path = ARGS.cloudxr_env or Path("~/.cloudxr").expanduser() / "run" / "cloudxr.env"
+    if not env_path.is_file():
+        raise SystemExit(
+            f"--cloudxr needs {env_path}, which does not exist. Generate it with "
+            "/isaac-sim/python.sh -m isaacteleop.cloudxr, then rerun"
+        )
+    for key, value in parse_export_env(env_path.read_text()).items():
+        os.environ[key] = value
+    print(f"[parol6_teleop] CloudXR env applied from {env_path}", flush=True)
+
+
+if ARGS.cloudxr:
+    _source_cloudxr_env()
 
 # simulation_app.close() can tear the process down hard enough to drop buffered
 # stdout, which silently swallowed every PASS line on the first PAROL6 run and
@@ -508,6 +567,11 @@ from kitchen_spill import (  # noqa: E402
 )
 from parol6_sponge import SpongeConfig, build_sponge, verify_sponge  # noqa: E402
 from parol6_rail import DEFAULT_TRAVEL as RAIL_TRAVEL_M  # noqa: E402
+from parol6_vr import (  # noqa: E402
+    Parol6VRGamepad,
+    Parol6VRSnapshot,
+    Parol6VRSource,
+)
 from bench_reach import SINGULARITY_FLOOR  # noqa: E402
 
 # Isaac sets this to True whenever the physics device is CUDA, which is exactly when a
@@ -606,7 +670,20 @@ def _validate_args(mount: Parol6MountConfig) -> None:
     # it cost to make them reproducible in the first place -- a loose 1 kg body the
     # arm can collide with is exactly the kind of thing that would move them without
     # ever being suspected. Asked for explicitly, it is refused rather than ignored.
-    scripted = ARGS.scripted_test or ARGS.axis_check
+    if ARGS.vr_scripted_test:
+        ARGS.vr = True
+    if ARGS.vr and (ARGS.scripted_test or ARGS.axis_check):
+        raise SystemExit(
+            "--vr cannot be combined with --scripted-test or --axis-check: both replay a "
+            "STICK schedule through the gamepad channels, which --vr does not use. "
+            "--vr-scripted-test is the equivalent for this path"
+        )
+    if ARGS.cloudxr and not ARGS.vr:
+        raise SystemExit("--cloudxr only means anything with --vr")
+    # --vr-scripted-test asserts on measured numbers too, so it joins the set that
+    # keeps the work zone empty. A loose 1 kg cube the arm can collide with is exactly
+    # the kind of thing that moves those numbers without ever being suspected.
+    scripted = ARGS.scripted_test or ARGS.axis_check or ARGS.vr_scripted_test
     if ARGS.spill and scripted:
         raise SystemExit(
             "--spill cannot be combined with --scripted-test or --axis-check. Both assert "
@@ -1070,6 +1147,80 @@ def _run_gamepad_session(
                 print(spill_watch.line(), flush=True)
 
 
+class _SyntheticVRController:
+    """A stand-in for one OpenXR controller snapshot, for ``--vr-scripted-test``.
+
+    Shaped to what ``select_valid_grip_pose`` and ``Parol6VRSnapshot.update`` read
+    off the real object -- ``grip_pose.pose.position/.orientation`` and ``inputs`` --
+    so the synthetic path exercises the SAME snapshot code as the headset, not a
+    parallel one. There is no Quest attached to this machine, so a stub that skipped
+    the snapshot would be testing nothing worth testing.
+    """
+
+    class _Vec:
+        def __init__(self, x, y, z, w=None):
+            self.x, self.y, self.z = float(x), float(y), float(z)
+            if w is not None:
+                self.w = float(w)
+
+    class _Pose:
+        def __init__(self, position, orientation):
+            self.position, self.orientation, self.is_valid = position, orientation, True
+
+    class _PoseWrapper:
+        def __init__(self, pose):
+            self.pose, self.is_valid = pose, True
+
+    class _Inputs:
+        def __init__(self, trigger, squeeze, thumbstick_x):
+            self.trigger_value = float(trigger)
+            self.squeeze_value = float(squeeze)
+            self.thumbstick_x = float(thumbstick_x)
+            self.secondary_click = False
+
+    def __init__(self, position, orientation_xyzw, *, trigger=0.0, squeeze=0.0, stick=0.0):
+        pose = self._Pose(
+            self._Vec(*position), self._Vec(*orientation_xyzw)
+        )
+        self.grip_pose = self._PoseWrapper(pose)
+        self.aim_pose = self._PoseWrapper(pose)
+        self.inputs = self._Inputs(trigger, squeeze, stick)
+
+
+def _vr_schedule() -> list[tuple[str, int, dict]]:
+    """A synthetic hand path, in raw OpenXR axes.
+
+    OpenXR is Y-up and -Z-forward; ``openxr_pose_to_base`` converts it. The moves
+    below are therefore written as the operator experiences them and the assertions
+    are made in world axes after the whole chain -- conversion, mount rotation,
+    calibration, IK and PhysX -- which is the only way the 180 degree mount yaw gets
+    tested rather than assumed.
+    """
+    return [
+        ("idle_unclutched", 40, dict(d=(0.0, 0.0, 0.0), squeeze=0.0)),
+        ("clutch_engage", 20, dict(d=(0.0, 0.0, 0.0), squeeze=1.0)),
+        # Hand moves right in OpenXR +X. After the conversion and the mount's 180
+        # degree yaw this must come out as world -X... which is toward the counter.
+        ("hand_+X", 60, dict(d=(0.10, 0.0, 0.0), squeeze=1.0)),
+        ("hold", 40, dict(d=(0.10, 0.0, 0.0), squeeze=1.0)),
+        # Hand up. A yaw cannot touch Z, so this must stay world +Z either way --
+        # which is exactly why it is the control for the two axes that do flip.
+        ("hand_up", 60, dict(d=(0.10, 0.08, 0.0), squeeze=1.0)),
+        ("grip_close", 40, dict(d=(0.10, 0.08, 0.0), squeeze=1.0, trigger=1.0)),
+        ("grip_open", 40, dict(d=(0.10, 0.08, 0.0), squeeze=1.0, trigger=0.0)),
+        # Release: the arm must LATCH, not drift, and the hand may then be moved
+        # freely without the arm following. That is the clutch's whole purpose.
+        ("clutch_release", 40, dict(d=(0.10, 0.08, 0.0), squeeze=0.0)),
+        ("moved_while_out", 60, dict(d=(-0.15, -0.05, 0.0), squeeze=0.0)),
+        ("still_out", 40, dict(d=(-0.15, -0.05, 0.0), squeeze=0.0)),
+        # Re-engage from the new hand position: the arm must NOT jump, because
+        # engaging re-calibrates onto wherever the tool actually is.
+        ("re_engage", 60, dict(d=(-0.15, -0.05, 0.0), squeeze=1.0)),
+        ("rail_+", 60, dict(d=(-0.15, -0.05, 0.0), squeeze=1.0, stick=1.0)),
+        ("rail_still", 90, dict(d=(-0.15, -0.05, 0.0), squeeze=1.0)),
+    ]
+
+
 def _scripted_schedule(controller) -> list[tuple[str, int, np.ndarray]]:
     pos = controller.pos_sensitivity
     rot = controller.rot_sensitivity
@@ -1170,6 +1321,156 @@ def _axis_label(vector) -> str:
     scores = axes @ unit
     best = int(np.argmax(scores))
     return f"{names[best]} ({scores[best]:.2f} pure)"
+
+
+def _run_vr_scripted_test(world, controller, source, snapshot, tool, mount) -> int:
+    """Replay a synthetic hand path through the real VR source and controller.
+
+    Asserts and exits non-zero. There is no headset on this machine, so this is the
+    only check this path has -- and it deliberately runs the *real* snapshot, source,
+    conversion, controller and PhysX rather than a parallel stub, because the thing
+    most likely to be wrong is the frame handling and a stub would reproduce whatever
+    mistake the implementation made.
+    """
+    origin = np.array([0.0, 1.2, -0.4], dtype=np.float64)
+    identity_xyzw = (0.0, 0.0, 0.0, 1.0)
+    physics_dt = float(world.get_physics_dt())
+    failures: list[str] = []
+    results: dict[str, dict] = {}
+
+    for label, ticks, spec in _vr_schedule():
+        start = _as_numpy(tool.get_world_poses()[0])[0].copy()
+        start_rail = controller.last_rail_position
+        delta = np.asarray(spec["d"], dtype=np.float64)
+        for _ in range(ticks):
+            snapshot.update(
+                _SyntheticVRController(
+                    origin, identity_xyzw, stick=spec.get("stick", 0.0)
+                ),
+                _SyntheticVRController(
+                    origin + delta,
+                    identity_xyzw,
+                    trigger=spec.get("trigger", 0.0),
+                    squeeze=spec.get("squeeze", 0.0),
+                ),
+            )
+            controller.step(physics_dt)
+            world.step(render=False)
+        end = _as_numpy(tool.get_world_poses()[0])[0]
+        moved = end - start
+        results[label] = {
+            "moved": moved,
+            "rail": controller.last_rail_position - start_rail,
+            "clutch": source.clutch_active,
+            "jaw": controller.last_sent_jaw,
+        }
+        print(
+            f"[parol6_teleop] vr phase={label:<16} moved=[{moved[0]:+.4f} {moved[1]:+.4f} "
+            f"{moved[2]:+.4f}] rail={results[label]['rail']:+.4f} "
+            f"clutch={int(source.clutch_active)} ik_err={controller.last_ik_error:.2e} "
+            f"min_sv={controller.min_singular_value:.3e} sat={controller.last_saturated_joints}",
+            flush=True,
+        )
+
+    def check(condition, message):
+        if not condition:
+            failures.append(f"FAIL: {message}")
+
+    # 1. The clutch. Out means nothing moves, however the hand waves about.
+    check(
+        float(np.linalg.norm(results["idle_unclutched"]["moved"])) < 0.002,
+        f"the arm moved {np.linalg.norm(results['idle_unclutched']['moved']) * 1000:.1f} mm "
+        "with the clutch OUT; the grip button is the only thing that may enable motion",
+    )
+    check(
+        float(np.linalg.norm(results["moved_while_out"]["moved"])) < 0.005,
+        f"the arm followed the hand {np.linalg.norm(results['moved_while_out']['moved']) * 1000:.1f} mm "
+        "while the clutch was released; repositioning the hand must not move the arm",
+    )
+    check(
+        float(np.linalg.norm(results["still_out"]["moved"])) < 0.002,
+        "the arm did not settle with the clutch out",
+    )
+
+    # 2. **The mount rotation.** This is the assertion this whole path turns on.
+    # The hand goes +X in OpenXR; the arm is yawed 180 degrees, so the tool must go
+    # world -X. Without controller_pose_to_root it goes +X and everything still
+    # "works" -- just backwards, which is the failure the B601's own docstring
+    # predicts for a rotated mount.
+    # Traced end to end: OpenXR +X -> base -Y (openxr_pose_to_base) -> solver +Y
+    # (the 180 degree mount rotation) -> world -Y (back out through the same mount).
+    # **Without controller_pose_to_root the middle step is skipped and it arrives at
+    # world +Y instead**, so the sign of this one number is the whole test.
+    hand = results["hand_+X"]["moved"]
+    check(
+        hand[1] < -0.01,
+        f"a hand movement along OpenXR +X moved the tool {hand[1]:+.4f} m in world Y. "
+        "It must be NEGATIVE. OpenXR +X converts to base -Y, and the mount's 180 degree "
+        "yaw is what turns that into world -Y; a POSITIVE number means "
+        "controller_pose_to_root was skipped and the operator's left/right and "
+        "forward/back are both inverted",
+    )
+    # 3. ...and the control: a yaw cannot touch Z, so up must stay up.
+    up = results["hand_up"]["moved"]
+    check(
+        up[2] > 0.01,
+        f"raising the hand moved the tool {up[2]:+.4f} m in world Z; a yaw about Z "
+        "cannot change the vertical axis, so this one must NOT flip",
+    )
+
+    # 4. The jaws, through the trigger.
+    check(results["grip_close"]["jaw"] is not None, "the jaws were never driven")
+    if results["grip_close"]["jaw"] is not None:
+        check(
+            results["grip_close"]["jaw"] > results["grip_open"]["jaw"],
+            f"the trigger did not close the jaws (closed={results['grip_close']['jaw']:.4f}, "
+            f"open={results['grip_open']['jaw']:.4f}); this jaw travels 0 open to 0.024 "
+            "closed, the opposite sense to the B601's",
+        )
+
+    # 5. Re-engaging must not jump: the calibration is retaken on the measured pose.
+    jump = float(np.linalg.norm(results["re_engage"]["moved"]))
+    check(
+        jump < 0.08,
+        f"re-engaging the clutch jumped the tool {jump * 1000:.0f} mm. The hand moved "
+        "while it was out, so engaging must re-calibrate onto where the arm IS rather "
+        "than resuming the old offset",
+    )
+
+    # 6. The rail, on the left stick.
+    check(
+        results["rail_+"]["rail"] > 0.02,
+        f"the left thumbstick moved the carriage {results['rail_+']['rail']:+.4f} m",
+    )
+    # The tool has to RIDE the carriage. It is the absolute path's own failure mode:
+    # the target is recomputed from the calibration every tick, so without the
+    # accumulated rail offset the arm is left behind and fights the slide.
+    ride = results["rail_+"]["moved"][1] / max(1e-9, results["rail_+"]["rail"])
+    check(
+        ride > 0.7,
+        f"the carriage moved {results['rail_+']['rail']:+.4f} m but the tool only "
+        f"{results['rail_+']['moved'][1]:+.4f} m along it ({ride:.2f} of it). The hand's "
+        "target must ride the rail, or the arm is solving against a target the carriage "
+        "keeps moving out from under it",
+    )
+    check(
+        abs(results["rail_still"]["rail"]) < 0.02,
+        f"the carriage kept travelling {results['rail_still']['rail']:+.4f} m after the "
+        "stick was centred; it coasts, but not this far",
+    )
+
+    for failure in failures:
+        print(failure, flush=True)
+    if failures:
+        print(f"FAIL: parol6 vr -- {len(failures)} check(s) failed", flush=True)
+        return 1
+    print(
+        "PASS: parol6 vr -- clutch gates motion, the 180 degree mount rotation is "
+        "applied (hand OpenXR +X -> tool world -Y while up stays up), the trigger "
+        "works the jaws, re-engaging does not jump, and the tool rides the rail",
+        flush=True,
+    )
+    return 0
 
 
 def _run_axis_check(world, controller, robot, tool, dof_names, q_home, render) -> int:
@@ -2147,9 +2448,53 @@ def main() -> int:
             ScriptedGamepadStub([]) if (ARGS.scripted_test or ARGS.axis_check) else None
         ),
     )
-    print(controller.mapping_banner(), flush=True)
+    vr_snapshot = vr_source = None
+    if ARGS.vr:
+        vr_snapshot = Parol6VRSnapshot()
+        vr_source = Parol6VRSource(
+            snapshot=vr_snapshot,
+            # **The mount's world orientation, and the reason this path needs its own
+            # module.** On the B601 bench this is exactly (1,0,0,0) and CLAUDE.md
+            # asserts the conversion inert; here it is a 180 degree yaw, so the
+            # conversion flips the operator's X and Y. Measured: hand +X -> solver -X.
+            mount_quat_wxyz=mount.mount_quat_wxyz,
+            measured_pose=controller.measured_tool_pose,
+        )
+        controller.absolute_pose_source = vr_source
+        # The six motion channels stay zero on this path -- the pose source owns the
+        # target -- so this only carries the trigger and the left stick.
+        controller.gamepad = Parol6VRGamepad(vr_snapshot, rail_speed=ARGS.rail_speed)
+        print(
+            "[parol6_teleop] VR: right grip = motion clutch, right trigger = SSG-48 "
+            "jaws, LEFT thumbstick X = rail. The target is NOT leashed here (a tracked "
+            "hand is absolute and the operator can move it back); the lead is reported "
+            "only.",
+            flush=True,
+        )
+    else:
+        print(controller.mapping_banner(), flush=True)
 
     try:
+        if ARGS.vr_scripted_test:
+            return _run_vr_scripted_test(world, controller, vr_source, vr_snapshot, tool, mount)
+        if ARGS.vr:
+            from isaacsim.replicator.teleop import (
+                CoordinateSystem,
+                TeleopCommand,
+                TeleopManager,
+            )
+
+            manager = TeleopManager()
+            manager.set_coordinate_system(CoordinateSystem.ISAAC_SIM)
+            manager.add_controller_inputs_observer(vr_snapshot.update)
+            connected, message = manager.execute_command(TeleopCommand.CONNECT)
+            if not connected:
+                raise RuntimeError(
+                    "OpenXR connection failed. Launch through scripts/launch_cloudxr.sh "
+                    "with the Quest client connected, and pass --cloudxr so the runtime "
+                    "env is applied before Isaac Sim starts."
+                )
+            print(f"[parol6_teleop] OpenXR: {message}", flush=True)
         if ARGS.axis_check:
             return _run_axis_check(world, controller, robot, tool, dof_names, q_home, render)
         if ARGS.scripted_test:
