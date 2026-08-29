@@ -329,6 +329,23 @@ the work surface has a dead band above it. This rules the arm out of the B601's
 rail-*carriage* geometry, where the mount sits above the surface and the arm reaches
 down past it; the kitchen rail stands the arm level with the counter instead.
 
+### Joint efforts ship at the motors' stall torque
+
+`ASSUMED_USABLE_TORQUE_FRACTION` is **1.0**, so the effort table is each joint's own
+BOM motor holding torque through its own published reduction and efficiency:
+
+| joint | J1 | J2 | J3 | J4 | J5 | J6 |
+|---|---|---|---|---|---|---|
+| N m | 2.74 | 12.22 | 10.50 | 1.71 | 1.71 | 1.22 |
+
+Every figure traces to a datasheet, which is the point. **But holding torque is a
+stall figure** — the point at which an open-loop stepper is about to lose synchronism
+— so read these as an upper bound, not a continuous rating, and read
+`parol6_payload.py` as ceilings. `--usable-torque-fraction 0.5` restores the
+conventional half-of-holding sizing (1.37 / 6.11 / 5.25 / 0.86 / 0.86 / 0.61 N m).
+
+Changing it re-derives the URDF and invalidates the cached USD import.
+
 ### PAROL6 gamepad teleoperation
 
 `scripts/parol6_teleop.py` drives the flange from a gamepad over the same control
@@ -341,10 +358,17 @@ joint 0.0016 rad / solver FK 0.02 mm at `min_sv` 0.098; +X tracked **0.95** of
 commanded at 0.15 m/s; idle droop 0.00 mm in the settled half of each still phase;
 the slide moves the carriage **+0.3646 m** and the tool **0.3689 m along world Y**
 (0.98 of commanded, 1.6 mm off-axis) with **0.0 mm** of carriage motion on any other
-channel; **202.0 mm / 0.90 of commanded** still delivered after the deliberate
+channel; **218.6 mm / 0.97 of commanded** still delivered after the deliberate
 over-drive, all of it back along the stick; solver-frame residual 0.0 mm every phase;
 the tool floor engages and holds; a sustained sideways push ends against `joint1`'s
 limit and is reported as `sat=1` rather than mistaken for a singularity.
+
+**Two of those moved when the efforts went to stall torque, and one of them was a
+standing failure.** At the halved efforts the over-drive recovery was 0.54 of
+commanded and the `joint1_limit` phase could not push hard enough to reach the stop
+it is named for — `sat=0`, and the check failed on it. At stall torque the recovery
+is 0.97 and the phase saturates as intended. `+X` (0.95) and `pitch+move` (0.02) are
+unchanged, so those two were never torque-bound.
 
 Worst `min_sv` is **1.43e-03** ordinary and **3.80e-03** over-driven. The IK chain is
 square again in `driven` mode — the operator owns the rail — so a dip below

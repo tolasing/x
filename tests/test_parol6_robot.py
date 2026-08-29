@@ -145,6 +145,7 @@ def test_effort_comes_from_each_joint_s_own_bom_motor() -> None:
     Upstream authors a flat ``effort="300"``, so the non-flat check stays too.
     """
     config = Parol6UrdfConfig()
+    derated = Parol6UrdfConfig(usable_torque_fraction=0.5)
     efforts = {name: config.effort_nm(name) for name in ARM_JOINT_NAMES}
     assert len(set(round(v, 9) for v in efforts.values())) > 1, "effort is flat again"
     for name in ARM_JOINT_NAMES:
@@ -154,13 +155,18 @@ def test_effort_comes_from_each_joint_s_own_bom_motor() -> None:
             * config.drivetrain_efficiency[name]
         )
         assert math.isclose(config.stall_torque_nm(name), stall, rel_tol=1e-12)
-        # ...and the effort is a DERATE of that, never the stall figure itself.
-        # Feeding stall torque in gave 8.5 kg of payload against a vendor claim of
-        # 1 kg, from entirely correct published inputs.
         assert math.isclose(
             efforts[name], stall * config.usable_torque_fraction, rel_tol=1e-12
         )
-        assert efforts[name] < stall
+        # **The shipped effort IS the stall figure now**, by explicit decision, so
+        # this no longer asserts a derate. What it asserts instead is that the
+        # derate still works, which is the property that actually matters: feeding
+        # stall torque in gave 8.5 kg of payload against a vendor claim of 1 kg,
+        # from entirely correct published inputs, so the escape hatch back to the
+        # conventional half-of-holding sizing has to keep functioning.
+        assert math.isclose(efforts[name], stall, rel_tol=1e-12)
+        assert derated.effort_nm(name) < stall
+        assert math.isclose(derated.effort_nm(name), 0.5 * stall, rel_tol=1e-12)
     # Three distinct motors reach the six joints, which is the whole correction.
     assert len({config.motor(name).model for name in ARM_JOINT_NAMES}) == 3
     # The shoulder is the strongest joint and the wrist the weakest -- which is what

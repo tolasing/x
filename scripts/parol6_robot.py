@@ -283,16 +283,27 @@ MOTORS: dict[str, StepperMotor] = {
 # position, which on an open-loop stepper arm means the pose is simply wrong from
 # then on.
 #
-# Conventional practice is to size a stepper axis at about half its holding torque
-# and this is that convention, not a measurement. It is named, defaulted and
-# overridable precisely because it is the weakest link in the derivation.
+# Conventional practice is to size a stepper axis at about half its holding torque.
+# **This ships at 1.0 -- the raw stall figure -- by the repo owner's explicit
+# decision, and the consequence is recorded here rather than argued with.**
 #
-# **What happens at 1.0 is why this exists.** Feeding raw holding torque in gives
-# joint2 a 10.4 N m ceiling and a computed payload of 8.5 kg near the base against
-# a vendor claim of 1 kg -- an answer nobody should believe, produced from entirely
-# correct published inputs by using the wrong *quantity*. Recorded because the
-# mistake was made here first.
-ASSUMED_USABLE_TORQUE_FRACTION = 0.5
+# At 1.0 the effort table is the published holding torque through the published
+# reduction and efficiency, and nothing else: joint2 gets 12.22 N m instead of 6.11,
+# joint6 1.22 instead of 0.61. Every number in it is then traceable to a datasheet,
+# which is the case for the choice.
+#
+# The case against, kept because it has already been measured: holding torque is
+# what the motor resists at standstill at rated current, i.e. the point at which it
+# is about to lose synchronism, and a positioning drive cannot be operated there --
+# a load that reaches it skips steps, which on an open-loop stepper arm means the
+# pose is simply wrong from then on. At 1.0 the model computed a payload of **8.5 kg
+# near the base against a vendor claim of 1 kg**, which is what this fraction was
+# introduced to fix. So the effort table is now an upper bound rather than a working
+# limit, and `parol6_payload.py`'s figures should be read as ceilings.
+#
+# Set `usable_torque_fraction=0.5` (or `--usable-torque-fraction 0.5`) to get the
+# conventional sizing back; nothing else has to change.
+ASSUMED_USABLE_TORQUE_FRACTION = 1.0
 
 # **ASSUMED, and the only unpublished input in the effort derivation.** The BOM
 # gives quantities but never says which motor goes on which joint; the docs do not
@@ -386,8 +397,10 @@ class Parol6UrdfConfig:
     # to make the model agree with the vendor's payload claim; that would convert
     # this branch's one independent check into a tautology.
     motor_torque_scale: float = 1.0
-    # Holding torque -> usable continuous torque. See ASSUMED_USABLE_TORQUE_FRACTION;
-    # 1.0 gives the stall ceiling and a payload figure that is not credible.
+    # Holding torque -> usable continuous torque. See ASSUMED_USABLE_TORQUE_FRACTION.
+    # Ships at 1.0, the stall ceiling, by explicit decision: every effort is then
+    # traceable to a datasheet, at the cost of the payload figures being upper bounds
+    # rather than working limits. 0.5 is the conventional stepper sizing.
     usable_torque_fraction: float = ASSUMED_USABLE_TORQUE_FRACTION
     max_velocity: float = UPSTREAM_MAX_VELOCITY
     # The SSG-48 is fitted by default. `target_total_mass_kg` remains the **arm's**

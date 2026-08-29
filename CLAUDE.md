@@ -1101,7 +1101,7 @@ Six repairs, all in `scripts/parol6_robot.py`:
 3. **`effort="300"` on all six joints** is a placeholder -- 300 N m out of a NEMA17
    is off by two orders of magnitude. Replaced with a figure **derived from the
    motors' own datasheets** through the published reduction ratios (6.4, 20, 18.095,
-   4, 4, 10), giving **1.37, 6.11, 5.25, 0.85, 0.85, 0.61 N m**. **First time on
+   4, 4, 10), giving **2.74, 12.22, 10.50, 1.71, 1.71, 1.22 N m**. **First time on
    this project an effort figure is derived rather than guessed.**
 
    **This was got wrong once, and the correction is the more useful lesson.** The
@@ -1124,19 +1124,25 @@ Six repairs, all in `scripts/parol6_robot.py`:
    entirely correct published inputs by using the wrong *quantity*. The URDF
    `effort` wants usable continuous torque, and none of the three datasheets
    contains a torque-speed curve, so that conversion cannot be read off them.
-   `ASSUMED_USABLE_TORQUE_FRACTION = 0.5` is the conventional half-of-holding
-   sizing rule, named as the assumption it is, and it is the weakest link in the
-   whole derivation.
+   `ASSUMED_USABLE_TORQUE_FRACTION` is that conversion, and it **ships at 1.0 --
+   the raw stall figure -- by the repo owner's explicit decision.** The case for it
+   is that every effort in the table is then traceable to a datasheet and nothing
+   in the chain is invented. The case against is the paragraph above and it has not
+   gone away: the effort table is now an **upper bound rather than a working
+   limit**, and `parol6_payload.py`'s figures should be read as ceilings. 0.5 is
+   the conventional half-of-holding stepper sizing and remains one flag away
+   (`--usable-torque-fraction 0.5`).
 
    Two facts only a datasheet gave up: the small motor holds **0.13 N m**, not the
    BOM catalogue's "16Ncm" -- the parts list was wrong -- and the EG17 planetary is
    **94%** efficient, not the 0.80 assumed while the vendor page was unreachable.
 
-   Consequences against the original table: J2 fell 8.00 -> 6.11 and **J6 fell
-   4.00 -> 0.61**, six times, because J6 carries the single smallest motor in the
-   BOM behind the second-highest reduction. The wrist, not the shoulder, is this
-   arm's torque limit -- which is what PhysX had been saying all along and the old
-   table could not express.
+   Consequences against the original table: J2 went 8.00 -> 12.22 and **J6 fell
+   4.00 -> 1.22**, because J6 carries the single smallest motor in the BOM behind
+   the second-highest reduction. The wrist, not the shoulder, is this arm's torque
+   limit -- which is what PhysX had been saying all along and the old table could
+   not express. That ratio is a property of the BOM and survives the fraction: at
+   0.5 the same table reads 1.37 / 6.11 / 5.25 / 0.86 / 0.86 / 0.61.
 
    The result now tracks the vendor's published split rather than dwarfing it:
    1 kg holds out to ~0.20 m radius and 0.5 kg to ~0.25 m, beyond which the model
@@ -1758,9 +1764,12 @@ that actually guarantees the latch holds -- 0.49 mm through that same phase.
 
 - **The joint limits**, though far less so than the Arctos's -- upstream publishes
   two disagreeing sets and this branch takes the URDF's.
-- **The motor holding torque (0.50 N m) and drivetrain efficiency (0.80)** behind the
-  effort table. The reduction ratios they scale are published; only the scale is a
-  guess.
+- **The drivetrain efficiencies** behind the effort table (belt 0.95, planetary 0.80,
+  except the EG17 planetary's published 0.94) and the **joint -> motor assignment**,
+  which nobody publishes. The holding torques and reduction ratios they scale are
+  both published, and with `usable_torque_fraction` now at 1.0 there is no
+  holding-to-usable assumption left in the table at all -- at the cost of it being a
+  stall ceiling rather than a continuous rating.
 - **The payload claim is UNVERIFIED.** `--payload` is written and **does not work**:
   the payload cube is spawned at the world origin and fixed-jointed to a flange
   1.1 m away, which yanks the arm, and 0.5 kg and 1.0 kg return identical numbers.

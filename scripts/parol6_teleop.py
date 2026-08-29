@@ -246,6 +246,19 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--usable-torque-fraction",
+        type=float,
+        default=None,
+        metavar="FRACTION",
+        help=(
+            "holding torque -> usable joint torque. Ships at 1.0, the motor's raw "
+            "STALL figure, so every effort is traceable to a datasheet. Pass 0.5 for "
+            "the conventional stepper sizing -- half of holding -- which is what a "
+            "positioning drive can actually hold without skipping steps. At 1.0 the "
+            "effort table is an upper bound and --payload figures read as ceilings"
+        ),
+    )
+    parser.add_argument(
         "--max-velocity",
         type=float,
         default=None,
@@ -1650,6 +1663,8 @@ def main() -> int:
     overrides = {}
     if ARGS.motor_torque_scale is not None:
         overrides["motor_torque_scale"] = ARGS.motor_torque_scale
+    if ARGS.usable_torque_fraction is not None:
+        overrides["usable_torque_fraction"] = ARGS.usable_torque_fraction
     if ARGS.max_velocity is not None:
         overrides["max_velocity"] = ARGS.max_velocity
     config = Parol6UrdfConfig(**overrides)
