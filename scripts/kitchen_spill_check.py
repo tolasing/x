@@ -136,6 +136,17 @@ def _parse_args() -> argparse.Namespace:
             "clean water"
         ),
     )
+    parser.add_argument(
+        "--isosurface",
+        action="store_true",
+        help=(
+            "render the puddle as a smooth extracted surface instead of the solver's "
+            "raw spheres. **This blinds the liquid score**: with it on, PhysX stops "
+            "writing particle positions to USD altogether and the read-back is zero "
+            "particles, so the liquid assertions stand down and only the dirt is "
+            "checked. The wipe itself is unaffected. For looking, not for measuring"
+        ),
+    )
     parser.add_argument("--no-fluid", action="store_true", help="crumbs only, no liquid")
     parser.add_argument("--no-dirt", action="store_true", help="liquid only, no crumbs")
     parser.add_argument(
@@ -220,6 +231,8 @@ def _spill_config() -> SpillConfig:
             overrides["span_y"] = ARGS.spill_span
         if ARGS.cohesion is not None:
             overrides["cohesion"] = ARGS.cohesion
+        if ARGS.isosurface:
+            overrides["isosurface"] = True
         if ARGS.particles is not None:
             # Coarsen rather than shrink: the footprint is what the stroke is sized
             # against, so a smaller budget buys bigger particles, not a smaller spill.
@@ -422,7 +435,15 @@ def main() -> int:
         world.step(render=render)
 
     liquid = _liquid_positions(stage)
-    if spill_info is not None:
+    if spill_info is not None and ARGS.isosurface:
+        print(
+            "[spill_check] --isosurface is on, so the liquid checks stand down: PhysX "
+            "renders the extracted mesh and stops writing particle positions to USD, "
+            f"and this reads back {len(liquid)} of {spill_info.particle_count}. Only the "
+            "dirt is scored below. Re-run without it to measure the liquid",
+            flush=True,
+        )
+    elif spill_info is not None:
         # Liveness FIRST. A frozen puddle passes every geometric check below -- it is
         # sitting exactly where it was authored, which is precisely what "settled
         # correctly" looks like.
@@ -589,7 +610,11 @@ def main() -> int:
     if ARGS.dry_run:
         # The control. A stroke that never touches the spill must not clean it, and
         # anything that reaches the sink here is something that got there on its own.
-        for label, score in (("liquid", after_liquid), ("dirt", after_dirt)):
+        controls = (("dirt", after_dirt),) if ARGS.isosurface else (
+            ("liquid", after_liquid),
+            ("dirt", after_dirt),
+        )
+        for label, score in controls:
             if score.total and score.fraction_in_sink > 0.02:
                 failures.append(
                     f"FAIL: --dry-run swept past the spill and {score.fraction_in_sink * 100:.0f}% "
@@ -603,7 +628,9 @@ def main() -> int:
                 flush=True,
             )
     else:
-        if spill_info is not None and after_liquid.fraction_in_sink < ARGS.min_liquid:
+        if spill_info is not None and ARGS.isosurface:
+            pass  # stood down above; the read-back is empty by construction
+        elif spill_info is not None and after_liquid.fraction_in_sink < ARGS.min_liquid:
             failures.append(
                 f"FAIL: {after_liquid.fraction_in_sink * 100:.0f}% of the liquid reached the "
                 f"sink, under the {ARGS.min_liquid * 100:.0f}% bar ({after_liquid})"

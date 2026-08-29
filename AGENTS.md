@@ -457,6 +457,11 @@ sponge up".
 4. **`--spill` is refused under `--scripted-test` and `--axis-check`**, because GPU PBD
    is not reproducible run to run and both of those assert on measured numbers. Both
    were re-run with this change in and are identical to the baseline.
+5. **`--isosurface` makes the puddle look like water and blinds the liquid score.**
+   PhysX stops writing particle positions to USD once it is rendering the extracted
+   mesh — measured, 0 of 144 read back — so both entrypoints stand the liquid
+   assertions down and say so. Use it for looking and recording; leave it off to
+   measure. The wipe itself is unaffected either way.
 
 ## Canonical validation
 

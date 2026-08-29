@@ -1932,6 +1932,39 @@ the two fixes pull against each other:
 `is_over_the_sink()` is still exactly right for the job it was written for, deciding
 where material may be **seeded**, and the configs still use it there.
 
+#### The isosurface is real, and it is mutually exclusive with measuring
+
+The puddle renders as a scatter of blue pebbles by default, because that is exactly
+what it is: a ``UsdGeom.Points`` prim showing the solver's own spheres. PhysX can
+extract a smooth surface from the particle field instead --
+``PhysxParticleIsosurfaceAPI`` plus ``PhysxParticleSmoothingAPI`` and
+``PhysxParticleAnisotropyAPI``, all on the particle *system* -- and it looks like
+water.
+
+**But turning it on reads back zero particles.** Measured: 0 of 144. PhysX stops
+writing positions to USD altogether once the render path is the generated
+``<system>/Isosurface`` mesh, and since ``sink_score`` counts particles, the liquid
+score goes blind. Upstream's own isosurface tests are the tell -- they check that
+mesh's *extents* and never read the points once it is on.
+
+Nothing about the solver changes and the wipe works exactly as well; it simply cannot
+be scored. So it is **opt-in** (``--isosurface`` on both entrypoints, default off), and
+both entrypoints **stand the liquid assertions down and say so** rather than reporting
+a confident 0% that would read as a wipe doing nothing.
+
+Two smaller things came with it. The isosurface takes its appearance from the **render
+material bound to the particle system** -- upstream says so in a comment -- so that one
+prim now carries a ``UsdPreviewSurface`` *and* the PBD material API and is bound twice,
+for physics and for looks; the points prim's ``displayColor`` is only ever seen with
+the isosurface off. And the three post-processing APIs are deliberately left at their
+**defaults**, which is the reverse of this file's usual rule: every length they take
+auto-derives from the particle contact offset already authored, and setting them by
+hand would mean re-deriving four more metre values from centimetre examples. The
+unstated-defaults rule is about physics that must reach PhysX; this is rendering, and
+here the defaults are the safe path rather than the lazy one. The anisotropy scale/min/
+max *are* set, because upstream overrides exactly those when the isosurface is on --
+and they are ratios, not lengths, so they carry across from a centimetre stage.
+
 #### Small things that were not what they looked like
 
 * **Crumbs "drifting" 12 mm before anything wiped** is not the discarded-collider trap

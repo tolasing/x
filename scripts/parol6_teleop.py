@@ -370,6 +370,16 @@ def _parse_args() -> argparse.Namespace:
         help="liquid only, no crumbs",
     )
     parser.add_argument(
+        "--isosurface",
+        action="store_true",
+        help=(
+            "render the puddle as a smooth extracted surface instead of the solver's "
+            "raw spheres -- it looks like water rather than like blue pebbles. Note "
+            "PhysX then stops writing particle positions to USD, so the live liquid "
+            "percentage goes blind and reports so. The wipe itself is unaffected"
+        ),
+    )
+    parser.add_argument(
         "--axis-check",
         action="store_true",
         help=(
@@ -631,6 +641,8 @@ def _spill_config() -> SpillConfig:
         if ARGS.spill_span is not None:
             overrides["span_x"] = ARGS.spill_span
             overrides["span_y"] = ARGS.spill_span
+        if ARGS.isosurface:
+            overrides["isosurface"] = True
         if ARGS.particles is not None:
             # Coarsen rather than shrink: the footprint is what the sponge is sized
             # against, so a smaller budget buys bigger particles, not a smaller spill.
@@ -898,6 +910,13 @@ class _SpillWatch:
         liquid = read_particle_positions(self.stage)
         dirt = self._dirt()
         liquid_score = sink_score(liquid, surface_z=self.mount.surface_z)
+        # Blind rather than 0%: with the isosurface on there are no particle positions
+        # in USD to count, and a confident "0%" would read as a wipe doing nothing.
+        liquid_text = (
+            "blind(isosurface)"
+            if not liquid
+            else f"{liquid_score.fraction_in_sink * 100:.0f}%"
+        )
         dirt_score = sink_score(dirt, surface_z=self.mount.surface_z)
 
         centre = _as_numpy(self.sponge_prim.get_world_poses()[0])[0]
@@ -915,7 +934,7 @@ class _SpillWatch:
             xs = [float(p[0]) for p in on_counter]
             spread = f"{(max(xs) - min(xs)) * 1000:.0f}mm wide"
         return (
-            f"[parol6_teleop] SPILL liquid={liquid_score.fraction_in_sink * 100:.0f}% "
+            f"[parol6_teleop] SPILL liquid={liquid_text} "
             f"dirt={dirt_score.fraction_in_sink * 100:.0f}% sponge={held} "
             f"leftover={spread} (the sponge is "
             f"{self.sponge_info.config.length * 1000:.0f}mm across)"
@@ -1935,8 +1954,17 @@ def main() -> int:
         # of them reports itself -- see verify_particles_are_live.
         liquid = read_particle_positions(stage)
         seeded = spill_config.particle_positions(mount, mount.surface_z)
-        print(verify_particles_are_live(seeded, liquid), flush=True)
-        print(verify_spill_settled(liquid, surface_z=mount.surface_z), flush=True)
+        if ARGS.isosurface:
+            print(
+                f"[parol6_teleop] --isosurface is on: PhysX renders the extracted mesh "
+                f"and stops writing particle positions to USD ({len(liquid)} read back "
+                f"of {spill_info.particle_count}), so the live liquid percentage is "
+                "blind. The wipe itself is unaffected",
+                flush=True,
+            )
+        else:
+            print(verify_particles_are_live(seeded, liquid), flush=True)
+            print(verify_spill_settled(liquid, surface_z=mount.surface_z), flush=True)
         if dirt_info is not None:
             crumbs = [
                 tuple(float(v) for v in q)

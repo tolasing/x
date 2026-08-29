@@ -422,6 +422,21 @@ class SpillConfig:
     damping: float = 0.0
     vorticity_confinement: float = 0.0
     color: tuple[float, float, float] = (0.18, 0.42, 0.68)
+    # Render the puddle as an extracted surface rather than as the solver's own
+    # spheres -- which is what it looks like otherwise, a scatter of blue pebbles.
+    #
+    # **Off by default, and the reason is not cost: it BLINDS THE MEASUREMENT.**
+    # Measured, with the isosurface on the ``points`` attribute reads back **zero
+    # particles** -- PhysX stops writing them to USD entirely, because the render path
+    # is now the generated ``<system>/Isosurface`` mesh. Upstream's own isosurface
+    # tests are the tell: they check that mesh's *extents* and never read the points
+    # once it is on.
+    #
+    # Nothing about the solver changes, so the wipe still works exactly as well; it
+    # simply cannot be scored, since ``sink_score`` counts particles. So this is an
+    # opt-in for looking at the scene and recording it, and the entrypoints stop
+    # asserting on liquid when it is set rather than reporting a confident 0%.
+    isosurface: bool = False
 
     def __post_init__(self) -> None:
         offset = float(self.particle_contact_offset)
@@ -621,7 +636,7 @@ def build_spill(stage: object, mount, config: SpillConfig | None = None) -> Spil
     would offset every measurement silently, so it is asserted rather than assumed.
     """
     from omni.physx.scripts import particleUtils, physicsUtils
-    from pxr import Gf, Sdf, UsdGeom
+    from pxr import Gf, Sdf, UsdGeom, UsdShade
 
     config = config or SpillConfig()
     config.validate_placement(mount)
@@ -660,6 +675,23 @@ def build_spill(stage: object, mount, config: SpillConfig | None = None) -> Spil
         raise RuntimeError(f"PhysX would not define a particle system at {PARTICLE_SYSTEM_PATH}")
 
     material_path = Sdf.Path(PBD_MATERIAL_PATH)
+    # **One prim carrying two materials, and that is upstream's own arrangement.**
+    # ``ParticlePostProcessingDemo`` notes that "the isosurface uses the render material
+    # assigned to the particle system", so the extracted surface takes its appearance
+    # from whatever is bound there -- not from the ``displayColor`` on the points, which
+    # is only ever seen when the isosurface is off. So this prim gets a
+    # UsdPreviewSurface *and* the PBD material API, and is bound to the system twice:
+    # once for physics, once for looks.
+    material = UsdShade.Material.Define(stage, material_path)
+    shader = UsdShade.Shader.Define(stage, material_path.AppendChild("Shader"))
+    shader.CreateIdAttr("UsdPreviewSurface")
+    shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*config.color))
+    shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.15)
+    shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(0.0)
+    shader.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(0.75)
+    shader.CreateInput("ior", Sdf.ValueTypeNames.Float).Set(1.33)
+    material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+
     particleUtils.add_pbd_particle_material(
         stage,
         material_path,
@@ -670,9 +702,29 @@ def build_spill(stage: object, mount, config: SpillConfig | None = None) -> Spil
         damping=config.damping,
         vorticity_confinement=config.vorticity_confinement,
     )
-    physicsUtils.add_physics_material_to_prim(
-        stage, stage.GetPrimAtPath(Sdf.Path(PARTICLE_SYSTEM_PATH)), material_path
-    )
+    system_prim = stage.GetPrimAtPath(Sdf.Path(PARTICLE_SYSTEM_PATH))
+    physicsUtils.add_physics_material_to_prim(stage, system_prim, material_path)
+    UsdShade.MaterialBindingAPI.Apply(system_prim)
+    UsdShade.MaterialBindingAPI(system_prim).Bind(material)
+
+    if config.isosurface:
+        # **Deliberately all-defaults, which is the opposite of this module's usual
+        # rule -- and for the same reason as the rule.** Every length these three APIs
+        # take (grid spacing, surface distance, smoothing radius) auto-derives from the
+        # particle contact offset already authored above. Setting them by hand would
+        # mean re-deriving four more metre values from a body of upstream examples
+        # written in centimetres, which is exactly the trap this file opens with. The
+        # unstated-defaults rule is about physics that must reach PhysX; this is
+        # rendering, and the defaults are the safe path rather than the lazy one.
+        particleUtils.add_physx_particle_isosurface(stage, Sdf.Path(PARTICLE_SYSTEM_PATH))
+        particleUtils.add_physx_particle_smoothing(stage, Sdf.Path(PARTICLE_SYSTEM_PATH))
+        # The three anisotropy numbers ARE set, because upstream sets them: its own
+        # demo overrides exactly these when the isosurface is on, with `min=1.0`
+        # commented "avoids gaps in surface". They are ratios, not lengths, so they
+        # carry across from a centimetre stage unchanged.
+        particleUtils.add_physx_particle_anisotropy(
+            stage, Sdf.Path(PARTICLE_SYSTEM_PATH), scale=5.0, min=1.0, max=2.0
+        )
 
     positions = config.particle_positions(mount, mount.surface_z)
     points = particleUtils.add_physx_particleset_points(
@@ -714,6 +766,13 @@ def build_spill(stage: object, mount, config: SpillConfig | None = None) -> Spil
         f"in -Y, and {deliverable * 100:.0f}% of the puddle sits on x-columns that cross the "
         f"basin ({SINK_OPENING_X[0]:+.3f}..{SINK_OPENING_X[1]:+.3f}) -- a straight push "
         f"cannot deliver the rest",
+        flush=True,
+    )
+    print(
+        "[kitchen_spill] isosurface on (with smoothing and anisotropy): the puddle "
+        "renders as an extracted surface rather than as the solver's own spheres"
+        if config.isosurface
+        else "[kitchen_spill] isosurface OFF: the puddle renders as the solver spheres it is",
         flush=True,
     )
     print(
