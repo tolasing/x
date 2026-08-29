@@ -120,6 +120,12 @@ from pathlib import Path
 
 from stl_normals import author_face_normals, crease_normals  # noqa: F401  (re-exported)
 
+# The rail's travel, from the module that also sizes the beam. Two independent
+# copies would let the solver and the scene disagree about how far the carriage
+# can go, and the failure is silent -- see bench_rail.DEFAULT_RAIL_TRAVEL, where a
+# sweep sat at 93.1% reporting an excursion pinned at exactly the stale limit.
+from parol6_rail import DEFAULT_TRAVEL as DEFAULT_RAIL_TRAVEL
+
 from parol6_asset import (
     ASSET_CHECKOUT,
     MESH_URI_PREFIX,
@@ -166,6 +172,26 @@ JOINT_RENAMES = dict(zip(UPSTREAM_JOINT_NAMES, ARM_JOINT_NAMES))
 
 WORLD_LINK_NAME = "world"
 WORLD_JOINT_NAME = "base_joint"
+
+# The rail, inserted above base_link so the carriage becomes the URDF root and
+# fix_base pins that instead. See _rail_joint_element for why it cannot be bolted
+# onto the composed stage.
+RAIL_LINK_NAME = "rail_base"
+RAIL_JOINT_NAME = "rail_joint"
+# The prismatic axis, in the joint frame -- which an identity origin makes the
+# parent (``rail_base``) frame, i.e. the robot prim's own. **Not the B601's
+# ``0 1 0``**: this arm's prim is yawed 180 degrees to face the counter, so local
+# +Y is world -Y and this sign is what makes a positive rail command travel along
+# world +Y. See _rail_joint_element.
+#
+# One tuple, read by both the URDF writer and the controller, because they have to
+# agree about which way the carriage goes and disagreeing is silent: the arm would
+# simply slide the wrong way while every joint position looked healthy.
+RAIL_AXIS_LOCAL = (0.0, -1.0, 0.0)
+# The carriage plate's material. Matches Parol6RailConfig.aluminium_color, so the
+# plate and the beam it rides on are the same metal.
+RAIL_MATERIAL_NAME = "parol6_rail_aluminium"
+RAIL_MATERIAL_RGBA = "0.72 0.73 0.75 1"
 
 # world + base_link + L1..L6, and base_joint + L1..L6, as fetched.
 EXPECTED_LINK_COUNT = 8
@@ -369,6 +395,27 @@ class Parol6UrdfConfig:
     # `total_mass_kg` is what PhysX should then report.
     tool: str = TOOL_SSG48
     gripper: Ssg48Config = field(default_factory=Ssg48Config)
+    # The rail. `rail_travel` is NOT a second copy of the scene's number -- it is
+    # the same constant, imported, because this is the copy the solver obeys.
+    rail: bool = True
+    rail_travel: float = DEFAULT_RAIL_TRAVEL
+    # ASSUMED, both of them. There is no rail in the vendor's product and no
+    # datasheet to derive from, so these are a plausible small linear actuator
+    # rather than a measurement, and are named here so nothing quotes them as one.
+    # parol6_sim_check reads back what PhysX actually does with them.
+    rail_effort: float = 200.0
+    rail_max_velocity: float = 0.5
+    # The carriage's own mass. Dynamically irrelevant -- fix_base pins this link --
+    # but a massless link risks being merged away or rejected by the importer, and
+    # unlike every other link here it has no mesh to compute mass properties from.
+    # Reported separately by parol6_sim_check so it cannot be mistaken for arm mass.
+    carriage_mass: float = 0.5
+    carriage_inertia: float = 0.01
+    # Matches Parol6RailConfig.plate_size/plate_thickness, and offset backwards by
+    # its plate_offset_x for the same reason: base_link's casting is not centred on
+    # the mount, spanning local x -0.1775..+0.0500.
+    carriage_plate_size: tuple[float, float, float] = (0.24, 0.16, 0.012)
+    carriage_plate_offset_x: float = 0.064
 
     def __post_init__(self) -> None:
         if self.target_total_mass_kg <= 0.0:
@@ -420,6 +467,16 @@ class Parol6UrdfConfig:
             )
         if self.max_velocity <= 0.0:
             raise ValueError(f"max_velocity must be positive, got {self.max_velocity}")
+        if self.rail:
+            if self.rail_travel <= 0.0:
+                raise ValueError(f"rail_travel must be positive, got {self.rail_travel}")
+            if self.rail_effort <= 0.0 or self.rail_max_velocity <= 0.0:
+                raise ValueError("rail effort and velocity limits must be positive")
+            if self.carriage_mass <= 0.0 or self.carriage_inertia <= 0.0:
+                raise ValueError(
+                    "the carriage needs real mass and inertia; a massless link risks "
+                    "being merged away by the importer and it has no mesh to derive from"
+                )
         if self.tool not in TOOL_CHOICES:
             raise ValueError(f"tool must be one of {TOOL_CHOICES}, got {self.tool!r}")
 
@@ -429,9 +486,21 @@ class Parol6UrdfConfig:
 
     @property
     def total_mass_kg(self) -> float:
-        """Arm plus tool -- what ``parol6_sim_check`` reads back off PhysX."""
+        """Arm plus tool -- the **robot's** mass, and the vendor-checkable one."""
         tool_mass = self.gripper.total_mass_kg if self.has_tool else 0.0
         return float(self.target_total_mass_kg) + float(tool_mass)
+
+    @property
+    def physx_total_mass_kg(self) -> float:
+        """What PhysX sums over the links, carriage included.
+
+        Deliberately a *different* property from ``total_mass_kg``. The carriage is
+        scene hardware bolted under the robot, not part of the arm's published
+        5.5 kg, and folding it in would quietly turn a figure that can be checked
+        against the vendor into one that cannot.
+        """
+        carriage = float(self.carriage_mass) if self.rail else 0.0
+        return self.total_mass_kg + carriage
 
     @property
     def nominal_tcp_offset_m(self) -> float:
@@ -449,8 +518,27 @@ class Parol6UrdfConfig:
 
     @property
     def dof_names(self) -> tuple[str, ...]:
-        """Every driven DOF, in URDF order. Resolve by name, never by index."""
-        return (*ARM_JOINT_NAMES, *JAW_JOINT_NAMES) if self.has_tool else ARM_JOINT_NAMES
+        """Every driven DOF, in URDF order. Resolve by name, never by index.
+
+        **Rail first.** It is upstream of ``joint1`` in the chain, so keeping the
+        DOF order the same as the chain order keeps a Jacobian's columns aligned
+        with the joint vector the solver returns -- the B601 records the same
+        ordering for the same reason.
+        """
+        rail = (RAIL_JOINT_NAME,) if self.rail else ()
+        jaws = JAW_JOINT_NAMES if self.has_tool else ()
+        return (*rail, *ARM_JOINT_NAMES, *jaws)
+
+    @property
+    def chain_joint_names(self) -> tuple[str, ...]:
+        """The DOFs between the fixed root and the tool -- what the IK solves.
+
+        Every driven joint except the jaws, which move the fingers rather than the
+        tool frame. With the rail this is 7 against a 6-DOF task, so the arm is
+        **redundant** and has a null space; without it the chain is square.
+        """
+        rail = (RAIL_JOINT_NAME,) if self.rail else ()
+        return (*rail, *ARM_JOINT_NAMES)
 
     def limit_rad(self, joint_name: str) -> tuple[float, float]:
         return self.joint_limits_rad[joint_name]
@@ -521,6 +609,124 @@ def _strip_world_link(robot: ElementTree.Element) -> None:
         )
     robot.remove(world)
     robot.remove(joint)
+
+
+def _rail_link_element(config: Parol6UrdfConfig) -> ElementTree.Element:
+    """The new URDF root: the fixed anchor the carriage slides along.
+
+    **Inertial only, no visual, and that differs from the B601 deliberately.**
+    ``fix_base=True`` pins the URDF root, so this link does not move -- it sits at
+    the rail's centre for the life of the scene. The B601 draws its carriage plate
+    here and gets away with it because nothing looks closely; drawing one here
+    would leave a plate stranded at mid-rail while the arm slid away from it. The
+    plate goes on ``base_link`` instead, where it rides the carriage it represents.
+
+    The mass is not physics, it is importer insurance: a link with no inertial is
+    not a massless link, it is one whose mass the importer invents, and one with no
+    mesh has nothing to derive from.
+    """
+    link = ElementTree.Element("link", {"name": RAIL_LINK_NAME})
+    inertial = ElementTree.SubElement(link, "inertial")
+    ElementTree.SubElement(inertial, "origin", {"xyz": "0 0 0", "rpy": "0 0 0"})
+    ElementTree.SubElement(inertial, "mass", {"value": str(float(config.carriage_mass))})
+    inertia = str(float(config.carriage_inertia))
+    ElementTree.SubElement(
+        inertial,
+        "inertia",
+        {"ixx": inertia, "ixy": "0", "ixz": "0", "iyy": inertia, "iyz": "0", "izz": inertia},
+    )
+    return link
+
+
+def _rail_joint_element(config: Parol6UrdfConfig) -> ElementTree.Element:
+    """The slide, and it has to be here rather than on the composed stage.
+
+    ``bench_robot.py``'s docstring records the three variants that were tried and
+    measured on the B601 and do not work: a world-to-link joint is consumed as a
+    fixed-base *marker* with its type ignored entirely, an intermediate anchor does
+    produce a real DOF but ``omni.physx`` pins ``base_link`` as the root regardless
+    of authoring order or which prim carries the API, and runtime USD writes never
+    reach PhysX at all. The URDF importer has no such heuristic -- it builds the
+    articulation straight from ``<parent>``/``<child>`` -- so whatever link is the
+    URDF root becomes the base.
+
+    **The axis is ``0 -1 0`` and that is this arm's own problem, not a copy of the
+    B601's.** A URDF axis is expressed in the *joint* frame, which an identity
+    origin makes the parent frame -- here ``rail_base``, which is the prim frame.
+    The B601's prim is unrotated, so its ``0 1 0`` is plainly world +Y. This one is
+    yawed 180 degrees to face the counter it stands in front of, which maps local
+    +Y onto world -Y. So ``0 -1 0`` is what makes a positive rail command travel
+    along world +Y and lets the carriage position be read as a world coordinate.
+
+    Do not reason this one out and ship it; ``parol6_sim_check --scene`` drives the
+    joint and reads the direction back off PhysX. The SSG-48's jaws are the standing
+    warning -- upstream gave both a single shared axis property, converting them
+    naively drove both the same way, and the gripper slid sideways instead of
+    closing while reporting entirely healthy joint positions throughout.
+    """
+    joint = ElementTree.Element("joint", {"name": RAIL_JOINT_NAME, "type": "prismatic"})
+    ElementTree.SubElement(joint, "origin", {"xyz": "0 0 0", "rpy": "0 0 0"})
+    ElementTree.SubElement(joint, "parent", {"link": RAIL_LINK_NAME})
+    ElementTree.SubElement(joint, "child", {"link": BASE_LINK_NAME})
+    ElementTree.SubElement(
+        joint, "axis", {"xyz": " ".join(str(v) for v in RAIL_AXIS_LOCAL)}
+    )
+    ElementTree.SubElement(
+        joint,
+        "limit",
+        {
+            "lower": str(-float(config.rail_travel)),
+            "upper": str(float(config.rail_travel)),
+            "effort": str(float(config.rail_effort)),
+            "velocity": str(float(config.rail_max_velocity)),
+        },
+    )
+    return joint
+
+
+def _add_carriage_visual(robot: ElementTree.Element, config: Parol6UrdfConfig) -> None:
+    """Draw the carriage plate on ``base_link``, so it rides with the arm.
+
+    ``base_link``'s URDF origin is the underside of the base casting -- the mounting
+    plane -- so the plate hangs just below it, exactly where ``Parol6RailConfig``
+    puts the static one it replaces. Visual only and never a collider: a collider
+    here would sit inside the beam it rides on and fight it every frame.
+    """
+    base = robot.find(f"./link[@name='{BASE_LINK_NAME}']")
+    if base is None:
+        raise RuntimeError(f"no <link name='{BASE_LINK_NAME}'> to carry the carriage plate")
+    size_x, size_y, size_z = (float(v) for v in config.carriage_plate_size)
+    visual = ElementTree.SubElement(base, "visual", {"name": "carriage_plate"})
+    ElementTree.SubElement(
+        visual,
+        "origin",
+        {"xyz": f"{float(config.carriage_plate_offset_x)} 0 {-size_z / 2.0}", "rpy": "0 0 0"},
+    )
+    geometry = ElementTree.SubElement(visual, "geometry")
+    ElementTree.SubElement(geometry, "box", {"size": f"{size_x} {size_y} {size_z}"})
+    ElementTree.SubElement(visual, "material", {"name": RAIL_MATERIAL_NAME})
+
+
+def _insert_rail(robot: ElementTree.Element, config: Parol6UrdfConfig) -> None:
+    """Put ``rail_base`` above ``base_link`` and hang the carriage plate off it."""
+    if robot.find(f"./link[@name='{BASE_LINK_NAME}']") is None:
+        raise RuntimeError(f"no <link name='{BASE_LINK_NAME}'> to mount the rail above")
+    if robot.find(f"./link[@name='{RAIL_LINK_NAME}']") is not None:
+        raise RuntimeError(f"a {RAIL_LINK_NAME} link already exists")
+    # The material has to be DEFINED at robot level, not just referenced inline in
+    # the visual. _check_materials_are_defined caught this one on the first run and
+    # that is the whole reason it exists: the Arctos build dropped upstream's
+    # materials.xacro, left ten dangling references, and the importer turned every
+    # one into diffuseColor (0,0,0) with opacity 0 -- a black, fully transparent arm
+    # you look straight through, with no error at any stage.
+    if robot.find(f"./material[@name='{RAIL_MATERIAL_NAME}']") is None:
+        definition = ElementTree.Element("material", {"name": RAIL_MATERIAL_NAME})
+        ElementTree.SubElement(definition, "color", {"rgba": RAIL_MATERIAL_RGBA})
+        robot.append(definition)
+    _add_carriage_visual(robot, config)
+    # Two insert(0, ...) calls, so the link lands first and the joint second.
+    robot.insert(0, _rail_joint_element(config))
+    robot.insert(0, _rail_link_element(config))
 
 
 def _rename_joints(robot: ElementTree.Element) -> int:
@@ -766,6 +972,11 @@ def build_parol6_urdf(config: Parol6UrdfConfig | None = None) -> Path:
     tool_links, tool_offset = (
         graft_onto(robot, config.gripper) if config.has_tool else (0, 0.0)
     )
+    # Last, and after the mass rescale on purpose: the carriage is scene hardware,
+    # not part of the arm's 5.5 kg, and scaling it would corrupt the factor that
+    # figure is derived from.
+    if config.rail:
+        _insert_rail(robot, config)
 
     robot.set("name", ROBOT_NAME)
 
@@ -786,6 +997,7 @@ def build_parol6_urdf(config: Parol6UrdfConfig | None = None) -> Path:
         f"{materials} materials named ({defined} defined), "
         f"{rewritten} mesh paths rewritten, {bounded} joints bounded, "
         f"mass x{factor:.4f} -> {config.target_total_mass_kg:.2f} kg, "
+        f"rail {'+' + RAIL_JOINT_NAME + ' +-' + format(config.rail_travel, '.4f') + ' m' if config.rail else 'none'}, "
         f"tool {config.tool} (+{tool_links} links, "
         f"{config.gripper.total_mass_kg if config.has_tool else 0.0:.3f} kg, "
         f"seated {tool_offset * 1000:.1f} mm off the flange, TCP "
@@ -822,8 +1034,11 @@ def build_parol6_usd(
 ) -> str:
     """Import the repaired URDF and return the generated USD file path.
 
-    ``fix_base=True`` pins ``base_link``, the URDF root -- the PAROL6 bolts flat to
-    the surface it works on, as the Arctos does and as the B601 cannot.
+    ``fix_base=True`` pins the URDF *root*. With the rail that root is ``rail_base``
+    rather than ``base_link``, so the anchor is the rail and the whole robot rides
+    the prismatic DOF beneath it; with ``rail=False`` it is ``base_link`` again and
+    the arm bolts flat to the surface it works on, as the Arctos does and as the
+    B601 cannot.
 
     Gains match the Arctos's 2000/100; this arm is about half its corrected mass
     again, and ``parol6_sim_check`` reports whether they hold.

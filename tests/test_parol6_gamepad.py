@@ -32,6 +32,7 @@ from parol6_gripper import (  # noqa: E402
 )
 from parol6_robot import (  # noqa: E402
     ARM_JOINT_NAMES,
+    RAIL_JOINT_NAME,
     TOOL_LINK_NAME,
     Parol6UrdfConfig,
     build_parol6_urdf,
@@ -48,7 +49,9 @@ pytestmark = requires_upstream
 # reports on the real import -- right jaw before left, which is the reverse of the
 # URDF -- so a controller that resolved jaws by index rather than by name would fail
 # here instead of only on hardware.
-DOF_NAMES = [*ARM_JOINT_NAMES, JAW_JOINT_NAMES[1], JAW_JOINT_NAMES[0]]
+# Rail first, matching Parol6UrdfConfig.dof_names and the real import.
+DOF_NAMES = [RAIL_JOINT_NAME, *ARM_JOINT_NAMES, JAW_JOINT_NAMES[1], JAW_JOINT_NAMES[0]]
+CHAIN_JOINT_NAMES = [RAIL_JOINT_NAME, *ARM_JOINT_NAMES]
 MOUNT = (-0.10, 0.0, 0.99405)
 SURFACE_Z = MOUNT[2]
 TOOL_FLOOR_Z = SURFACE_Z + tm.TOPDOWN_FLOOR_M
@@ -65,8 +68,8 @@ class FakeArticulation:
     windup case deterministically.
     """
 
-    def __init__(self, lower, upper, *, mode: str = "perfect") -> None:
-        self.dof_names = list(DOF_NAMES)
+    def __init__(self, lower, upper, *, mode: str = "perfect", dof_names=None) -> None:
+        self.dof_names = list(DOF_NAMES if dof_names is None else dof_names)
         self._lower = np.asarray(lower, dtype=np.float64)
         self._upper = np.asarray(upper, dtype=np.float64)
         self._positions = np.zeros(len(DOF_NAMES), dtype=np.float64)
@@ -89,7 +92,11 @@ class FakeArticulation:
     # -- helpers the tests read ------------------------------------------
     @property
     def chain_writes(self):
-        return [w for w in self.writes if len(w[0]) == len(ARM_JOINT_NAMES)]
+        # Whatever is not a jaw write. Classifying by width against a fixed number
+        # stopped working the moment the rail widened the chain from six to seven,
+        # and it failed by reporting *no* chain writes at all rather than by
+        # raising -- which reads as "the latch never fired".
+        return [w for w in self.writes if len(w[0]) != len(JAW_JOINT_NAMES)]
 
     @property
     def jaw_writes(self):
@@ -107,25 +114,26 @@ def gripper(urdf_path):
     return flange_frame(urdf_path)
 
 
-def make_solver(urdf_path):
+def make_solver(urdf_path, *, rail=True):
     from arm_ik import PinocchioArmIK
 
-    return PinocchioArmIK(
-        str(urdf_path), list(ARM_JOINT_NAMES), ee_frame=TOOL_LINK_NAME
-    )
+    names = CHAIN_JOINT_NAMES if rail else list(ARM_JOINT_NAMES)
+    return PinocchioArmIK(str(urdf_path), list(names), ee_frame=TOOL_LINK_NAME)
 
 
-def make_controller(urdf_path, gripper, *, mode="perfect", schedule=None, **kwargs):
-    solver = make_solver(urdf_path)
-    lower = np.zeros(len(DOF_NAMES))
-    upper = np.zeros(len(DOF_NAMES))
-    arm_lower, arm_upper = solver.controlled_limits
-    lower[: len(ARM_JOINT_NAMES)] = arm_lower
-    upper[: len(ARM_JOINT_NAMES)] = arm_upper
+def make_controller(urdf_path, gripper, *, mode="perfect", schedule=None, rail=True, **kwargs):
+    solver = make_solver(urdf_path, rail=rail)
+    dof_names = DOF_NAMES if rail else [n for n in DOF_NAMES if n != RAIL_JOINT_NAME]
+    lower = np.zeros(len(dof_names))
+    upper = np.zeros(len(dof_names))
+    chain_lower, chain_upper = solver.controlled_limits
+    for name, low, high in zip(solver.controlled_dof_names, chain_lower, chain_upper):
+        lower[dof_names.index(name)] = low
+        upper[dof_names.index(name)] = high
     for name in JAW_JOINT_NAMES:
-        lower[DOF_NAMES.index(name)] = JAW_OPEN_M
-        upper[DOF_NAMES.index(name)] = JAW_CLOSED_M
-    robot = FakeArticulation(lower, upper, mode=mode)
+        lower[dof_names.index(name)] = JAW_OPEN_M
+        upper[dof_names.index(name)] = JAW_CLOSED_M
+    robot = FakeArticulation(lower, upper, mode=mode, dof_names=dof_names)
     options = dict(
         mount_position=MOUNT,
         flange=gripper,
@@ -145,7 +153,8 @@ def hold(vector, ticks):
     return [("phase", ticks, np.asarray(vector, dtype=np.float64))]
 
 
-STILL = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+# 8 wide: six motion channels, the gripper toggle, and the rail slide.
+STILL = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
 
 
 # --------------------------------------------------------------------------
@@ -155,14 +164,20 @@ STILL = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
 
 def test_dofs_resolve_by_name_not_index(urdf_path, gripper):
     robot, controller = make_controller(urdf_path, gripper)
-    assert controller.chain_dof_names == list(ARM_JOINT_NAMES)
+    assert controller.chain_dof_names == CHAIN_JOINT_NAMES
     assert controller.chain_dof_indices == [
-        robot.dof_names.index(n) for n in ARM_JOINT_NAMES
+        robot.dof_names.index(n) for n in CHAIN_JOINT_NAMES
     ]
     # And these are the RENAMED names. Upstream calls the joints L1..L6, the same
     # names it gives the links, which is why parol6_robot renames them -- a
-    # resolve-by-name convention needs the names to identify one thing each.
-    assert all(name.startswith("joint") for name in controller.chain_dof_names)
+    # resolve-by-name convention needs the names to identify one thing each. The
+    # rail is the one exception, and it is this repo's own insertion.
+    assert all(
+        name.startswith("joint") for name in controller.chain_dof_names[1:]
+    )
+    # The rail lands at DOF 0, ahead of every arm joint, which is exactly why no
+    # call site may hardcode an index: every one of them moved when it arrived.
+    assert robot.dof_names.index(RAIL_JOINT_NAME) == 0
 
 
 def test_a_missing_arm_dof_is_named_in_the_error(urdf_path, gripper):
@@ -186,11 +201,33 @@ def test_a_missing_arm_dof_is_named_in_the_error(urdf_path, gripper):
         )
 
 
-def test_the_chain_is_six_joints_with_no_rail(urdf_path, gripper):
-    """Square against a 6-DOF task: this is the arm's defining control property."""
+def test_the_chain_is_the_rail_plus_six_joints(urdf_path, gripper):
+    """Seven against a 6-DOF task, so the arm is redundant and has a null space.
+
+    It was square, and CLAUDE.md called that "the arm's defining control property"
+    -- a saturated joint being a lost DOF rather than slack taken up elsewhere.
+    The rail retires that, which is why it is a solved DOF rather than a channel
+    driven alongside the solver: the action vector stays the articulation's own.
+
+    The chain is taken from the SOLVER, never restated, so a controller cannot end
+    up writing the solver's answer into a different set of DOFs -- the two lists
+    would be the right length only by luck.
+    """
     _, controller = make_controller(urdf_path, gripper)
-    assert len(controller.chain_dof_indices) == 6
-    assert not any("rail" in name for name in controller.chain_dof_names)
+    assert controller.chain_dof_names == CHAIN_JOINT_NAMES
+    assert controller.chain_dof_names[0] == RAIL_JOINT_NAME
+    assert controller.rail_chain_index == 0
+    # And the jaws stay out of it: they move the fingers, not the tool frame.
+    assert not set(JAW_JOINT_NAMES) & set(controller.chain_dof_names)
+
+
+def test_a_rail_less_build_still_drives(urdf_path, gripper):
+    """``--tool none``-style builds and every pre-rail figure still have to work."""
+    _, controller = make_controller(urdf_path, gripper, rail=False)
+    assert controller.chain_dof_names == list(ARM_JOINT_NAMES)
+    assert controller.rail_chain_index is None
+    controller.step(DT)
+    assert controller.last_rail_position == 0.0
 
 
 # --------------------------------------------------------------------------
@@ -215,7 +252,7 @@ def test_centred_sticks_write_the_hold_once_and_never_again(urdf_path, gripper):
 def test_the_latch_re_arms_after_the_sticks_are_used(urdf_path, gripper):
     schedule = [
         ("still", 20, np.array(STILL)),
-        ("push", 20, np.array([0.15, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])),
+        ("push", 20, np.array([0.15, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])),
         ("still", 20, np.array(STILL)),
     ]
     robot, controller = make_controller(urdf_path, gripper, schedule=schedule)
@@ -457,7 +494,7 @@ def test_the_gripper_button_drives_the_jaws_over_a_live_schedule(urdf_path, grip
     assert any(toggles) and not all(toggles), "the toggle was never read"
 
     widths = {len(indices) for indices, _ in robot.writes}
-    assert widths <= {len(ARM_JOINT_NAMES), len(JAW_JOINT_NAMES)}, (
+    assert widths <= {len(CHAIN_JOINT_NAMES), len(JAW_JOINT_NAMES)}, (
         f"a write of an unexpected width in {sorted(widths)}"
     )
     # Open, closed, open again -- and exactly three writes, because the value only
@@ -466,11 +503,19 @@ def test_the_gripper_button_drives_the_jaws_over_a_live_schedule(urdf_path, grip
     assert commanded == pytest.approx([JAW_OPEN_M, JAW_CLOSED_M, JAW_OPEN_M])
 
 
-def test_the_chain_jacobian_is_a_genuine_six_by_six(urdf_path, gripper):
-    """min_sv must be a real 6x6 quantity, not padded by non-chain DOFs."""
+def test_the_chain_jacobian_spans_the_whole_chain(urdf_path, gripper):
+    """Six rows because the TASK is 6-DOF; seven columns because the arm is not.
+
+    ``min_sv`` has to be taken over every joint that moves the tool. Leaving the
+    rail out would compute conditioning for an arm that cannot slide and report it
+    for one that can -- and it would read *worse* than the truth, exactly where the
+    rail is doing the work.
+    """
     _, controller = make_controller(urdf_path, gripper)
-    assert controller.solver.frame_jacobian(np.zeros(6)).shape == (6, 6)
+    assert controller.solver.frame_jacobian(np.zeros(7)).shape == (6, 7)
     assert len(controller.chain_dof_indices) == len(set(controller.chain_dof_indices))
+    _, square = make_controller(urdf_path, gripper, rail=False)
+    assert square.solver.frame_jacobian(np.zeros(6)).shape == (6, 6)
 
 
 # --------------------------------------------------------------------------

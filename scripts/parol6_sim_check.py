@@ -171,6 +171,7 @@ from parol6_gripper import (  # noqa: E402
 )
 from parol6_robot import (  # noqa: E402
     ARM_JOINT_NAMES,
+    RAIL_JOINT_NAME,
     TOOL_LINK_NAME,
     Parol6UrdfConfig,
     build_parol6_urdf,
@@ -277,7 +278,7 @@ def _payload_sweep(world, robot, tool, solver, frame, mount, dof_names, render, 
     table matched would destroy the only independent check this branch has.
     """
     efforts = authored_efforts(urdf_path)
-    base = np.array(mount.mount_position, dtype=np.float64)
+    base = np.array(mount.root_position, dtype=np.float64)
     print()
     print(f"=== payload sweep: {ARGS.payload_kg:.2f} kg on the flange ===")
     print(
@@ -329,7 +330,7 @@ def _clearance_sweep(world, robot, tool, solver, frame, mount, dof_names, render
     So the ladder below is a **gripper clearance**, comparable with the other two
     arms' numbers for the first time on this branch.
     """
-    base = np.array(mount.mount_position, dtype=np.float64)
+    base = np.array(mount.root_position, dtype=np.float64)
     mount_rotation = np.array(mount.rotation_matrix, dtype=np.float64)
     tcp_offset = tcp_offset_vector(frame)
     probe_x, probe_y = mount.to_world(0.20, 0.0)
@@ -373,6 +374,118 @@ def _clearance_sweep(world, robot, tool, solver, frame, mount, dof_names, render
                 f"{best_sv:>8.4f}",
                 flush=True,
             )
+
+
+def _check_rail(
+    world, robot, cell, config, dof_names, render, failures
+) -> None:
+    """Drive the carriage to both stops and read back where the arm actually went.
+
+    Four claims, none of them safe to assume, and the whole point is that each can
+    fail while the others pass.
+
+    **The DOF exists at all.** ``bench_robot.py``'s docstring records three ways to
+    author this joint that compose cleanly and produce nothing: a world-to-link
+    joint whose type PhysX ignores outright, an intermediate anchor whose DOF
+    tracks its target perfectly while ``omni.physx`` pins ``base_link`` and slides
+    the *anchor* instead, and runtime USD writes that never reach PhysX at all.
+
+    **The limits reached PhysX.** ``CLAUDE.md``: the travel the solver obeys lives
+    in the URDF, and a travel raised in the config alone changes nothing -- silently,
+    because the sweep simply never uses the travel it was told about. This reads the
+    stops off the live articulation.
+
+    **The direction.** The prim carries a 180 degree yaw, so the URDF's local -Y
+    axis has to come out as world +Y. Reasoning that out is how the SSG-48's jaws
+    ended up both driving the same way while every joint position looked healthy;
+    this measures it instead.
+
+    **Only that direction.** Off-axis drift catches a leaked rotation in the joint
+    origin, which would tilt the whole rail and be invisible at rail centre.
+    """
+    from isaacsim.core.experimental.prims import RigidPrim
+
+    if cell is None or not config.rail:
+        return
+    index = dof_names.index(RAIL_JOINT_NAME)
+    base = RigidPrim(cell.base_link_path, reset_xform_op_properties=False)
+    tool = RigidPrim(cell.tool_link_path, reset_xform_op_properties=False)
+
+    limits = robot.get_dof_limits()
+    raw = _as_numpy(limits[0] if isinstance(limits, tuple) else limits)
+    if raw.ndim == 3:
+        lower, upper = float(raw[0, index, 0]), float(raw[0, index, 1])
+    else:
+        lower = float(np.atleast_2d(raw)[0][index])
+        upper = float(np.atleast_2d(_as_numpy(limits[1]))[0][index])
+    print(
+        f"[parol6] rail limits off PhysX: {lower:+.4f} .. {upper:+.4f} m "
+        f"(URDF {-config.rail_travel:+.4f} .. {config.rail_travel:+.4f})"
+    )
+    if max(abs(lower + config.rail_travel), abs(upper - config.rail_travel)) > 1e-3:
+        failures.append(
+            f"FAIL: rail travel did not reach PhysX -- authored "
+            f"+-{config.rail_travel:.4f} m, PhysX reports {lower:+.4f}..{upper:+.4f}. "
+            "The derived URDF is stale; re-run parol6_robot.py"
+        )
+        return
+
+    def _drive(position: float):
+        command = _as_numpy(robot.get_dof_position_targets())[0].astype(np.float32)
+        command[index] = position
+        robot.set_dof_position_targets(command)
+        for _ in range(ARGS.settle_steps):
+            world.step(render=render)
+        reached = float(_as_numpy(robot.get_dof_positions())[0][index])
+        return (
+            reached,
+            np.asarray(_as_numpy(base.get_world_poses()[0])[0], dtype=np.float64).copy(),
+            np.asarray(_as_numpy(tool.get_world_poses()[0])[0], dtype=np.float64).copy(),
+        )
+
+    centre_q, centre_base, centre_tool = _drive(0.0)
+    for label, target in (("forward", upper), ("reverse", lower)):
+        reached, base_at, tool_at = _drive(target)
+        if abs(reached - target) > 5e-3:
+            failures.append(
+                f"FAIL: rail {label} stopped at {reached:+.4f} m, commanded "
+                f"{target:+.4f}; the carriage cannot reach its own travel limit"
+            )
+            continue
+        moved = base_at - centre_base
+        along = float(moved[1])
+        off_axis = float(np.linalg.norm(moved[[0, 2]]))
+        # The tool has to ride the carriage: same displacement, or the arm is
+        # hanging off a joint that moves without carrying anything.
+        ride = float(np.linalg.norm((tool_at - centre_tool) - moved))
+        if abs(along - target) > 5e-3:
+            failures.append(
+                f"FAIL: rail {label} moved the base {along:+.4f} m along world Y for "
+                f"{target:+.4f} m of joint travel. A sign here means RAIL_AXIS_LOCAL "
+                "disagrees with the mount's 180 degree yaw"
+            )
+        elif off_axis > 5e-3:
+            failures.append(
+                f"FAIL: rail {label} drifted {off_axis:.4f} m off the rail axis; the "
+                "joint origin is not aligned with world Y"
+            )
+        elif ride > 5e-3:
+            failures.append(
+                f"FAIL: rail {label} moved the base {along:+.4f} m but the tool went "
+                f"{ride:.4f} m somewhere else; the arm is not riding the carriage"
+            )
+        else:
+            print(
+                f"[parol6] rail {label}: joint {reached:+.4f} -> base {along:+.4f} m "
+                f"along world Y, {off_axis * 1000:.2f} mm off-axis, "
+                f"{ride * 1000:.2f} mm of tool ride error"
+            )
+    _drive(0.0)
+    if not any("rail" in f for f in failures):
+        print(
+            f"PASS: parol6 rail is a driven DOF (+-{config.rail_travel:.4f} m, "
+            f"world +Y, tool rides the carriage, centre {centre_q:+.4f})"
+        )
 
 
 def _check_jaws(world, robot, articulation_path, dof_names, render, failures) -> None:
@@ -597,19 +710,27 @@ def main() -> int:
     masses = _as_numpy(robot.get_link_masses())
     total_mass = float(masses.sum())
     print(f"[parol6] PhysX link masses sum to {total_mass:.4f} kg")
-    if abs(total_mass - config.total_mass_kg) > 0.05:
+    # Three terms, reported separately and never summed into one claim. The arm's
+    # 5.5 kg is the vendor's and can be checked against them; the tool's 400 g is a
+    # different vendor's for a different product; the carriage is this repo's own
+    # scene hardware. Folding any of them together turns a checkable figure into an
+    # unfalsifiable one.
+    carriage = config.carriage_mass if config.rail else 0.0
+    split = (
+        f"{config.target_total_mass_kg:.2f} arm + "
+        f"{config.total_mass_kg - config.target_total_mass_kg:.3f} tool"
+        + (f" + {carriage:.3f} carriage" if config.rail else "")
+    )
+    if abs(total_mass - config.physx_total_mass_kg) > 0.05:
         failures.append(
             f"FAIL: parol6 mass correction did not reach PhysX -- authored "
-            f"{config.total_mass_kg:.2f} kg ({config.target_total_mass_kg:.2f} arm + "
-            f"{config.total_mass_kg - config.target_total_mass_kg:.3f} tool), PhysX "
+            f"{config.physx_total_mass_kg:.2f} kg ({split}), PhysX "
             f"reports {total_mass:.4f} kg (upstream's uncorrected arm total is 3.17 kg, "
             "and upstream's gripper links carry no mass at all)"
         )
     else:
         print(
-            f"PASS: parol6 mass correction reached PhysX ({total_mass:.4f} kg = "
-            f"{config.target_total_mass_kg:.2f} arm + "
-            f"{config.total_mass_kg - config.target_total_mass_kg:.3f} tool)"
+            f"PASS: parol6 mass correction reached PhysX ({total_mass:.4f} kg = {split})"
         )
 
     # --- 4. the base is pinned and the arm holds itself up ------------------
@@ -682,6 +803,9 @@ def main() -> int:
     if config.has_tool:
         _check_jaws(world, robot, articulation_path, dof_names, render, failures)
 
+    # --- 5c. is the rail a real DOF, and does it go the right way? -----------
+    _check_rail(world, robot, cell, config, dof_names, render, failures)
+
     # --- 6. work-cell checks -------------------------------------------------
     if cell is not None:
         from isaacsim.core.experimental.prims import RigidPrim
@@ -690,7 +814,7 @@ def main() -> int:
 
         solver = PinocchioArmIK(str(urdf_path), list(ARM_JOINT_NAMES), ee_frame=TOOL_LINK_NAME)
         tool = RigidPrim(cell.tool_link_path, reset_xform_op_properties=False)
-        base = np.array(mount.mount_position, dtype=np.float64)
+        base = np.array(mount.root_position, dtype=np.float64)
 
         if ARGS.clearance_sweep:
             _clearance_sweep(world, robot, tool, solver, frame, mount, dof_names, render)

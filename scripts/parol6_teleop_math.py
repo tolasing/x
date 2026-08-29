@@ -217,8 +217,18 @@ def tool_yaw_heading(
     return None
 
 
-def polar_heading(tool_position_local: np.ndarray) -> np.ndarray | None:
+def polar_heading(
+    tool_position_local: np.ndarray, origin: np.ndarray | None = None
+) -> np.ndarray | None:
     """Horizontal ``(cos, sin)`` of the tool's own azimuth about the base.
+
+    ``origin`` is where the **shoulder** sits in the solver's frame, and it defaults
+    to that frame's own origin. It is not decoration: once the rail became a solved
+    DOF the solver's model is rooted at the *fixed* ``rail_base`` at rail centre,
+    while ``base_link`` rides the carriage below it. Measuring the azimuth about the
+    root would then measure it about a point up to 1.37 m away along the rail --
+    "radially out" would come to mean "along the counter", and the annulus this
+    whole frame is built on would be off-centre. Nothing would raise.
 
     The heading the ``polar`` frame translates along, and **it is derived from the
     tool's POSITION, not its orientation**. That is the entire point, and it is what
@@ -231,6 +241,8 @@ def polar_heading(tool_position_local: np.ndarray) -> np.ndarray | None:
     caller falls back to the base frame rather than dividing by zero.
     """
     position = np.asarray(tool_position_local, dtype=np.float64)
+    if origin is not None:
+        position = position - np.asarray(origin, dtype=np.float64)
     radius = float(np.hypot(position[0], position[1]))
     if radius < 1e-6:
         return None
@@ -238,7 +250,10 @@ def polar_heading(tool_position_local: np.ndarray) -> np.ndarray | None:
 
 
 def advance_polar_target(
-    target_position: np.ndarray, linear: np.ndarray, dt: float
+    target_position: np.ndarray,
+    linear: np.ndarray,
+    dt: float,
+    origin: np.ndarray | None = None,
 ) -> np.ndarray:
     """Integrate a polar stick command EXACTLY, in polar coordinates.
 
@@ -266,11 +281,22 @@ def advance_polar_target(
     then changes only when the radial channel asks it to.
     """
     position = np.asarray(target_position, dtype=np.float64)
+    # The arc is swept about the SHOULDER. With the rail solved, the solver's root
+    # is the fixed rail centre and the shoulder rides the carriage, so rotating
+    # about the root would swing the target around a point metres away -- see
+    # polar_heading. Defaults to the root origin, which is where the shoulder is on
+    # a rail-less build.
+    base = (
+        np.zeros(3, dtype=np.float64)
+        if origin is None
+        else np.asarray(origin, dtype=np.float64)
+    )
+    position = position - base
     radius = float(np.hypot(position[0], position[1]))
     if radius < 1e-6:
         # On the base axis the azimuth is undefined and there is no arc to travel;
         # fall back to a plain Cartesian step rather than dividing by zero.
-        return position + np.asarray(linear, dtype=np.float64) * float(dt)
+        return base + position + np.asarray(linear, dtype=np.float64) * float(dt)
     azimuth = math.atan2(position[1], position[0])
     radial_rate, tangential_rate, vertical_rate = (float(v) for v in linear[:3])
 
@@ -278,7 +304,7 @@ def advance_polar_target(
     # Arc length -> angle. Taken at the CURRENT radius, which is what makes the
     # tangential stick a constant linear speed rather than a constant angular one.
     new_azimuth = azimuth + (tangential_rate * float(dt)) / radius
-    return np.array(
+    return base + np.array(
         [
             new_radius * math.cos(new_azimuth),
             new_radius * math.sin(new_azimuth),
@@ -297,6 +323,7 @@ def apply_command_frame(
     approach_local: np.ndarray,
     normal_local: np.ndarray,
     tool_position_local: np.ndarray | None = None,
+    polar_origin_local: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Re-express a stick command in the requested frame.
 
@@ -333,7 +360,7 @@ def apply_command_frame(
         # ``advance_polar_target`` is the exact flow and is what the controller uses.
         if tool_position_local is None:
             raise ValueError("the polar frame needs tool_position_local")
-        heading = polar_heading(tool_position_local)
+        heading = polar_heading(tool_position_local, polar_origin_local)
     elif frame == "tool-yaw":
         heading = tool_yaw_heading(rotation, approach_local, normal_local)
     else:

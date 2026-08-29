@@ -40,6 +40,7 @@ import os
 import sys
 import time
 import traceback
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -170,6 +171,16 @@ def _parse_args() -> argparse.Namespace:
     # mount happened to sit on the world Y axis; on this counter the mount is at
     # y = +0.66, and that default put the home point 0.66 m off to one side of a
     # work zone 0.31 m deep.
+    parser.add_argument(
+        "--rail-speed",
+        type=float,
+        default=0.25,
+        metavar="M_PER_S",
+        help=(
+            "carriage speed at full trigger. The rail joint's own limit is 0.5 m/s, "
+            "so this is the stick's feel rather than the drive's ceiling"
+        ),
+    )
     parser.add_argument("--home-x", type=float, default=None, metavar="M")
     parser.add_argument("--home-y", type=float, default=None, metavar="M")
     parser.add_argument(
@@ -341,7 +352,11 @@ simulation_app = SimulationApp(
 
 import numpy as np  # noqa: E402
 
-from parol6_gamepad import Parol6GamepadController, ScriptedGamepadStub  # noqa: E402
+from parol6_gamepad import (  # noqa: E402
+    RAIL_AXIS_LOCAL,
+    Parol6GamepadController,
+    ScriptedGamepadStub,
+)
 from parol6_probe import (  # noqa: E402
     best_conditioned_grasp,
     flange_frame,
@@ -351,6 +366,7 @@ from parol6_probe import (  # noqa: E402
 from parol6_gripper import JAW_JOINT_NAMES  # noqa: E402
 from parol6_robot import (  # noqa: E402
     ARM_JOINT_NAMES,
+    RAIL_JOINT_NAME,
     TOOL_LINK_NAME,
     Parol6UrdfConfig,
     build_parol6_urdf,
@@ -379,10 +395,16 @@ from parol6_teleop_math import (  # noqa: E402
 )
 from bench_reach import SINGULARITY_FLOOR  # noqa: E402
 
-# The arm joints the controller drives. Not the whole articulation: with the SSG-48
-# fitted the jaws are DOFs too, and they are actuated separately from the 6-DOF task
-# rather than being part of it.
-EXPECTED_DOFS = ARM_JOINT_NAMES
+# The DOFs the controller solves and drives as one chain: the rail plus the six
+# arm joints. Not the whole articulation -- with the SSG-48 fitted the jaws are
+# DOFs too, and they move the fingers rather than the tool frame, so they are
+# actuated separately from the 6-DOF task rather than being part of it.
+#
+# **Rail first**, matching Parol6UrdfConfig.dof_names: it is upstream of joint1, so
+# keeping this order the same as the URDF's keeps a Jacobian's columns aligned with
+# the joint vector the solver returns.
+CHAIN_JOINT_NAMES = (RAIL_JOINT_NAME, *ARM_JOINT_NAMES)
+EXPECTED_DOFS = CHAIN_JOINT_NAMES
 
 # Where the homing pose sits, as a radius from the mount. **Not the Arctos's
 # 0.25 m**, and the difference is not cosmetic: this arm's working annulus is
@@ -566,18 +588,41 @@ def _solve_home(
     return None, -1.0, home_yaw, None
 
 
-def _joint_command(dof_names: list[str], arm_q) -> np.ndarray:
+def _joint_command(dof_names: list[str], chain_q) -> np.ndarray:
     """Build a full DOF command, filling slots by name rather than by index.
 
-    There are no jaw slots to fill: this articulation is six arm joints and
-    nothing else. The by-name fill is kept anyway, because it is the repo
-    convention and because upstream named these joints L1..L6 -- the same names as
-    its links -- and parol6_robot renamed them.
+    ``chain_q`` is the rail plus the six arm joints, in ``CHAIN_JOINT_NAMES``
+    order. The jaw slots are left at zero and driven separately.
+
+    The by-name fill is not ceremony here: upstream named these joints L1..L6 --
+    the same names as its own links -- ``parol6_robot`` renamed them, and the rail
+    it inserts lands at DOF **0**, ahead of every arm joint, so any index this
+    function might have hardcoded moved when the rail arrived.
     """
     command = np.zeros(len(dof_names), dtype=np.float32)
-    for name, value in zip(ARM_JOINT_NAMES, arm_q):
+    for name, value in zip(CHAIN_JOINT_NAMES, chain_q):
         command[dof_names.index(name)] = value
     return command
+
+
+def _live_mount(controller, mount: Parol6MountConfig) -> Parol6MountConfig:
+    """``mount`` with the shoulder moved to wherever the carriage currently is.
+
+    The work zone is a half-annulus **about the shoulder**, and with a driven rail
+    the shoulder travels up to 1.37 m either way. A fixed mount would report the
+    zone the arm had when it was parked at rail centre, so a tool perfectly in
+    reach two metres down the counter would read as out of zone -- and the reverse.
+
+    Derived through the mount's own rotation rather than by adding to ``mount_y``,
+    so it stays correct if the rail or the yaw is ever re-aimed. ``root_position``
+    is the fixed end of it; only the shoulder moves.
+    """
+    root = np.asarray(mount.root_position, dtype=np.float64)
+    offset = np.asarray(mount.rotation_matrix, dtype=np.float64) @ (
+        RAIL_AXIS_LOCAL * float(controller.last_rail_position)
+    )
+    shoulder = root + offset
+    return replace(mount, mount_x=float(shoulder[0]), mount_y=float(shoulder[1]))
 
 
 def _debug_line(controller, mount: Parol6MountConfig) -> str:
@@ -607,7 +652,9 @@ def _debug_line(controller, mount: Parol6MountConfig) -> str:
         f"measured=({measured[0]:+.3f},{measured[1]:+.3f},{measured[2]:+.3f}) "
         f"heading={heading_text} "
         f"floor={int(controller.last_floor_clamped)} sat={controller.last_saturated_joints} "
-        f"zone={int(mount.in_work_zone(float(world[0]), float(world[1])))}"
+        f"rail={controller.last_rail_position:+.4f} "
+        # Against the LIVE mount: the zone rides the carriage.
+        f"zone={int(_live_mount(controller, mount).in_work_zone(float(world[0]), float(world[1])))}"
     )
 
 
@@ -740,8 +787,10 @@ def _scripted_schedule(controller) -> list[tuple[str, int, np.ndarray]]:
     pos = controller.pos_sensitivity
     rot = controller.rot_sensitivity
 
-    def cmd(dx=0.0, dy=0.0, dz=0.0, rx=0.0, ry=0.0, rz=0.0, grip=1.0):
-        return np.array([dx, dy, dz, rx, ry, rz, grip], dtype=np.float64)
+    rail = controller.rail_speed
+
+    def cmd(dx=0.0, dy=0.0, dz=0.0, rx=0.0, ry=0.0, rz=0.0, grip=1.0, slide=0.0):
+        return np.array([dx, dy, dz, rx, ry, rz, grip, slide], dtype=np.float64)
 
     return [
         ("still", 30, cmd()),
@@ -781,7 +830,23 @@ def _scripted_schedule(controller) -> list[tuple[str, int, np.ndarray]]:
         # The Arctos schedule has no equivalent phase because its joint1 is a full
         # +-180 and it cannot be driven into this wall.
         ("joint1_limit", 150, cmd(dy=pos)),
-        ("still", 30, cmd()),
+        # 90 ticks, not 30, from here down. **The carriage coasts.** Every earlier
+        # still phase follows motion the arm made with its own joints, which stop
+        # within a tick or two of the target being latched. The rail is a 0.25 m/s
+        # axis carrying the whole arm, and arresting it takes about a second:
+        # measured, a 30-tick still after a slide was still moving 4.8 mm through
+        # its own second half, which the latch assertion reads -- correctly -- as
+        # "not settled". joint1_limit needs the same room even though it commands
+        # no slide, because the redundant solver runs the rail there of its own
+        # accord to relieve the stop.
+        ("still", 90, cmd()),
+        # The rail. Last on purpose: it arrives with joint1 against its stop, which
+        # is the state the rail exists to get the arm out of, and it is the one
+        # phase whose motion the arm cannot deliver on its own.
+        ("+rail", 90, cmd(slide=rail)),
+        ("still", 90, cmd()),
+        ("-rail", 90, cmd(slide=-rail)),
+        ("still", 90, cmd()),
     ]
 
 
@@ -798,6 +863,10 @@ AXIS_CHECK_CHANNELS = (
     ("D-pad RIGHT", 3, +1.0, "rotation"),
     ("D-pad DOWN", 4, +1.0, "rotation"),
     ("right stick RIGHT", 5, +1.0, "rotation"),
+    # Channel 7 is this repo's own, appended by RailGamepad -- Se3Gamepad's vector
+    # ends at the gripper toggle and binds no trigger at all.
+    ("right trigger", 7, +1.0, "rail"),
+    ("left trigger", 7, -1.0, "rail"),
 )
 
 
@@ -845,9 +914,14 @@ def _run_axis_check(world, controller, robot, tool, dof_names, q_home, render) -
             world.step(render=render)
         controller.reset()
 
-        vector = np.zeros(7, dtype=np.float64)
+        vector = np.zeros(8, dtype=np.float64)
         vector[6] = 1.0
-        rate = controller.pos_sensitivity if kind == "translation" else controller.rot_sensitivity
+        if kind == "rail":
+            rate = controller.rail_speed
+        elif kind == "translation":
+            rate = controller.pos_sensitivity
+        else:
+            rate = controller.rot_sensitivity
         vector[channel] = sign * rate
         controller.gamepad = ScriptedGamepadStub([(label, ticks + 5, vector)])
 
@@ -863,10 +937,16 @@ def _run_axis_check(world, controller, robot, tool, dof_names, q_home, render) -
             controller.solver.forward(controller._measured_chain_q()).rotation, dtype=np.float64
         )
 
-        if kind == "translation":
+        if kind in ("translation", "rail"):
             delta = end - start
             measured = f"({delta[0]:+.4f},{delta[1]:+.4f},{delta[2]:+.4f}) m"
             lands = _axis_label(delta)
+            if kind == "rail":
+                # The rail's own excursion as well as the tool's, because the two
+                # can disagree: the solver is free to answer a slide command with
+                # arm joints alone, and a row that moved the tool while the
+                # carriage stayed put has proved nothing about the rail.
+                measured = f"{measured}  rail {controller.last_rail_position:+.4f}"
         else:
             delta = rodrigues_log(end_rot @ start_rot.T)
             measured = f"({delta[0]:+.4f},{delta[1]:+.4f},{delta[2]:+.4f}) rad"
@@ -880,6 +960,8 @@ def _run_axis_check(world, controller, robot, tool, dof_names, q_home, render) -
     print()
     print("If a translation row is blank or names an unexpected axis, that is the")
     print("mapping. If every row is tiny, it is the envelope -- check the sat column.")
+    print("The rail rows report the carriage's own position: a tool that moved while")
+    print("the rail stayed at 0.0000 means the arm absorbed the command, not the rail.")
     return 0
 
 
@@ -910,6 +992,10 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
 
     for name, count, vector in schedule:
         start_pose = controller.solver.forward(controller._measured_chain_q())
+        start_rail = controller.last_rail_position
+        start_world = np.asarray(
+            _as_numpy(tool.get_world_poses()[0])[0], dtype=np.float64
+        ).copy()
         start_translation = np.asarray(start_pose.translation, dtype=np.float64).copy()
         start_rotation = np.asarray(start_pose.rotation, dtype=np.float64).copy()
         phase_dt = 0.0
@@ -1018,6 +1104,7 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
             f"ik_err={controller.last_ik_error:.2e} min_sv={controller.min_singular_value:.3e} "
             f"worst_sv={min_sv:.3e} "
             f"floor={int(floor_engaged)} sat={controller.last_saturated_joints} "
+            f"rail={controller.last_rail_position:+.4f} "
             f"tool_z={min_tool_z:.4f} "
             f"frame_residual={residual * 1000:.1f}mm",
             flush=True,
@@ -1180,6 +1267,53 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
                     flush=True,
                 )
 
+        if name in ("+rail", "-rail"):  # A12
+            # Three separate claims, and reporting them together is the point --
+            # CLAUDE.md's "report FK error, joint error and tool error separately"
+            # lesson, applied to the axis this time. The carriage has to move, the
+            # TOOL has to move with it, and it has to go the way it was asked.
+            # Any one alone can pass while the axis is wrong: the solver is free to
+            # answer a slide with arm joints (rail still, tool moves), and a sign
+            # error moves both, in perfect agreement, backwards.
+            sign = 1.0 if name == "+rail" else -1.0
+            rail_moved = controller.last_rail_position - start_rail
+            end_world = np.asarray(
+                _as_numpy(tool.get_world_poses()[0])[0], dtype=np.float64
+            )
+            world_moved = end_world - start_world
+            commanded = sign * controller.rail_speed * phase_dt
+            # World +Y, which is the counter's own length. Asserted in WORLD terms
+            # on purpose: the solver frame cannot see a sign error in the mount's
+            # yaw, and the operator lives in world.
+            along = float(world_moved[1]) * sign
+            across = float(np.linalg.norm(world_moved[[0, 2]]))
+            if abs(rail_moved) < 0.5 * abs(commanded):
+                failures.append(
+                    f"FAIL: {name} moved the carriage {rail_moved:+.4f} m against "
+                    f"{commanded:+.4f} commanded; the arm absorbed the slide instead "
+                    "of the rail taking it"
+                )
+            elif along < 0.5 * abs(commanded):
+                failures.append(
+                    f"FAIL: {name} slid the carriage {rail_moved:+.4f} m but the tool "
+                    f"moved {along:+.4f} m along world {'+' if sign > 0 else '-'}Y "
+                    f"against {abs(commanded):.4f} commanded. Check the sign of "
+                    "RAIL_AXIS_LOCAL against the mount's 180 degree yaw"
+                )
+            elif across > 0.35 * abs(along):
+                failures.append(
+                    f"FAIL: {name} moved the tool {across:.4f} m off the rail axis "
+                    f"against {along:.4f} m along it; the carriage is not travelling "
+                    "along world Y alone"
+                )
+            else:
+                print(
+                    f"PASS: {name} carriage {rail_moved:+.4f} m, tool {along:+.4f} m "
+                    f"along world Y ({along / abs(commanded):.2f} of commanded) with "
+                    f"{across * 1000:.1f} mm off-axis, sat={controller.last_saturated_joints}",
+                    flush=True,
+                )
+
     dt_array = np.asarray(dt_values)
     if float(dt_array.max()) > physics_dt + 1e-9 or float(dt_array.min()) < 0.0:  # A1
         failures.append(
@@ -1240,8 +1374,12 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
             "Both stayed above it, which the Arctos's equivalent did not -- this "
             "arm's short reach retires an over-drive before the elbow straightens."
             if min(normal_sv, stall_sv) >= SINGULARITY_FLOOR
-            else "A square chain has no null space, so a dip below it is expected; "
-            "what matters is that neither stopped the arm tracking."
+            else "The rail makes this chain REDUNDANT, and that did not lift these "
+            "numbers -- measured, a sustained wrist yaw came out worse with the rail "
+            "than without (1.6e-04 against 5.3e-03), because the null space lets the "
+            "solver answer it from an arm posture a square chain could not reach. "
+            "min_sv is reported and never gated; what matters is that neither dip "
+            "stopped the arm tracking."
         ),
         flush=True,
     )
@@ -1352,7 +1490,8 @@ def main() -> int:
     ]
     if missing or unexpected:
         raise RuntimeError(
-            f"expected DOFs {EXPECTED_DOFS} plus optional jaws {JAW_JOINT_NAMES}, "
+            f"expected DOFs {EXPECTED_DOFS} (rail first) plus optional jaws "
+            f"{JAW_JOINT_NAMES}, "
             f"articulation reports {dof_names} (missing {missing}, unexpected {unexpected})"
         )
     print(f"[parol6_teleop] dof_names: {dof_names}", flush=True)
@@ -1386,7 +1525,20 @@ def main() -> int:
     )
     mount_rotation = np.array(mount.rotation_matrix, dtype=np.float64)
 
-    solver = PinocchioArmIK(str(urdf_path), list(ARM_JOINT_NAMES), ee_frame=TOOL_LINK_NAME)
+    # Seven controlled joints against a 6-DOF task, so the arm is **redundant** and
+    # has a null space. That is the whole reason the rail is a solved DOF rather
+    # than a channel bolted alongside: the action vector stays the articulation's
+    # own, which is what a policy trained on these demonstrations will predict.
+    solver = PinocchioArmIK(str(urdf_path), list(CHAIN_JOINT_NAMES), ee_frame=TOOL_LINK_NAME)
+    # Homing solves the ARM only, with the rail left at its neutral 0. A redundant
+    # chain has a continuum of solutions for one pose, and best_conditioned_grasp
+    # draws random restarts across every controlled limit -- so a 7-DOF home solve
+    # would put the carriage at an arbitrary point of a 2.74 m rail and a different
+    # one every run. Pinning it keeps the home pose reproducible and keeps every
+    # home number comparable with the figures measured before the rail existed.
+    home_solver = PinocchioArmIK(
+        str(urdf_path), list(ARM_JOINT_NAMES), ee_frame=TOOL_LINK_NAME
+    )
     rotation_fn = topdown_rotation if ARGS.approach == "top-down" else level_rotation
     home_yaw = math.radians(ARGS.home_yaw)
     # world_home is where the TOOL POINT should sit; the flange target follows from
@@ -1397,7 +1549,7 @@ def main() -> int:
     # Into the SOLVER's frame -- rotated, not just offset. base_link is yawed to
     # face the counter, so a bare subtraction gives a point mirrored about the
     # mount, which the solver answers with a plausible pose in the wrong place.
-    tcp_local = mount_rotation.T @ (world_home - np.array(mount.mount_position, dtype=np.float64))
+    tcp_local = mount_rotation.T @ (world_home - np.array(mount.root_position, dtype=np.float64))
     home_tcp_offset = (
         tcp_offset_vector(flange) if ARGS.tool_point == "tcp" else np.zeros(3, dtype=np.float64)
     )
@@ -1406,10 +1558,10 @@ def main() -> int:
     def solver_rotation_fn(roll, flange_frame, _fn=rotation_fn):
         return mount_rotation.T @ _fn(roll, flange_frame)
 
-    q_home, home_sv, home_yaw_used, local_home = _solve_home(
-        solver, flange, solver_rotation_fn, tcp_local, home_yaw, home_tcp_offset
+    q_arm_home, home_sv, home_yaw_used, local_home = _solve_home(
+        home_solver, flange, solver_rotation_fn, tcp_local, home_yaw, home_tcp_offset
     )
-    if q_home is None:
+    if q_arm_home is None:
         azimuth = math.degrees(math.atan2(tcp_local[1], tcp_local[0]))
         raise RuntimeError(
             f"no {ARGS.approach} IK solution at the home point {tuple(world_home)} "
@@ -1420,6 +1572,9 @@ def main() -> int:
             f"+-{math.degrees(WORK_ZONE_AZIMUTH_RAD):.0f} deg. Move --home-x/--home-y "
             "inside it, or lower --home-height"
         )
+    # The carriage starts at rail centre. Sized against the beam rather than chosen:
+    # the whole travel is ahead of it in both directions.
+    q_home = np.concatenate(([0.0], np.asarray(q_arm_home, dtype=np.float64)))
     robot.set_dof_position_targets(_joint_command(dof_names, q_home))
     for _ in range(ARGS.home_steps):
         world.step(render=render)
@@ -1428,7 +1583,11 @@ def main() -> int:
     # bugs": any one of them alone points at the wrong culprit.
     reached_q = _as_numpy(robot.get_dof_positions())[0]
     joint_error = float(
-        np.max(np.abs(np.array([reached_q[dof_names.index(n)] for n in ARM_JOINT_NAMES]) - q_home))
+        np.max(
+            np.abs(
+                np.array([reached_q[dof_names.index(n)] for n in CHAIN_JOINT_NAMES]) - q_home
+            )
+        )
     )
     fk_error = float(np.linalg.norm(solver.forward(q_home).translation - local_home))
     # Measured flange -> measured tool point, so the error reported is the one the
@@ -1492,10 +1651,13 @@ def main() -> int:
     controller = Parol6GamepadController(
         robot,
         solver,
-        mount_position=mount.mount_position,
+        # The SOLVER's root -- rail_base at rail centre, which stays put while the
+        # carriage slides. Not mount_position, which is the shoulder and moves.
+        mount_position=mount.root_position,
         mount_rotation=mount.rotation_matrix,
         flange=flange,
         deadzone=ARGS.gamepad_deadzone,
+        rail_speed=ARGS.rail_speed,
         pos_sensitivity=ARGS.gamepad_pos_sensitivity,
         rot_sensitivity=np.deg2rad(ARGS.gamepad_rot_sensitivity),
         lead_limit=ARGS.lead_limit,

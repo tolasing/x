@@ -396,11 +396,17 @@ its authored length, and nothing trips `FALL_Z`.
   `scripts/parol6_teleop_math.py`, `scripts/parol6_gamepad.py`,
   `scripts/parol6_teleop.py` — the PAROL6 work cell (branch `parol6` only), the same
   six stages as the Arctos and structurally parallel so the two read side by side.
-  No rail, no cable and **no gripper**. Independent of both the B601 bench stack and
-  the Arctos modules in both directions — the only shared code is `arm_ik`,
-  `bench_scene` (the table), `bench_floor`, `bench_reach.SINGULARITY_FLOOR` and
-  `stl_normals`. Covered by `tests/test_parol6_robot.py`, `tests/test_parol6_scene.py`,
-  `tests/test_parol6_teleop_math.py` and `tests/test_parol6_gamepad.py`.
+  No cable. It has the SSG-48 gripper (`scripts/parol6_gripper.py`) and, on a
+  kitchen counter, a **driven floor rail** — `rail_joint` at DOF 0, part of the IK
+  chain, so the arm is 7-DOF against a 6-DOF task and 9 DOFs in total.
+  `scripts/parol6_rail.py` and `scripts/kitchen_scene.py` build that cell.
+  Independent of both the B601 bench stack and the Arctos modules in both directions
+  — the shared code is `arm_ik`, `bench_scene` (the table, on the pre-kitchen
+  builds), `bench_floor`, `bench_reach.SINGULARITY_FLOOR`, `stl_normals`, and — for
+  the rail's trigger channel only — `gamepad_input.GamepadInput` and
+  `gamepad_ik.apply_deadzone`. Covered by `tests/test_parol6_robot.py`,
+  `tests/test_parol6_scene.py`, `tests/test_parol6_teleop_math.py` and
+  `tests/test_parol6_gamepad.py`.
 
 ## Conventions
 
@@ -1288,6 +1294,11 @@ and reports the shortfall.
 `scripts/parol6_sim_check.py --scene --headless --no-render`, all read off the live
 articulation:
 
+**These are the bare-flange, rail-less figures this evaluation was made on**, kept
+because they are what the arm alone does; `Parol6UrdfConfig(rail=False, tool="none")`
+still rebuilds that robot and a test asserts it stays reproducible. The shipped cell
+adds the SSG-48 and the rail, and its numbers are in "The rail is the seventh DOF".
+
 - 6 DOFs, `joint1..joint6`, all resolved by name -- which doubles as the read-back
   that the **joint rename reached PhysX**;
 - the repaired joint limits reached PhysX, all six matching the derived URDF;
@@ -1311,8 +1322,9 @@ a fix without porting its test is how that went unnoticed.**
 
 **The height floor runs the other way**, per the clearance ladder above.
 
-**There is no gripper**, so the jaw actuation has no analogue and is absent rather
-than stubbed. The gripper channel is read and reported, and drives nothing.
+**The gripper channel drives the SSG-48's jaws** as a binary toggle. This file used
+to say there was no gripper and that the channel drove nothing; both stopped being
+true when the tool was fitted.
 
 **The home radius is 0.18 m, not the Arctos's 0.25.** Not cosmetic: the working
 annulus is 0.10-0.31 m against a 0.3565 m reach, so homing at 0.25 leaves 0.106 m in
@@ -1346,7 +1358,10 @@ being safer -- it is the same controller on a shorter arm. The
 working annulus is only 0.21 m deep, so the leash and the target re-base retire an
 over-drive long before the elbow can straighten. **The envelope defends the
 conditioning.** `min_sv` is still reported and not gated, because the *policy* is
-what is being kept: a square chain can be driven into a singularity.
+what is being kept: a chain can be driven into a singularity whether or not it is
+square. **Those two figures are from the square-chain era and no longer hold** —
+see "The rail is the seventh DOF" below, where the same schedule reads 1.03e-04 and
+2.95e-03.
 
 The schedule's last phase is this arm's own failure mode and has no Arctos
 equivalent: a sustained sideways push walks it into **`joint1`'s limit**, which on a
@@ -1512,6 +1527,150 @@ it printed nine clean rows while the frame could still reverse mid-motion.
 is what let a report of "wrong axis" be separated from the frame, from the envelope
 and from the pad in a single pass.
 
+### The rail is the seventh DOF, and it is solved rather than driven alongside
+
+`CLAUDE.md` answered "is it a kitchen arm?" with no, and named the two shapes that
+would work: "the gantry-plus-rail approach the kitchen build used, or an arm in the
+0.8-1.0 m class". The rail is the first of those. `parol6_rail.py` shipped it as
+static hardware with the sliding DOF explicitly deferred; this is that DOF.
+
+**It is in the IK chain, not a channel bolted beside it**, and the reason is the
+imitation-learning work this project is heading for: a policy predicts the
+articulation's own action vector, and a rail driven outside the solver would leave
+demonstrations with a bifurcated action and a controller that is not a function of
+articulation state. `PinocchioArmIK` gets `[rail_joint, joint1..joint6]` -- seven
+against a 6-DOF task, so the arm is **redundant** and the "square chain" this file
+called its defining control property is retired.
+
+`bench_robot.py`'s surgery ports directly: a `rail_base` link becomes the URDF root,
+`fix_base=True` pins it, and `base_link` hangs off a prismatic `rail_joint` below.
+Three things do not port.
+
+**The axis sign is this arm's own.** A URDF axis lives in the joint frame, which an
+identity origin makes the parent frame -- the prim's. The B601's prim is unrotated so
+its `0 1 0` is plainly world +Y; this one is **yawed 180 degrees** to face the
+counter, so local +Y is world -Y and the axis is `0 -1 0`. `RAIL_AXIS_LOCAL` is one
+tuple read by both the URDF writer and the controller, because a disagreement there
+is silent: the arm slides the wrong way with every joint position looking healthy,
+which is exactly how the SSG-48's jaws went out sideways instead of closing.
+`parol6_sim_check` drives the joint and reads the direction off PhysX rather than
+trusting any of that.
+
+**The carriage plate is drawn on `base_link`, not on `rail_base`.** The B601 puts it
+on the root, which `fix_base` pins -- fine there, wrong here: a plate on the anchor
+stays at mid-rail while the arm slides 1.37 m away from it.
+
+**The polar frame has to be re-centred, and then anchored.** This is the trap, and
+it is silent both times.
+
+`polar_heading()` and `advance_polar_target()` take radius and azimuth about the
+solver's root. That root is now the *fixed* `rail_base` at rail centre, not the
+shoulder. Slide the carriage a metre and a tool 0.18 m in front of the shoulder
+reads as radius 1.02 about the rail centre; "radially out" comes to mean "along the
+counter" and the annulus the frame is built on is no longer centred on the arm.
+Nothing raises. Both functions took an `origin`, defaulting to zeros so every
+rail-less call keeps its meaning.
+
+Then the obvious `origin` -- the **measured** rail -- turned out to be wrong too,
+and worse. It closes a loop: a tangential swing lets the redundant solver run the
+rail a little, which moves the centre the next arc is swept about, which changes the
+radius, which the solver answers with more rail. Measured on the existing net-zero
+30-swing schedule: **21.5 mm of radius walk**. That is precisely the ratchet
+`advance_polar_target` was written to eliminate, arriving by a different route, and
+the test written for the first one caught the second. The origin is the **commanded**
+carriage, which moves only when the operator pulls a trigger. Back to 0.000 mm.
+
+Note the general shape: *the frame a command is expressed in must not be a function
+of the solver's own choices.* Redundancy makes that easy to violate.
+
+**The slide is a translation of the Cartesian target along the rail, added after the
+frame conversion.** Run through `polar` it would be read as a radial/tangential pair
+and swing the target about the shoulder instead of carrying it down the counter. The
+7-DOF solver then has to run the rail to follow, because the arm alone cannot reach,
+and the existing leash bounds how far the target may lead. 7-DOF IK on its own does
+**not** give the operator this: redundancy resolves locally and offers no gross
+positioning, and under `polar` a held sideways stick arcs into `joint1`'s wall
+rather than travelling.
+
+Input is the **triggers**, read through `gamepad_input.GamepadInput` beside
+`Se3Gamepad` and combined into a signed axis exactly as `gamepad_ik.py` already does
+for the B601. `Se3Gamepad`'s vector is full -- six motion channels plus the gripper
+toggle, which now drives the jaws -- and its binding table reaches no trigger and no
+shoulder at all. `RailGamepad` composes the two rather than forking a vendored class.
+
+#### The bug this found in `arm_ik`, which is shared with both other arms
+
+`PinocchioArmIK.solve()` stepped the **whole model's** Jacobian while
+`frame_jacobian()` sliced to the controlled columns, then returned only the
+controlled slots -- so the caller got a configuration whose FK is *not* the pose the
+solve converged on.
+
+It had always been latent and always been harmless, because every joint outside a
+controlled set was a gripper finger: downstream of the tool frame, contributing a
+structural zero column, so the extra freedom did nothing. `frame_jacobian`'s own
+docstring says as much. **The rail is the first uncontrolled joint that moves the
+tool**, and it turned a solved work-zone cell into a **360 mm reach error while
+reporting `last_error` 7.7e-05 and `last_success` True** -- the solver quietly using
+a DOF it was told not to control, then discarding the value. Restricting the step to
+`q_indices` puts every cell back to 0.02 mm. The B601 and Arctos checks report their
+recorded numbers unchanged either way, as the structural-zero argument predicts.
+
+This is the same family as the entry above it: an IK solver must not credit itself
+with motion it is not going to hand back.
+
+#### Measured
+
+Rail length is derived, not chosen: `DEFAULT_TRAVEL = COUNTER_HALF_LENGTH_Y -
+2 * post_section` = **1.3713 m**, so `beam_length` is **3.0226 m** -- exactly the
+counter's own length, ends flush, with the posts at +-1.4763 inside them.
+
+`parol6_sim_check.py --scene`, read off PhysX:
+
+| quantity | measured |
+|---|---|
+| DOFs | **9**, `rail_joint` first, all resolved by name |
+| link masses | 6.4000 kg = 5.50 arm + 0.400 tool + **0.500 carriage** |
+| rail limits off PhysX | -1.3713 .. +1.3713, matching the derived URDF |
+| rail forward / reverse | joint +-1.3713 -> base +-1.3713 m **along world Y** |
+| off-axis drift, tool ride error | **0.00 mm** both, both directions |
+| work zone | 5 of 5, worst 1.2 mm, solver FK 0.02 mm every cell |
+
+`parol6_teleop.py --scripted-test`, which passes every assertion:
+
+| quantity | with the rail | square chain, before |
+|---|---|---|
+| home tool / joint / FK | 0.4 mm / 0.0016 rad / 0.02 mm | 0.4 / 0.0016 / 0.02 |
+| +X tracked | 0.95 | 0.95 |
+| `+rail` carriage, tool along world Y | +0.3588 m, +0.3629 m (0.97) | -- |
+| off-axis during a slide | 0.5 mm | -- |
+| `joint1_limit` tracked | **0.92**, `sat=1` | 0.58, `sat=1` |
+| responsiveness after over-drive | **204.9 mm, 0.91**, all back along the stick | 197.1 mm, 0.88 |
+| worst `min_sv`, ordinary driving | **1.03e-04** | 2.04e-03 |
+| worst `min_sv`, over-drive | 2.95e-03 | 4.43e-03 |
+| solver-frame residual | 0.0 mm every phase | 0.0 mm |
+
+Two rows deserve reading against each other, because they point opposite ways.
+
+The rail plainly **helps where it is the missing DOF**: `joint1_limit` goes from
+tracking 0.58 to 0.92 because the solver runs the carriage to relieve the stop, and
+the post-over-drive recovery improves with it.
+
+It plainly **does not help conditioning**, and that was not the expectation. A 6x7
+Jacobian cannot have a smaller `min_sv` than the 6x6 at the *same* configuration --
+but the solver no longer visits the same configurations, and on the sustained wrist
+yaw it answers from an arm posture the square chain could not have reached, at
+1.6e-04 against 5.3e-03. Redundancy buys reach, not conditioning. `min_sv` stays
+reported and never gated.
+
+One schedule change, and it is physics rather than bookkeeping: the still phases
+after any rail motion went from 30 ticks to 90. Every earlier still followed motion
+the arm made with its own joints, which stop within a tick or two of the target
+being latched; **the carriage coasts**. A 0.25 m/s axis carrying the whole arm was
+still moving 4.8 mm through the second half of a 30-tick still, which the idle-latch
+assertion reads -- correctly -- as not settled. `joint1_limit` needed the same room
+even though it commands no slide, because the solver runs the rail there of its own
+accord.
+
 ### What is still assumed, and what is not done
 
 - **The joint limits**, though far less so than the Arctos's -- upstream publishes
@@ -1529,11 +1688,11 @@ and from the pad in a single pass.
   then feels the same at any radius -- but untested against an operator's preference,
   and constant angular speed is a one-line change if it feels twitchy near the
   keep-out radius.
-- **There is no gripper.** The SSG-48 (Apache-2.0, `gripper` + prismatic `jaw1`/`jaw2`
-  at +-0.024 m + a `tcp` frame link) is ready to graft onto `L6`. Grafting it
-  re-derives the flange clearance and the TCP offset; the seam is
-  `flange_frame()` and `tcp_offset_vector()`, and both have tests that will fail
-  loudly rather than drift.
+- **The rail's own effort and velocity limits** (200 N, 0.5 m/s) and the carriage's
+  0.5 kg. There is no rail in the vendor's product and no datasheet behind any of
+  them; they are a plausible small linear actuator, named as such in
+  `Parol6UrdfConfig`. The *travel* is not assumed -- it is the counter's measured
+  length.
 - Same as the Arctos: **a 3D-printed arm with stepper drives**. Nothing in the URDF
   models backlash, belt compliance or print-layer flex.
 

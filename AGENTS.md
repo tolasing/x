@@ -281,11 +281,13 @@ by pytest — keep anything worth testing out of it.
 ## PAROL6 work cell (branch `parol6` only)
 
 The Source Robotics PAROL6, evaluated after the Arctos because the Arctos looks slow
-on real hardware. Same cell shape: bolted flat to the work surface, **no rail, no
-cable, and no gripper** — upstream's description ends at the `L6` flange. Separate
-from everything above and from the Arctos in both directions; the only shared code
-is `arm_ik`, `bench_scene`, `bench_floor`, `bench_reach.SINGULARITY_FLOOR` and
-`stl_normals`.
+on real hardware. It now stands on a **driven floor rail in front of a kitchen
+counter**, with the SSG-48 gripper fitted: 9 DOFs — `rail_joint`, `joint1..joint6`
+and two jaws — and **no cable**. `rail_joint` is part of the IK chain, so the arm is
+7-DOF against a 6-DOF task and is redundant. Separate from everything above and from
+the Arctos in both directions; the shared code is `arm_ik`, `bench_scene`,
+`bench_floor`, `bench_reach.SINGULARITY_FLOOR`, `stl_normals`, and — for the rail's
+trigger channel only — `gamepad_input.GamepadInput` and `gamepad_ik.apply_deadzone`.
 
 ```bash
 cd /workspace/x
@@ -297,6 +299,7 @@ cd /workspace/x
 /isaac-sim/python.sh scripts/parol6_sim_check.py --scene --headless --no-render   # full cell
 /isaac-sim/python.sh scripts/parol6_sim_check.py --scene --clearance-sweep --headless --no-render
 /isaac-sim/python.sh scripts/parol6_teleop.py --scripted-test --headless --no-render
+/isaac-sim/python.sh scripts/parol6_teleop.py --axis-check --headless --no-render
 /isaac-sim/python.sh -m pytest -q tests/test_parol6_robot.py tests/test_parol6_scene.py \
     tests/test_parol6_teleop_math.py tests/test_parol6_gamepad.py
 ```
@@ -307,14 +310,22 @@ the same table shape in seconds.
 **Know the envelope before driving it.** The working area is a **half-annulus**:
 radius 0.10–0.31 m about the mount, azimuth **±80°**, because `joint1` stops at
 ±97.4° and the flange reaches 0.3565 m. The arm cannot turn to face anything behind
-itself, and no mount covers the packing table's 0.762 m depth — it covers about
-0.30 m of it wherever it is bolted. `Parol6MountConfig.in_work_zone()` applies box,
+itself, and no mount covers the counter's 0.680 m depth — it covers about 0.26 m of
+it, a band along the front edge. `Parol6MountConfig.in_work_zone()` applies box,
 inner radius, outer radius *and* azimuth; any three of the four hand out points the
 arm cannot reach.
 
-The flange also **cannot reach down to its own base plane** (+0.0261 m is its floor),
-so the work surface has a dead band above it. This rules the arm out of the B601's
-rail-carriage geometry entirely.
+**That annulus travels.** The rail is 3.0226 m of beam — exactly the counter's
+length — giving the carriage ±1.3713 m, so the arm services the counter's whole
+length in a band. The work zone is a property of the **shoulder**, which rides the
+carriage, so anything testing it has to rebuild the mount at the live rail position;
+`parol6_teleop._live_mount()` is that, and the `zone=` column of `--debug-input`
+uses it.
+
+The flange **cannot reach down to its own base plane** (+0.0261 m is its floor), so
+the work surface has a dead band above it. This rules the arm out of the B601's
+rail-*carriage* geometry, where the mount sits above the surface and the arm reaches
+down past it; the kitchen rail stands the arm level with the counter instead.
 
 ### PAROL6 gamepad teleoperation
 
@@ -323,14 +334,26 @@ law as the B601's `--gamepad` and the Arctos's. `--scripted-test` **asserts and
 exits non-zero**, needs no pad, no display and no Isaac Lab, and is the canonical
 check for this path.
 
-Last measured (`--scripted-test`): home tool error 0.2 mm / joint 0.0011 rad /
-solver FK 0.01 mm at `min_sv` 0.114; +X tracked **0.94** of commanded at 0.15 m/s;
-idle droop 0.00 mm in the settled half of each still phase; worst `min_sv`
-**3.97e-02** ordinary and **3.58e-02** over-driven, both above `SINGULARITY_FLOOR`;
-**167 mm / 0.74 of commanded** still delivered after the deliberate over-drive;
-solver-frame residual 0.0 mm every phase; the tool floor engages and holds at
-68.9 mm of descent; a sustained sideways push ends against `joint1`'s limit and is
-reported as `sat=1` rather than mistaken for a singularity.
+Last measured (`--scripted-test`, 7-DOF chain): home tool error 0.4 mm / joint
+0.0016 rad / solver FK 0.02 mm at `min_sv` 0.098; +X tracked **0.95** of commanded at
+0.15 m/s; idle droop 0.00 mm in the settled half of each still phase; the slide moves
+the carriage **+0.3588 m** and the tool **0.3629 m along world Y** (0.97 of commanded,
+0.5 mm off-axis); **204.9 mm / 0.91 of commanded** still delivered after the
+deliberate over-drive, all of it back along the stick; solver-frame residual 0.0 mm
+every phase; the tool floor engages and holds; a sustained sideways push ends against
+`joint1`'s limit and is reported as `sat=1` rather than mistaken for a singularity —
+while now tracking **0.92** rather than 0.58, because the solver runs the rail to
+relieve the stop.
+
+Worst `min_sv` is **1.03e-04** ordinary and **2.95e-03** over-driven, against
+3.97e-02 / 3.58e-02 on the square chain. **Redundancy made conditioning worse, not
+better**, and that is measured rather than a regression: the null space lets the
+solver answer a sustained wrist yaw from an arm posture the square chain could not
+reach. `min_sv` is reported and never gated. See CLAUDE.md.
+
+The still phases after any rail motion are 90 ticks, not 30: **the carriage coasts**,
+and a 0.25 m/s axis carrying the whole arm is still moving ~5 mm through the second
+half of a 30-tick still, which the idle-latch assertion correctly calls unsettled.
 
 **`--gamepad-frame` defaults to `polar`**, which is not what the other two arms
 use. Left stick up/down moves the tool **out/in radially** from the base and
@@ -354,8 +377,21 @@ no longer affects the stick mapping under `polar` (the heading comes from positi
 only the grasp orientation; a roll equal to the home point's own azimuth has no IK
 solution and is nudged a few degrees with a printed note.
 
-The gripper button is read and reported but **drives nothing**; there are no jaw
-DOFs on this articulation.
+The **triggers slide the carriage** (RT = world +Y, LT = −Y, `--rail-speed`, default
+0.25 m/s). They are read through `gamepad_input.GamepadInput` alongside
+`Se3Gamepad`, whose own 7-vector is full and binds no trigger at all; `RailGamepad`
+composes the two into one 8-wide `advance()`. The slide translates the Cartesian
+target along the rail and the 7-DOF solver runs the carriage to follow — 7-DOF IK on
+its own gives no gross positioning, and under `polar` a held sideways stick arcs
+into `joint1`'s wall instead of travelling.
+
+The **X button toggles the SSG-48's jaws**. This document previously said the gripper
+button drove nothing; that stopped being true when the tool was fitted.
+
+**The `polar` frame is centred on the shoulder, which moves.** It takes its origin
+from the *commanded* carriage, never the measured one: measured closes a loop through
+the redundant solver and walked the radius 21.5 mm over a net-zero 30-swing schedule.
+See CLAUDE.md.
 
 ## Canonical validation
 

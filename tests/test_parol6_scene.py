@@ -248,10 +248,27 @@ def test_the_shipped_grasp_height_clears_the_kinematic_floor() -> None:
 
 
 def test_link_path_walks_the_importer_nesting() -> None:
+    """Read off the composed stage, not reasoned about.
+
+    ``rail_base`` became the URDF root and the importer nests by kinematic parent,
+    so every path below it moved down a level. A helper that had hardcoded the old
+    nesting would have gone on returning paths that simply do not exist, and
+    ``RigidPrim`` on a non-existent path is not a loud failure.
+    """
     root = "/World/Parol6/Geometry"
-    assert link_path(root, "base_link") == f"{root}/base_link"
-    assert link_path(root, "L1") == f"{root}/base_link/L1"
-    assert link_path(root, "L6") == f"{root}/base_link/L1/L2/L3/L4/L5/L6"
+    assert link_path(root, "rail_base") == f"{root}/rail_base"
+    assert link_path(root, "base_link") == f"{root}/rail_base/base_link"
+    assert link_path(root, "L1") == f"{root}/rail_base/base_link/L1"
+    assert link_path(root, "L6") == f"{root}/rail_base/base_link/L1/L2/L3/L4/L5/L6"
+
+
+def test_link_path_without_the_rail_roots_at_base_link() -> None:
+    """The flat-bolted build every pre-rail figure was measured on."""
+    root = "/World/Parol6/Geometry"
+    assert link_path(root, "base_link", rail=False) == f"{root}/base_link"
+    assert link_path(root, "L1", rail=False) == f"{root}/base_link/L1"
+    with pytest.raises(ValueError, match="rail_base"):
+        link_path(root, "rail_base", rail=False)
 
 
 def test_link_path_rejects_an_unknown_link() -> None:

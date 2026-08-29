@@ -43,7 +43,8 @@ from __future__ import annotations
 import numpy as np
 
 from parol6_gripper import JAW_CLOSED_M, JAW_JOINT_NAMES, JAW_OPEN_M
-from parol6_robot import ARM_JOINT_NAMES
+from parol6_robot import ARM_JOINT_NAMES, RAIL_JOINT_NAME
+from parol6_robot import RAIL_AXIS_LOCAL as _RAIL_AXIS_LOCAL
 from parol6_teleop_math import (
     advance_polar_target,
     apply_command_frame,
@@ -96,7 +97,8 @@ class ScriptedGamepadStub:
 
     def advance(self) -> np.ndarray:
         if self.phase_index >= len(self.schedule):
-            return np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+            # 8 wide: ..., gripper open, rail at rest.
+            return np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float64)
         _, count, vector = self.schedule[self.phase_index]
         self.tick_in_phase += 1
         if self.tick_in_phase >= count:
@@ -107,6 +109,61 @@ class ScriptedGamepadStub:
     def reset(self) -> None:
         self.phase_index = 0
         self.tick_in_phase = 0
+
+
+class RailGamepad:
+    """``Se3Gamepad`` plus a rail channel, as one 8-wide ``advance()``.
+
+    ``Se3Gamepad``'s vector is full: three translation channels, three rotation
+    channels and the gripper toggle, bound to both sticks, the D-pad and X. Its
+    binding table (isaaclab/devices/gamepad/se3_gamepad.py) reaches no trigger and
+    no shoulder at all, and the vector is hard-capped at seven. So the slide is
+    read separately, off the **triggers**, through this repo's own ``carb.input``
+    adapter -- the same pair, turned into the same signed axis, that
+    ``gamepad_ik.py`` already drives the B601's rail with.
+
+    ``GamepadInput._poll()`` reads live device state rather than trusting buffered
+    callbacks, which its docstring records as necessary because some GLFW backends
+    enumerate a pad correctly and then deliver events unreliably.
+
+    Composed rather than subclassed on purpose: ``Se3Gamepad`` is vendored code and
+    forking it to widen a return value would have to be re-forked at every Isaac Lab
+    bump, for one channel it will never own.
+    """
+
+    def __init__(self, se3, *, rail_speed: float, deadzone: float, debug_input: bool = False):
+        # Both function-local, so this module still imports on plain Python with no
+        # Isaac Sim: GamepadInput needs carb, and apply_deadzone is the B601's --
+        # seven generic lines with no arm in them, shared rather than copied, the
+        # same call stl_normals makes.
+        from gamepad_ik import apply_deadzone
+        from gamepad_input import GamepadInput
+
+        self._apply_deadzone = apply_deadzone
+        self._se3 = se3
+        self._pad = GamepadInput(debug_input=bool(debug_input), log_prefix="[parol6_teleop]")
+        self.rail_speed = float(rail_speed)
+        self.deadzone = float(deadzone)
+
+    def advance(self) -> np.ndarray:
+        command = np.asarray(_as_numpy(self._se3.advance()), dtype=np.float64)
+        pad = self._pad.command()
+        # Right trigger drives along +rail, left along -rail. Signed from the pair
+        # rather than one axis, so both directions get the analog travel a rate
+        # channel wants; the deadzone rescales what is left back to a full 0..1 so
+        # the first millimetre past it is not already a large speed.
+        raw = float(pad.right_trigger) - float(pad.left_trigger)
+        rail = self._apply_deadzone(raw, self.deadzone) * self.rail_speed
+        return np.concatenate((command, [rail]))
+
+    def reset(self) -> None:
+        self._se3.reset()
+
+
+# The rail's direction in the solver's root frame, as an array. From the URDF
+# writer's own constant, so the carriage cannot be commanded one way and
+# authored the other.
+RAIL_AXIS_LOCAL = np.array(_RAIL_AXIS_LOCAL, dtype=np.float64)
 
 
 class Parol6GamepadController:
@@ -146,6 +203,10 @@ class Parol6GamepadController:
         mount_rotation=None,
         flange,
         deadzone: float,
+        # Metres per second of carriage at full trigger. Well under the rail
+        # joint's own 0.5 m/s velocity limit, so the stick rather than the drive
+        # is what sets the feel.
+        rail_speed: float = 0.25,
         pos_sensitivity: float,
         rot_sensitivity: float,
         lead_limit: float,
@@ -177,8 +238,27 @@ class Parol6GamepadController:
         if missing:
             raise RuntimeError(f"PAROL6 articulation is missing DOFs {missing}: {dof_names}")
         self.dof_names = dof_names
-        self.chain_dof_names = list(ARM_JOINT_NAMES)
+        # **Taken from the solver, not restated.** The chain is whatever the solver
+        # was built to control -- seven joints with the rail, six without -- and two
+        # independent lists would let the vector the solver returns be written into
+        # the wrong DOFs, silently, because both are the right length only by luck.
+        # The B601 does the same for the same reason.
+        self.chain_dof_names = list(solver.controlled_dof_names)
+        absent = [name for name in self.chain_dof_names if name not in dof_names]
+        if absent:
+            raise RuntimeError(
+                f"the solver controls {absent}, which this articulation does not have: "
+                f"{dof_names}. The derived URDF and the composed robot disagree; "
+                "re-derive rather than dropping the joints"
+            )
         self.chain_dof_indices = [dof_names.index(name) for name in self.chain_dof_names]
+        # The rail, when there is one. Resolved by name and allowed to be absent, so
+        # a `--tool none` / rail-less build still drives.
+        self.rail_chain_index = (
+            self.chain_dof_names.index(RAIL_JOINT_NAME)
+            if RAIL_JOINT_NAME in self.chain_dof_names
+            else None
+        )
 
         # get_dof_limits() returns either a 2-tuple or an (envs, dofs, 2) array
         # depending on the Isaac Sim build; the sim checks already found both.
@@ -235,6 +315,7 @@ class Parol6GamepadController:
         # B601 -- 4.2x the numeric magnitude -- and any wrist error then dominated,
         # with the arm giving up position to chase orientation.
         self.rot_lead_limit = float(lead_limit)
+        self.rail_speed = float(rail_speed)
 
         self.mount = np.asarray(mount_position, dtype=np.float64)
         self.mount_rotation = (
@@ -276,13 +357,17 @@ class Parol6GamepadController:
                     "No gamepad 0 is available to Isaac Sim; check /dev/input and the "
                     "devcontainer evdev mapping (.devcontainer/isaaclab)"
                 )
-            self.gamepad = Se3Gamepad(
-                Se3GamepadCfg(
-                    dead_zone=float(deadzone),
-                    pos_sensitivity=self.pos_sensitivity,
-                    rot_sensitivity=self.rot_sensitivity,
-                    sim_device=device,
-                )
+            self.gamepad = RailGamepad(
+                Se3Gamepad(
+                    Se3GamepadCfg(
+                        dead_zone=float(deadzone),
+                        pos_sensitivity=self.pos_sensitivity,
+                        rot_sensitivity=self.rot_sensitivity,
+                        sim_device=device,
+                    )
+                ),
+                rail_speed=self.rail_speed,
+                deadzone=float(deadzone),
             )
 
         # The accumulated target, in the solver model's fixed base_link frame, held
@@ -293,7 +378,16 @@ class Parol6GamepadController:
 
         self.arm_target: np.ndarray | None = None
         self.last_command_active = False
-        self.last_command = np.zeros(7, dtype=np.float64)
+        # Measured carriage, and the COMMANDED one the polar frame is centred on.
+        # Seeded from where the arm actually composed, so the frame is right on the
+        # very first tick rather than one tick late.
+        self.last_rail_position = (
+            float(measured_q[self.rail_chain_index])
+            if self.rail_chain_index is not None
+            else 0.0
+        )
+        self.rail_target_position = self.last_rail_position
+        self.last_command = np.zeros(8, dtype=np.float64)
         self.last_gripper_toggle = False
         # Written on change only, so a held button is not a per-tick tensor write.
         self.last_sent_jaw: float | None = None
@@ -373,7 +467,7 @@ class Parol6GamepadController:
         # 0.114 m shift_jacobian_reference_point() is structurally unnecessary here.
         self.min_singular_value = self.solver.min_singular_value(measured_q)
 
-        command = self.gamepad.advance()  # (7,): dx,dy,dz,rx,ry,rz,gripper
+        command = self.gamepad.advance()  # (8,): dx,dy,dz,rx,ry,rz,gripper,rail
         self.last_command = _as_numpy(command)
         # command[:6] carries pos_sensitivity/rot_sensitivity (rates) straight
         # through with no dt scaling of its own -- multiplying by dt below is what
@@ -384,6 +478,40 @@ class Parol6GamepadController:
         # interpolate a grip from.
         self.last_gripper_toggle = bool(_as_float(self.last_command[6]) < 0.0)
         self._apply_jaws()
+        # The slide. Se3Gamepad's vector ends at the gripper toggle, so this channel
+        # comes from the triggers read through gamepad_input alongside it; the stub
+        # supplies it directly. Absent on a rail-less build, and read as 0 there.
+        rail_rate = (
+            _as_float(self.last_command[7])
+            if (self.rail_chain_index is not None and self.last_command.size > 7)
+            else 0.0
+        )
+
+        self.last_rail_position = (
+            float(measured_q[self.rail_chain_index])
+            if self.rail_chain_index is not None
+            else 0.0
+        )
+
+        # Where the SHOULDER sits in the solver's frame. The model is rooted at the
+        # fixed rail centre and base_link rides the carriage, so this is what the
+        # polar frame has to measure its azimuth about -- see polar_heading. Zero on
+        # a rail-less build, where root and shoulder coincide.
+        #
+        # **Taken from the COMMANDED carriage, not the measured one, and that is not
+        # a detail.** Using the measured rail closes a feedback loop: a tangential
+        # swing lets the redundant solver slide the rail a little, which moves the
+        # centre the next arc is swept about, which changes the radius, which the
+        # solver answers with more rail. Measured with the measured rail as origin,
+        # a net-zero 30-swing schedule walked the radius **21.5 mm** -- the exact
+        # ratchet advance_polar_target was written to eliminate, arriving by a new
+        # route. The commanded carriage moves only when the operator pulls a
+        # trigger, so the frame stays put while they steer.
+        shoulder_local = (
+            RAIL_AXIS_LOCAL * self.rail_target_position
+            if self.rail_chain_index is not None
+            else None
+        )
 
         linear_command, angular_command = apply_command_frame(
             raw_command[:3],
@@ -399,9 +527,15 @@ class Parol6GamepadController:
             # sticks mean. Measured rather than commanded: the heading has to follow
             # where the arm actually is, or a leashed target would steer the frame.
             tool_position_local=measured_point,
+            polar_origin_local=shoulder_local,
         )
 
-        command_active = bool(np.linalg.norm(raw_command) > 1e-5)
+        # The slide counts as input: without it, holding only the trigger would
+        # fall into the idle branch, which re-bases the target onto the measured
+        # pose every tick and would cancel the slide as fast as it was applied.
+        command_active = bool(
+            np.linalg.norm(raw_command) > 1e-5 or abs(rail_rate) > 1e-5
+        )
         if command_active:
             if self.command_frame == "polar":
                 # Integrated in polar coordinates, not as a tangent step: see
@@ -409,10 +543,20 @@ class Parol6GamepadController:
                 # walks the radius outward ~1.3 mm per swing cycle, monotonically,
                 # and that is what "it runs fine at first then misbehaves" was.
                 translation = advance_polar_target(
-                    self.target_translation, raw_command[:3], float(dt)
+                    self.target_translation, raw_command[:3], float(dt), shoulder_local
                 )
             else:
                 translation = self.target_translation + linear_command * float(dt)
+            # **The slide is added after the frame conversion, deliberately.** It is
+            # a translation along the rail and must stay one: run through `polar` it
+            # would be read as a radial/tangential pair and swing the target around
+            # the shoulder instead of carrying it down the counter. The solver then
+            # has to run the rail to follow, because the arm alone cannot reach --
+            # and the leash below bounds how far ahead the target may get, which is
+            # what keeps a held trigger from winding up.
+            if self.rail_chain_index is not None and abs(rail_rate) > 1e-12:
+                travelled = self._advance_rail_target(rail_rate, float(dt))
+                translation = translation + RAIL_AXIS_LOCAL * travelled
             rotation = self.target_rotation
             rotation_step = angular_command * float(dt)
             if float(np.linalg.norm(rotation_step)) > 1e-9:
@@ -446,6 +590,13 @@ class Parol6GamepadController:
             # leash alone is not enough -- it caps how far the target may lead but
             # never retires a lead the arm has already proven it cannot close.
             self.target_rotation, self.target_translation = measured_rotation, measured_point
+            # The commanded carriage re-bases onto the measured one for the same
+            # reason: it is the origin the polar frame is swept about, and leaving
+            # it where the operator last steered would keep the frame centred on a
+            # shoulder the arm has since moved away from. Only here, never while
+            # driving -- during a swing this number has to stay put or the ratchet
+            # comes straight back.
+            self.rail_target_position = self.last_rail_position
             self.last_floor_clamped = False
             self.last_lead = 0.0
             self.last_rot_lead = 0.0
@@ -510,6 +661,24 @@ class Parol6GamepadController:
         )
         self.last_world_translation = self.to_world(self.target_translation)
 
+    def _advance_rail_target(self, rate: float, dt: float) -> float:
+        """Integrate the slide command, clamped to the rail's own travel.
+
+        Returns the distance actually travelled, which is what gets added to the
+        Cartesian target -- so at the end of the rail the target stops with the
+        carriage instead of winding up past a limit the arm can never reach.
+        The travel comes from the **articulation's** limits, which come from the
+        derived URDF, which is the only copy of that number the solver obeys.
+        """
+        index = self.rail_chain_index
+        lower = float(self.arm_lower[index])
+        upper = float(self.arm_upper[index])
+        before = self.rail_target_position
+        self.rail_target_position = float(
+            np.clip(before + rate * dt, lower, upper)
+        )
+        return self.rail_target_position - before
+
     def _apply_jaws(self) -> None:
         """Drive the jaws from the toggle, writing only when the value changes.
 
@@ -546,6 +715,16 @@ class Parol6GamepadController:
         # captured before the restart.
         self.arm_target = None
         self.last_command_active = False
+        # Not zero: reset() runs on a live articulation and the carriage is wherever
+        # it was left. Assuming rail centre would centre the polar frame on a
+        # shoulder the arm is not at, silently.
+        measured_q = self._measured_chain_q()
+        self.last_rail_position = (
+            float(measured_q[self.rail_chain_index])
+            if self.rail_chain_index is not None
+            else 0.0
+        )
+        self.rail_target_position = self.last_rail_position
         self.last_lead = 0.0
         self.last_rot_lead = 0.0
         self.last_floor_clamped = False
@@ -595,6 +774,12 @@ class Parol6GamepadController:
             )
         return (
             controls
+            + (
+                "[parol6_teleop] TRIGGERS = slide the carriage along the rail "
+                f"(RT = +Y, LT = -Y, {self.rail_speed:.2f} m/s at full pull).\n"
+                if self.rail_chain_index is not None
+                else ""
+            )
             + "[parol6_teleop] X = toggle the SSG-48 jaws (binary, not analog: "
             "Se3Gamepad's gripper channel is a toggle).\n"
             "[parol6_teleop] no rebase button -- release the sticks to re-base the "

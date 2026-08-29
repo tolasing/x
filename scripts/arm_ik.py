@@ -130,11 +130,29 @@ class PinocchioArmIK:
                 iterations -= 1
                 break
             pin.computeJointJacobians(self.model, self.data, q)
-            jacobian = pin.getFrameJacobian(self.model, self.data, self.ee_frame_id, pin.LOCAL)
+            # **Controlled columns only.** getFrameJacobian returns the whole
+            # model's 6 x nv, and stepping all of it moves joints this solver was
+            # never asked to control -- then the return statement below drops them,
+            # so the caller gets a configuration whose FK is NOT the pose the solve
+            # converged on. Silent, and the size of whatever the uncontrolled joints
+            # contributed.
+            #
+            # It was harmless until it wasn't: every joint outside the controlled
+            # set used to be a gripper finger, which is downstream of the tool frame
+            # and contributes a structural zero column, so the extra freedom did
+            # nothing. The rail is the first one that actually moves the tool, and
+            # it turned a solved work-zone cell into a 360 mm reach error while
+            # reporting last_error 7.7e-05 and success. frame_jacobian() has always
+            # sliced these same columns; this is solve() agreeing with it.
+            full_jacobian = pin.getFrameJacobian(
+                self.model, self.data, self.ee_frame_id, pin.LOCAL
+            )
+            jacobian = np.asarray(full_jacobian, dtype=np.float64)[:, self.q_indices]
             lam = self.damping * max(1.0, prev_err * 10.0)
             jjt = jacobian @ jacobian.T
             jjt[np.arange(6), np.arange(6)] += lam
-            dq = self.step_size * jacobian.T @ np.linalg.solve(jjt, err)
+            dq = np.zeros(self.model.nv, dtype=np.float64)
+            dq[self.q_indices] = self.step_size * jacobian.T @ np.linalg.solve(jjt, err)
             # Backtracking line search: only keep a step that actually reduced
             # the error. This is the property a single damped solve lacks.
             alpha = 1.0

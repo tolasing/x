@@ -26,11 +26,15 @@ from parol6_asset import (  # noqa: E402
     SOURCE_URDF,
 )
 from parol6_gripper import TOOL_JOINT_NAMES, TOOL_LINK_NAMES  # noqa: E402
+from parol6_rail import DEFAULT_TRAVEL as DEFAULT_RAIL_TRAVEL  # noqa: E402
 from parol6_robot import (  # noqa: E402
     ARM_JOINT_NAMES,
     BASE_LINK_NAME,
     EXPECTED_JOINT_COUNT,
     EXPECTED_LINK_COUNT,
+    RAIL_AXIS_LOCAL,
+    RAIL_JOINT_NAME,
+    RAIL_LINK_NAME,
     REDUCTION_RATIOS,
     TOOL_LINK_NAME,
     UPSTREAM_JOINT_LIMITS_RAD,
@@ -210,7 +214,7 @@ def test_derived_names_do_not_collide(derived_root: ElementTree.Element) -> None
     assert set(ARM_JOINT_NAMES) <= joints
     # The gripper contributes four joints of its own, and upstream names them
     # tool_body/tool_body_joint and so on -- close enough to a collision to assert.
-    assert joints - set(ARM_JOINT_NAMES) == set(TOOL_JOINT_NAMES)
+    assert joints - set(ARM_JOINT_NAMES) == set(TOOL_JOINT_NAMES) | {RAIL_JOINT_NAME}
     # The links keep upstream's names; only the joints move.
     assert set(UPSTREAM_JOINT_NAMES) <= links
 
@@ -257,7 +261,16 @@ def test_derived_mass_matches_the_target(derived_root: ElementTree.Element) -> N
     why the graft runs *after* the rescale, and this asserts both halves.
     """
     config = Parol6UrdfConfig()
-    assert math.isclose(measured_total_mass(derived_root), config.total_mass_kg, rel_tol=1e-9)
+    # Against physx_total_mass_kg, not total_mass_kg. The carriage is a third thing
+    # again: scene hardware bolted under the robot, not part of the arm's published
+    # 5.5 kg and not part of the tool's 400 g. Folding it into either would turn a
+    # figure that can be checked against a vendor into one that cannot.
+    assert math.isclose(
+        measured_total_mass(derived_root), config.physx_total_mass_kg, rel_tol=1e-9
+    )
+    assert math.isclose(
+        config.physx_total_mass_kg - config.total_mass_kg, config.carriage_mass, rel_tol=1e-9
+    )
     assert math.isclose(
         config.total_mass_kg - config.target_total_mass_kg,
         config.gripper.total_mass_kg,
@@ -271,7 +284,7 @@ def test_mass_target_is_configurable(tmp_path: Path) -> None:
     config = Parol6UrdfConfig(target_total_mass_kg=7.25)
     root = ElementTree.parse(build_parol6_urdf(config)).getroot()
     # 7.25 is the *arm* target; the tool's published mass rides on top of it.
-    assert math.isclose(measured_total_mass(root), config.total_mass_kg, rel_tol=1e-9)
+    assert math.isclose(measured_total_mass(root), config.physx_total_mass_kg, rel_tol=1e-9)
     assert math.isclose(config.total_mass_kg, 7.25 + config.gripper.total_mass_kg, rel_tol=1e-9)
     build_parol6_urdf(Parol6UrdfConfig())  # restore the shipped artifact
 
@@ -314,12 +327,50 @@ def test_upstream_has_a_world_link(upstream_root: ElementTree.Element) -> None:
 
 
 @requires_upstream
-def test_derived_root_is_base_link(derived_root: ElementTree.Element) -> None:
+def test_derived_root_is_the_rail_carriage(derived_root: ElementTree.Element) -> None:
+    """``rail_base``, not ``base_link``, and that is what makes the rail a DOF.
+
+    ``fix_base=True`` pins the URDF root. With ``rail_base`` there and ``base_link``
+    hanging off a prismatic joint below it, the carriage is the anchor and the whole
+    robot rides the slide. Pinning ``base_link`` instead is precisely the failure
+    ``bench_robot.py``'s docstring records: the DOF exists, its drive tracks its
+    target perfectly, and the *anchor* slides while the robot stays put.
+    """
     assert derived_root.find(f"./link[@name='{WORLD_LINK_NAME}']") is None
     assert derived_root.find(f"./joint[@name='{WORLD_JOINT_NAME}']") is None
     children = {joint.find("child").get("link") for joint in derived_root.findall("joint")}
     parents = {joint.find("parent").get("link") for joint in derived_root.findall("joint")}
+    assert parents - children == {RAIL_LINK_NAME}
+
+    rail = derived_root.find(f"./joint[@name='{RAIL_JOINT_NAME}']")
+    assert rail is not None and rail.get("type") == "prismatic"
+    assert rail.find("parent").get("link") == RAIL_LINK_NAME
+    assert rail.find("child").get("link") == BASE_LINK_NAME
+    # The axis is the module's own constant, so the URDF and the controller cannot
+    # disagree about which way the carriage goes -- a disagreement that would be
+    # silent, the arm simply sliding the wrong way with every joint looking healthy.
+    assert tuple(float(v) for v in rail.find("axis").get("xyz").split()) == RAIL_AXIS_LOCAL
+    # The travel is the SCENE's number. CLAUDE.md: the limit the solver obeys lives
+    # in the URDF, and a travel raised in the config alone changes nothing at all.
+    lower = float(rail.find("limit").get("lower"))
+    upper = float(rail.find("limit").get("upper"))
+    assert math.isclose(upper, DEFAULT_RAIL_TRAVEL, rel_tol=1e-9)
+    assert math.isclose(lower, -DEFAULT_RAIL_TRAVEL, rel_tol=1e-9)
+
+
+@requires_upstream
+def test_the_rail_can_be_left_out(tmp_path: Path) -> None:
+    """``rail=False`` rebuilds the flat-bolted arm every earlier figure was taken on."""
+    config = Parol6UrdfConfig(rail=False)
+    root = ElementTree.parse(build_parol6_urdf(config)).getroot()
+    assert root.find(f"./link[@name='{RAIL_LINK_NAME}']") is None
+    assert root.find(f"./joint[@name='{RAIL_JOINT_NAME}']") is None
+    parents = {joint.find("parent").get("link") for joint in root.findall("joint")}
+    children = {joint.find("child").get("link") for joint in root.findall("joint")}
     assert parents - children == {BASE_LINK_NAME}
+    assert config.dof_names[0] != RAIL_JOINT_NAME
+    assert math.isclose(config.physx_total_mass_kg, config.total_mass_kg, rel_tol=1e-9)
+    build_parol6_urdf(Parol6UrdfConfig())  # restore the shipped artifact
 
 
 # --- defect 6: materials are named and defined ------------------------------
@@ -419,8 +470,9 @@ def test_derived_counts_and_required_links(derived_root: ElementTree.Element) ->
     """Upstream's counts, less the stripped world link, plus the grafted tool."""
     links = [link.get("name") for link in derived_root.findall("link")]
     joints = [joint.get("name") for joint in derived_root.findall("joint")]
-    assert len(links) == EXPECTED_LINK_COUNT - 1 + len(TOOL_LINK_NAMES)
-    assert len(joints) == EXPECTED_JOINT_COUNT - 1 + len(TOOL_JOINT_NAMES)
+    # -1 for the stripped world link, +1 for the rail carriage inserted above it.
+    assert len(links) == EXPECTED_LINK_COUNT - 1 + len(TOOL_LINK_NAMES) + 1
+    assert len(joints) == EXPECTED_JOINT_COUNT - 1 + len(TOOL_JOINT_NAMES) + 1
     assert len(set(links)) == len(links), "a link is defined twice"
     for required in (BASE_LINK_NAME, TOOL_LINK_NAME, *TOOL_LINK_NAMES):
         assert required in links
@@ -437,9 +489,13 @@ def test_the_bare_flange_build_adds_no_tool() -> None:
     root = ElementTree.parse(build_parol6_urdf(config)).getroot()
     links = {link.get("name") for link in root.findall("link")}
     assert not links & set(TOOL_LINK_NAMES)
-    assert math.isclose(measured_total_mass(root), config.target_total_mass_kg, rel_tol=1e-9)
+    assert math.isclose(
+        measured_total_mass(root),
+        config.target_total_mass_kg + config.carriage_mass,
+        rel_tol=1e-9,
+    )
     assert config.nominal_tcp_offset_m == 0.0
-    assert config.dof_names == ARM_JOINT_NAMES
+    assert config.dof_names == (RAIL_JOINT_NAME, *ARM_JOINT_NAMES)
     build_parol6_urdf(Parol6UrdfConfig())  # restore the shipped artifact
 
 

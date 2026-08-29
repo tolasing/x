@@ -99,7 +99,7 @@ from parol6_rail import (
     MOUNT_YAW_DEG,
     Parol6RailConfig,
 )
-from parol6_robot import BASE_LINK_NAME, TOOL_LINK_NAME
+from parol6_robot import BASE_LINK_NAME, RAIL_JOINT_NAME, RAIL_LINK_NAME, TOOL_LINK_NAME
 from parol6_gripper import (
     MEASURED_JAW_PAD_SPAN_M,
     MEASURED_TIP_GAP_M,
@@ -186,6 +186,14 @@ class Parol6MountConfig:
     mount_yaw: float = DEFAULT_MOUNT_YAW_RAD
     # The surface being worked, which is no longer the surface being stood on.
     surface_z: float = COUNTER_TOP_Z
+    # Where the rail's centre sits along world Y. The beam is authored centred on
+    # the origin by build_parol6_rail(), and the counter it matches is symmetric
+    # about it, so this is 0.0 by construction rather than by choice.
+    #
+    # **It is not mount_y.** ``mount_y`` is the SHOULDER, which rides the carriage
+    # and moves during teleoperation; this is the fixed anchor the solver's model
+    # is rooted at. They are equal only while the carriage sits at rail centre.
+    rail_centre_y: float = 0.0
     keep_out_radius: float = WORK_ZONE_KEEP_OUT_M
 
     def __post_init__(self) -> None:
@@ -213,8 +221,30 @@ class Parol6MountConfig:
 
     @property
     def mount_position(self) -> tuple[float, float, float]:
-        """Where base_link's origin goes -- on the rail, not on the counter."""
+        """Where ``base_link`` sits -- the shoulder, on the carriage.
+
+        This is what the work zone is measured about, and with a driven rail it
+        **moves**: the controller rebuilds this config against the live rail joint
+        every tick. For the fixed frame the solver is rooted at, use
+        ``root_position``.
+        """
         return (float(self.mount_x), float(self.mount_y), float(self.mount_z))
+
+    @property
+    def root_position(self) -> tuple[float, float, float]:
+        """Where ``rail_base`` goes: the prim's origin and the solver's root.
+
+        ``fix_base=True`` pins the URDF root, which with the rail is ``rail_base``
+        at the rail's centre -- **not** ``base_link``, which rides the carriage
+        below it. Every crossing between the solver's frame and world goes through
+        this, and it stays put while the arm slides.
+
+        Numerically equal to ``mount_position`` while the carriage sits at centre,
+        which is the shipped default. They are separate properties because
+        conflating a fixed frame with a moving one is precisely the bug that
+        ``MEASURED_MOUNT_*`` and ``DEFAULT_MOUNT_*`` were split apart to prevent.
+        """
+        return (float(self.mount_x), float(self.rail_centre_y), float(self.mount_z))
 
     @property
     def mount_quat_wxyz(self) -> tuple[float, float, float, float]:
@@ -346,20 +376,36 @@ class Parol6CellInfo:
     articulation_path: str
     base_link_path: str
     tool_link_path: str
+    # The shoulder, which rides the carriage.
     mount_position: tuple[float, float, float]
+    # The fixed frame the solver's model is rooted at -- rail_base, at rail centre.
+    # Every crossing between solver coordinates and world goes through this one.
+    root_position: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    rail_link_path: str = ""
     config: Parol6MountConfig = field(repr=False, default_factory=Parol6MountConfig)
 
 
-def link_path(articulation_path: str, link_name: str) -> str:
+def link_path(articulation_path: str, link_name: str, *, rail: bool = True) -> str:
     """Absolute prim path of a link, walking the importer's nesting.
 
     The importer nests by kinematic parent, literally:
-    ``<articulation>/base_link/L1/L2/L3/L4/L5/L6``, with a grafted tool's links
-    hanging off ``L6`` as siblings -- ``.../L6/tool_left_jaw`` and so on. Verified
-    against the composed stage rather than assumed, because the jaw links are the
-    first thing on this branch to sit below the flange.
+    ``<articulation>/rail_base/base_link/L1/L2/L3/L4/L5/L6``, with a grafted tool's
+    links hanging off ``L6`` as siblings -- ``.../L6/tool_left_jaw`` and so on.
+    Read off the composed stage rather than assumed, both when the jaw links became
+    the first things on this branch to sit below the flange and again when
+    ``rail_base`` became the root and pushed every path below it down a level.
+
+    ``rail=False`` gives the nesting of a ``Parol6UrdfConfig(rail=False)`` build,
+    where ``base_link`` is the root again.
     """
-    parts = [articulation_path, BASE_LINK_NAME]
+    parts = [articulation_path]
+    if rail:
+        parts.append(RAIL_LINK_NAME)
+        if link_name == RAIL_LINK_NAME:
+            return "/".join(parts)
+    elif link_name == RAIL_LINK_NAME:
+        raise ValueError(f"{RAIL_LINK_NAME!r} does not exist on a rail-less build")
+    parts.append(BASE_LINK_NAME)
     if link_name == BASE_LINK_NAME:
         return "/".join(parts)
     if link_name in TOOL_LINK_NAMES:
@@ -370,7 +416,7 @@ def link_path(articulation_path: str, link_name: str) -> str:
             return "/".join(parts)
     raise ValueError(
         f"{link_name!r} is not a link of the PAROL6 chain or its tool "
-        f"({_LINK_CHAIN + TOOL_LINK_NAMES})"
+        f"({(RAIL_LINK_NAME,) + (BASE_LINK_NAME,) + _LINK_CHAIN + TOOL_LINK_NAMES})"
     )
 
 
@@ -443,7 +489,7 @@ def verify_mount_frame(stage: object, config: Parol6MountConfig | None = None) -
             f"solver frame to stay world-aligned, found {op_names}"
         )
     authored = tuple(float(v) for v in ops[0].Get())
-    expected = config.mount_position
+    expected = config.root_position
     if max(abs(a - b) for a, b in zip(authored, expected)) > 1e-9:
         raise RuntimeError(f"mount translate {authored} does not match {expected}")
 
@@ -502,7 +548,7 @@ def build_parol6_cell(
         raise RuntimeError(f"PAROL6 asset did not compose at {PAROL6_ROOT}")
     xformable = UsdGeom.Xformable(robot_prim)
     xformable.ClearXformOpOrder()
-    xformable.AddTranslateOp().Set(Gf.Vec3d(*config.mount_position))
+    xformable.AddTranslateOp().Set(Gf.Vec3d(*config.root_position))
     # A yaw, and only a yaw: the arm has to face the counter it stands in front of.
     # verify_mount_frame() re-reads this off the composed stage.
     quat_w, quat_x, quat_y, quat_z = config.mount_quat_wxyz
@@ -520,6 +566,8 @@ def build_parol6_cell(
         base_link_path=link_path(articulation_path, BASE_LINK_NAME),
         tool_link_path=link_path(articulation_path, TOOL_LINK),
         mount_position=config.mount_position,
+        root_position=config.root_position,
+        rail_link_path=link_path(articulation_path, RAIL_LINK_NAME),
         config=config,
     )
     zone_x, zone_y = info.config.work_zone_x, info.config.work_zone_y

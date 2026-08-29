@@ -109,7 +109,21 @@ DEFAULT_RAIL_X = 0.375
 # ladder either way (0.92 and 0.98 solve the same cells), and it puts the arm's base
 # plane exactly on the work surface, which is where a person's hands work from.
 DEFAULT_MOUNT_Z = COUNTER_TOP_Z
-DEFAULT_TRAVEL = 0.60
+
+# The beam is exactly as long as the counter it serves, so the two end flush and
+# the rail cannot drift from the counter if either measurement is re-taken.
+# ``beam_length`` is ``2 * travel + 4 * post_section``, so the travel is what is
+# left inside the posts: +-1.3713 m, reaching to within 0.14 m of each end.
+#
+# **This number is load-bearing twice.** It is the visual beam here, and it is the
+# ``rail_joint`` limit ``parol6_robot`` bakes into the derived URDF -- which is
+# what ``PinocchioArmIK`` actually solves against. Raising it here alone changes
+# nothing at all and the failure is silent: the solver simply never uses the
+# travel it was told about. ``bench_rail.DEFAULT_RAIL_TRAVEL`` carries the same
+# warning for the B601, where it was found by a sweep that stayed at 93.1% while
+# reporting a rail excursion pinned at exactly the old limit.
+DEFAULT_POST_SECTION = 0.07
+DEFAULT_TRAVEL = COUNTER_HALF_LENGTH_Y - 2.0 * DEFAULT_POST_SECTION
 
 
 @dataclass(frozen=True)
@@ -125,7 +139,7 @@ class Parol6RailConfig:
     counter_top_z: float = COUNTER_TOP_Z
     counter_front_x: float = COUNTER_FRONT_X
     beam_section: float = 0.06
-    post_section: float = 0.07
+    post_section: float = DEFAULT_POST_SECTION
     plate_thickness: float = 0.012
     # Sized to the base casting's own footprint, which is NOT centred on the mount:
     # measured off the composed asset, base_link spans local x -0.1775 .. +0.0500
