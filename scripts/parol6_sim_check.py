@@ -922,6 +922,23 @@ def main() -> int:
                     np.array([reached_q[dof_names.index(n)] for n in ARM_JOINT_NAMES]) - best_q
                 ).max()
             )
+            # The carriage, reported alongside. The solver here controls the six arm
+            # joints and holds the rail at the model's neutral 0, so a carriage that
+            # is anywhere else makes solver FK and the composed robot disagree by
+            # exactly its excursion -- with the joint error still reading ~0, because
+            # the ARM did reach what it was told. A constant error across cells that
+            # the joint and FK columns cannot explain is this.
+            rail_at = 0.0
+            rail_load = 0.0
+            if RAIL_JOINT_NAME in dof_names:
+                rail_index = dof_names.index(RAIL_JOINT_NAME)
+                rail_at = float(reached_q[rail_index])
+                # The force the drive is actually applying. A carriage sitting off
+                # its commanded position with the drive AT ITS CEILING is being
+                # pushed by something; one sitting off with the drive slack is a
+                # gain problem. The two look identical in the position column alone.
+                forces = np.atleast_2d(_as_numpy(robot.get_dof_projected_joint_forces()))[0]
+                rail_load = float(forces[rail_index])
             fk_error = float(np.linalg.norm(solver.forward(best_q).translation - local))
             # The TCP is what the grasp cares about, and it is what the operator sees;
             # the flange error is what the drives were actually asked for. Report both,
@@ -936,6 +953,7 @@ def main() -> int:
                 f"[parol6] work-zone ({world_x:+.2f}, {world_y:+.2f}) min_sv {best_sv:.4f} "
                 f"tool error {error * 1000:6.1f} mm  tcp error {tcp_error * 1000:6.1f} mm  "
                 f"joint error {joint_error:.4f} rad  solver fk error {fk_error * 1000:.2f} mm"
+                f"  rail {rail_at:+.4f} ({rail_load:+.1f} N)"
             )
 
         if errors and max(errors) > ARGS.reach_tolerance:

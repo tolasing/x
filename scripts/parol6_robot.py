@@ -130,6 +130,7 @@ from parol6_asset import (
     ASSET_CHECKOUT,
     MESH_URI_PREFIX,
     SOURCE_MESH_DIR,
+    SOURCE_TOOL_MESH_DIR,
     SOURCE_URDF,
     ensure_parol6_asset,
 )
@@ -819,18 +820,46 @@ def _check_materials_are_defined(robot: ElementTree.Element) -> int:
     return len(defined)
 
 
+# The install tree's L6.STL is not a flange. It is 5762 triangles spanning
+# z -0.0761..-0.0360 -- 82 x 58 x 40 mm hanging 76 mm straight down the approach
+# axis, exactly where a tool goes -- against the source tree's 976-triangle,
+# 32 x 32 x 13 mm bare flange with four bolt holes and a central bore. The install
+# tree also ships **no gripper meshes at all**, while the source tree ships
+# nineteen (ssg48, msg_ai, pneumatic, vacuum). So the install L6 is the flange with
+# a tool fused into it, and building on it puts two tools on the wrist.
+#
+# It was found by an operator looking at the stage tree and saying "that L6 under
+# L6 is actually a gripper". Every automated check passed with it: seating_offset()
+# measured the casting and pushed the SSG-48 clear of it, so nothing overlapped,
+# nothing errored, and the only symptom was a second tool-shaped body in the render
+# and a TCP 76 mm further out than upstream publishes.
+#
+# Only this one file is taken from the other tree. The arm URDF is the install
+# tree's, so the install meshes are the right ones for L1..L5 and base_link -- and
+# they are not interchangeable: source L2 is the same part rotated 90 degrees
+# (extents [0.240, 0.077, 0.193] against [0.077, 0.240, 0.193]), so a wholesale
+# switch would twist the forearm.
+_BARE_FLANGE_MESHES = ("L6.STL", "L6_simplified.stl")
+
+
 def _rewrite_mesh_uris(robot: ElementTree.Element) -> int:
     """Point ``package://`` mesh URIs at the upstream checkout, absolutely.
 
     The derived URDF lives in its own directory, so a relative path would resolve
     against the wrong root. This file is a gitignored build artifact, so absolute
     paths cost nothing -- the same trade ``bench_robot`` and ``arctos_robot`` make.
+
+    Two directories answer ``package://parol6/meshes/`` here with different content
+    under the same names. Which is right depends on the file -- see
+    ``_BARE_FLANGE_MESHES``.
     """
     rewritten = 0
     for mesh in robot.iter("mesh"):
         filename = mesh.get("filename", "")
         if filename.startswith(MESH_URI_PREFIX):
-            mesh.set("filename", str(SOURCE_MESH_DIR / filename[len(MESH_URI_PREFIX) :]))
+            name = filename[len(MESH_URI_PREFIX) :]
+            root = SOURCE_TOOL_MESH_DIR if name in _BARE_FLANGE_MESHES else SOURCE_MESH_DIR
+            mesh.set("filename", str(root / name))
             rewritten += 1
     if not rewritten:
         raise RuntimeError(f"No '{MESH_URI_PREFIX}' mesh URIs found in {SOURCE_URDF}")
