@@ -73,6 +73,8 @@ class PinocchioArmIK:
             raise RuntimeError(f"{urdf_path} is missing controlled joints {missing}: {model_joint_names}")
         self.controlled_dof_names = list(controlled_dof_names)
         self.q_indices = [model_joint_names.index(name) for name in controlled_dof_names]
+        # Uncontrolled joints held somewhere other than neutral. See set_fixed_joint.
+        self._fixed: dict[int, float] = {}
         self.max_iter = int(max_iter)
         self.tolerance = float(tolerance)
         self.step_size = float(step_size)
@@ -89,8 +91,31 @@ class PinocchioArmIK:
         self.last_iterations = 0
         self.last_success = True
 
+    def set_fixed_joint(self, name: str, value: float) -> None:
+        """Hold an UNCONTROLLED joint at ``value`` for FK, the Jacobian and solves.
+
+        Without this, every joint outside ``controlled_dof_names`` sits at the
+        model's neutral configuration -- which is fine for a gripper finger, and
+        wrong for anything that moves the tool. A rail driven by the operator rather
+        than by the solver is exactly that: the arm has to be solved about wherever
+        the carriage actually is, or the solver answers for a robot standing
+        somewhere else, silently and by however far the carriage has travelled.
+        """
+        model_joint_names = [self.model.names[i] for i in range(1, self.model.njoints)]
+        if name not in model_joint_names:
+            raise RuntimeError(f"no joint {name!r} in this model: {model_joint_names}")
+        index = model_joint_names.index(name)
+        if index in self.q_indices:
+            raise RuntimeError(
+                f"{name!r} is a CONTROLLED joint of this solver; fixing it as well "
+                "would have the solve and the caller disagree about who owns it"
+            )
+        self._fixed[index] = float(value)
+
     def _full_q(self, controlled_q: np.ndarray) -> np.ndarray:
         q = self._pin.neutral(self.model)
+        for slot, value in self._fixed.items():
+            q[slot] = value
         for slot, value in zip(self.q_indices, controlled_q):
             q[slot] = value
         return q

@@ -1527,20 +1527,24 @@ it printed nine clean rows while the frame could still reverse mid-motion.
 is what let a report of "wrong axis" be separated from the frame, from the envelope
 and from the pad in a single pass.
 
-### The rail is the seventh DOF, and it is solved rather than driven alongside
+### The rail is the seventh DOF, and the operator owns it
 
 `CLAUDE.md` answered "is it a kitchen arm?" with no, and named the two shapes that
 would work: "the gantry-plus-rail approach the kitchen build used, or an arm in the
 0.8-1.0 m class". The rail is the first of those. `parol6_rail.py` shipped it as
 static hardware with the sliding DOF explicitly deferred; this is that DOF.
 
-**It is in the IK chain, not a channel bolted beside it**, and the reason is the
-imitation-learning work this project is heading for: a policy predicts the
-articulation's own action vector, and a rail driven outside the solver would leave
-demonstrations with a bifurcated action and a controller that is not a function of
-articulation state. `PinocchioArmIK` gets `[rail_joint, joint1..joint6]` -- seven
-against a 6-DOF task, so the arm is **redundant** and the "square chain" this file
-called its defining control property is retired.
+**The action vector is the articulation's own** -- `rail_joint`, six arm joints,
+two jaws -- which is what the imitation-learning work this project is heading for
+needs: a policy predicts that vector, and a rail outside it would leave
+demonstrations bifurcated. `--rail-mode` decides only **who sets the rail's value**,
+not whether it is in the action.
+
+It shipped as `solved` (`PinocchioArmIK` given `[rail_joint, joint1..joint6]`, seven
+against a 6-DOF task, the arm redundant and the "square chain" retired) and that was
+**wrong to drive**, which only a person with a pad found. The default is `driven`:
+the triggers command the carriage and the arm is solved about it. See "Redundancy
+plus a prismatic joint" below -- it is the most transferable thing in this section.
 
 `bench_robot.py`'s surgery ports directly: a `rail_base` link becomes the URDF root,
 `fix_base=True` pins it, and `base_link` hangs off a prismatic `rail_joint` below.
@@ -1583,14 +1587,74 @@ carriage, which moves only when the operator pulls a trigger. Back to 0.000 mm.
 Note the general shape: *the frame a command is expressed in must not be a function
 of the solver's own choices.* Redundancy makes that easy to violate.
 
-**The slide is a translation of the Cartesian target along the rail, added after the
-frame conversion.** Run through `polar` it would be read as a radial/tangential pair
-and swing the target about the shoulder instead of carrying it down the counter. The
-7-DOF solver then has to run the rail to follow, because the arm alone cannot reach,
-and the existing leash bounds how far the target may lead. 7-DOF IK on its own does
-**not** give the operator this: redundancy resolves locally and offers no gross
-positioning, and under `polar` a held sideways stick arcs into `joint1`'s wall
-rather than travelling.
+**The slide integrates the rail joint directly, and translates the Cartesian target
+along the rail by the same amount.** Both halves are needed: the joint command is
+what moves the carriage, and the matching target translation is what keeps the arm
+holding its pose *relative* to the carriage instead of folding to stay put in the
+fixed root frame. It is added after the frame conversion -- run through `polar` it
+would be read as a radial/tangential pair and swing the target about the shoulder
+instead of carrying it down the counter.
+
+**The slide is leashed against the measured carriage**, at 0.1 s of travel. It is a
+velocity input, and this file's rule for those holds here as everywhere: an
+accumulated target the hardware cannot keep up with winds up with nothing showing the
+operator how far ahead it has got. Measured without it, releasing the trigger left
+the target ~20 mm past the carriage, which kept travelling after the operator stopped
+asking -- and the idle-latch check read 17.4 mm of "droop" that was really the slide
+finishing itself.
+
+**Solving the arm about the carriage means telling the solver where the carriage is.**
+`rail_joint` is not a controlled joint in `driven` mode, so Pinocchio holds it at the
+model's neutral 0 unless told otherwise, and every pose is then for a robot standing
+at rail centre. `PinocchioArmIK.set_fixed_joint()` exists for that, and
+`_measured_chain_q()` calls it -- deliberately *there* rather than in `step()`, so
+every caller about to run FK or a Jacobian gets a model that matches the robot.
+Measured with the sync missing: the arm chased a target the carriage was already
+carrying it toward, so a slide moved the tool **twice** as far as the rail, and the
+solver-frame residual read **364.6 mm**. Measured with it in `step()` only: the model
+went one tick stale across a physics step, 4.2 mm at 0.25 m/s, which would have
+tripped the 5 mm frame assertion the moment the rail got faster.
+
+#### Redundancy plus a prismatic joint: the minimum-norm step picks the rail
+
+This is the general lesson and it is not about this arm.
+
+A damped-least-squares IK step minimises `||dq||` over the joint vector. On a chain
+mixing prismatic and revolute joints that norm **adds metres to radians**, which is
+dimensionally meaningless -- and it decides which joint does the work. A prismatic
+column is metres-of-tool per metre-of-joint, magnitude **1**. This arm's revolute
+columns are metres per radian, **0.1 .. 0.35**, because it is short. So the carriage
+is three to ten times "cheaper" than any arm joint, and the solver reaches for it to
+satisfy anything with a component along the rail.
+
+Measured on `--axis-check` with the rail in the chain:
+
+| channel | tool moved | carriage moved |
+|---|---|---|
+| left stick UP/DOWN (radial) | 0.107 m | **0.000** |
+| left stick LEFT/RIGHT (swing) | 0.097 m | **0.094** |
+| D-pad RIGHT (**pure roll**) | 0.494 rad | **0.081 m** |
+| right stick RIGHT (**pure yaw**) | 0.494 rad | **0.040 m** |
+
+A swing delivered 96% of itself by sliding the whole robot, and a command with *no
+translation in it at all* travelled the carriage 81 mm. With the rail driven instead,
+every one of those rows reads `0.0000` and only the triggers move it.
+
+Weighting the rail's column would fix the swing and break the slide: the trigger's
+own motion would then be delivered by the arm first and the carriage only once the
+arm ran out. The fix has to be structural, not a scalar.
+
+Note what the operator actually reported: *"when I try to move forward or backwards
+it's sliding, but the slide buttons themselves also work."* The forward/back channel
+is the one column in that table that was already clean. **Right that something was
+wrong, wrong about which control** -- the same shape as the earlier report this file
+records ("left/right also moves the eef forward" -- it did not; the arm swung). Take
+the report as evidence and go measure; do not argue with it and do not take the
+stated mechanism as the fault.
+
+`--axis-check` printed nine clean rows through all of this, because it reported only
+the tool delta. It reports the **carriage on every row** now, which is the column
+that makes this visible in one pass.
 
 Input is the **triggers**, read through `gamepad_input.GamepadInput` beside
 `Se3Gamepad` and combined into a signed axis exactly as `gamepad_ik.py` already does
@@ -1635,41 +1699,53 @@ counter's own length, ends flush, with the posts at +-1.4763 inside them.
 | off-axis drift, tool ride error | **0.00 mm** both, both directions |
 | work zone | 5 of 5, worst 1.2 mm, solver FK 0.02 mm every cell |
 
-`parol6_teleop.py --scripted-test`, which passes every assertion:
+`parol6_teleop.py --scripted-test`, which passes every assertion in both modes:
 
-| quantity | with the rail | square chain, before |
-|---|---|---|
-| home tool / joint / FK | 0.4 mm / 0.0016 rad / 0.02 mm | 0.4 / 0.0016 / 0.02 |
-| +X tracked | 0.95 | 0.95 |
-| `+rail` carriage, tool along world Y | +0.3588 m, +0.3629 m (0.97) | -- |
-| off-axis during a slide | 0.5 mm | -- |
-| `joint1_limit` tracked | **0.92**, `sat=1` | 0.58, `sat=1` |
-| responsiveness after over-drive | **204.9 mm, 0.91**, all back along the stick | 197.1 mm, 0.88 |
-| worst `min_sv`, ordinary driving | **1.03e-04** | 2.04e-03 |
-| worst `min_sv`, over-drive | 2.95e-03 | 4.43e-03 |
-| solver-frame residual | 0.0 mm every phase | 0.0 mm |
+| quantity | `driven` (shipped) | `solved` | no rail, before |
+|---|---|---|---|
+| home tool / joint / FK | 0.4 mm / 0.0016 rad / 0.02 mm | same | same |
+| +X tracked | 0.95 | 0.95 | 0.95 |
+| `+rail` carriage, tool along world Y | +0.3646 m, +0.3689 m (0.98) | +0.3588, +0.3629 (0.97) | -- |
+| off-axis during a slide | 1.6 mm | 0.5 mm | -- |
+| carriage moved by a swing or a roll | **0.0 mm** | 94 mm / 81 mm | -- |
+| `joint1_limit` tracked | 0.58, `sat=1` | **0.92**, `sat=1` | 0.58, `sat=1` |
+| responsiveness after over-drive | 202.0 mm, 0.90 | 204.9 mm, 0.91 | 197.1 mm, 0.88 |
+| worst `min_sv`, ordinary driving | 1.43e-03 | 1.03e-04 | 2.04e-03 |
+| worst `min_sv`, over-drive | 3.80e-03 | 2.95e-03 | 4.43e-03 |
+| solver-frame residual | 0.0 mm every phase | 0.0 mm | 0.0 mm |
 
-Two rows deserve reading against each other, because they point opposite ways.
+Read the `joint1_limit` row and the carriage-slide row together, because they are the
+whole trade and they point opposite ways.
 
-The rail plainly **helps where it is the missing DOF**: `joint1_limit` goes from
-tracking 0.58 to 0.92 because the solver runs the carriage to relieve the stop, and
-the post-over-drive recovery improves with it.
+`solved` genuinely **helps where the rail is the missing DOF**: a sideways push that
+ends against `joint1`'s stop tracks 0.92 of commanded instead of 0.58, because the
+solver runs the carriage to relieve it. That is real, and it is what redundancy is
+for.
 
-It plainly **does not help conditioning**, and that was not the expectation. A 6x7
-Jacobian cannot have a smaller `min_sv` than the 6x6 at the *same* configuration --
-but the solver no longer visits the same configurations, and on the sustained wrist
-yaw it answers from an arm posture the square chain could not have reached, at
-1.6e-04 against 5.3e-03. Redundancy buys reach, not conditioning. `min_sv` stays
-reported and never gated.
+`solved` also **slides the robot when nobody asked**, including on commands with no
+translation in them. That is not a tuning problem, it is the units argument above,
+and it makes the arm unpleasant to drive in a way no automated check here noticed.
+The trade is not close: a driver can slide the carriage themselves in a moment, and
+cannot un-slide a base that wanders under a wrist rotation.
 
-One schedule change, and it is physics rather than bookkeeping: the still phases
-after any rail motion went from 30 ticks to 90. Every earlier still followed motion
-the arm made with its own joints, which stop within a tick or two of the target
-being latched; **the carriage coasts**. A 0.25 m/s axis carrying the whole arm was
-still moving 4.8 mm through the second half of a 30-tick still, which the idle-latch
-assertion reads -- correctly -- as not settled. `joint1_limit` needed the same room
-even though it commands no slide, because the solver runs the rail there of its own
-accord.
+Neither mode helps **conditioning**, and `solved` hurts it. A 6x7 Jacobian cannot
+have a smaller `min_sv` than the 6x6 at the *same* configuration -- but the solver no
+longer visits the same configurations, and on the sustained wrist yaw it answers from
+an arm posture the square chain could not have reached, at 1.6e-04. Redundancy buys
+reach, not conditioning. `min_sv` stays reported and never gated.
+
+Two schedule changes, both physics rather than bookkeeping, and both about the same
+thing: **the carriage coasts.** Every still phase before the rail followed motion the
+arm made with its own joints, which stop within a tick or two of the target being
+latched. A 0.25 m/s axis carrying a 6 kg robot does not.
+
+The still phases after any rail motion went from 30 ticks to 90, because a 30-tick
+still was still moving 4.8 mm through its own second half. And the whole-phase droop
+bound gets the carriage's stopping distance added to it, but **only** when the
+carriage was moving into that phase: releasing the trigger re-bases the rail target
+onto the measured position at once, and the drive still needs about three ticks to
+arrest it, coasting ~13 mm. The settled-half check stays at 1 mm and is the assertion
+that actually guarantees the latch holds -- 0.49 mm through that same phase.
 
 ### What is still assumed, and what is not done
 

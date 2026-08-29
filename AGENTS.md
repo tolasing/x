@@ -283,8 +283,10 @@ by pytest — keep anything worth testing out of it.
 The Source Robotics PAROL6, evaluated after the Arctos because the Arctos looks slow
 on real hardware. It now stands on a **driven floor rail in front of a kitchen
 counter**, with the SSG-48 gripper fitted: 9 DOFs — `rail_joint`, `joint1..joint6`
-and two jaws — and **no cable**. `rail_joint` is part of the IK chain, so the arm is
-7-DOF against a 6-DOF task and is redundant. Separate from everything above and from
+and two jaws — and **no cable**. The **operator owns `rail_joint`** (`--rail-mode
+driven`, the default): the triggers command the carriage and the arm is solved about
+it. `--rail-mode solved` puts it in the IK chain instead, which is redundant and
+measurably worse to drive — see below. Separate from everything above and from
 the Arctos in both directions; the shared code is `arm_ik`, `bench_scene`,
 `bench_floor`, `bench_reach.SINGULARITY_FLOOR`, `stl_normals`, and — for the rail's
 trigger channel only — `gamepad_input.GamepadInput` and `gamepad_ik.apply_deadzone`.
@@ -334,26 +336,25 @@ law as the B601's `--gamepad` and the Arctos's. `--scripted-test` **asserts and
 exits non-zero**, needs no pad, no display and no Isaac Lab, and is the canonical
 check for this path.
 
-Last measured (`--scripted-test`, 7-DOF chain): home tool error 0.4 mm / joint
-0.0016 rad / solver FK 0.02 mm at `min_sv` 0.098; +X tracked **0.95** of commanded at
-0.15 m/s; idle droop 0.00 mm in the settled half of each still phase; the slide moves
-the carriage **+0.3588 m** and the tool **0.3629 m along world Y** (0.97 of commanded,
-0.5 mm off-axis); **204.9 mm / 0.91 of commanded** still delivered after the
-deliberate over-drive, all of it back along the stick; solver-frame residual 0.0 mm
-every phase; the tool floor engages and holds; a sustained sideways push ends against
-`joint1`'s limit and is reported as `sat=1` rather than mistaken for a singularity —
-while now tracking **0.92** rather than 0.58, because the solver runs the rail to
-relieve the stop.
+Last measured (`--scripted-test`, shipped `driven` mode): home tool error 0.4 mm /
+joint 0.0016 rad / solver FK 0.02 mm at `min_sv` 0.098; +X tracked **0.95** of
+commanded at 0.15 m/s; idle droop 0.00 mm in the settled half of each still phase;
+the slide moves the carriage **+0.3646 m** and the tool **0.3689 m along world Y**
+(0.98 of commanded, 1.6 mm off-axis) with **0.0 mm** of carriage motion on any other
+channel; **202.0 mm / 0.90 of commanded** still delivered after the deliberate
+over-drive, all of it back along the stick; solver-frame residual 0.0 mm every phase;
+the tool floor engages and holds; a sustained sideways push ends against `joint1`'s
+limit and is reported as `sat=1` rather than mistaken for a singularity.
 
-Worst `min_sv` is **1.03e-04** ordinary and **2.95e-03** over-driven, against
-3.97e-02 / 3.58e-02 on the square chain. **Redundancy made conditioning worse, not
-better**, and that is measured rather than a regression: the null space lets the
-solver answer a sustained wrist yaw from an arm posture the square chain could not
-reach. `min_sv` is reported and never gated. See CLAUDE.md.
+Worst `min_sv` is **1.43e-03** ordinary and **3.80e-03** over-driven. The IK chain is
+square again in `driven` mode — the operator owns the rail — so a dip below
+`SINGULARITY_FLOOR` is expected and is reported, never gated.
 
-The still phases after any rail motion are 90 ticks, not 30: **the carriage coasts**,
-and a 0.25 m/s axis carrying the whole arm is still moving ~5 mm through the second
-half of a 30-tick still, which the idle-latch assertion correctly calls unsettled.
+The still phases after any rail motion are 90 ticks, not 30, and the whole-phase
+droop bound gets the carriage's stopping distance added when the carriage was moving
+into that phase: **the carriage coasts** ~13 mm after the trigger is released, and a
+0.25 m/s axis carrying a 6 kg robot needs about a second to settle. The settled-half
+check stays at 1 mm and is what actually guarantees the latch holds.
 
 **`--gamepad-frame` defaults to `polar`**, which is not what the other two arms
 use. Left stick up/down moves the tool **out/in radially** from the base and
@@ -380,10 +381,24 @@ solution and is nudged a few degrees with a printed note.
 The **triggers slide the carriage** (RT = world +Y, LT = −Y, `--rail-speed`, default
 0.25 m/s). They are read through `gamepad_input.GamepadInput` alongside
 `Se3Gamepad`, whose own 7-vector is full and binds no trigger at all; `RailGamepad`
-composes the two into one 8-wide `advance()`. The slide translates the Cartesian
-target along the rail and the 7-DOF solver runs the carriage to follow — 7-DOF IK on
-its own gives no gross positioning, and under `polar` a held sideways stick arcs
-into `joint1`'s wall instead of travelling.
+composes the two into one 8-wide `advance()`. The slide integrates the rail joint and
+translates the Cartesian target by the same amount, so the arm holds its pose
+relative to the carriage. It is leashed against the measured carriage, like every
+other velocity input here.
+
+**Do not put the rail back in the IK chain without driving it.** `--rail-mode solved`
+is kept for A/B and it is worse: a damped-least-squares step minimises `||dq||` over
+a vector mixing metres and radians, and a prismatic column is magnitude 1 against
+this short arm's 0.1–0.35, so the carriage is the cheapest way to satisfy anything
+along the rail. Measured on `--axis-check`: a swing delivered **96% of itself by
+sliding the base**, and a **pure wrist roll travelled the carriage 81 mm**. It does
+buy something real — a sideways push ending on `joint1`'s stop tracks 0.92 of
+commanded instead of 0.58 — but a driver can slide the carriage themselves and cannot
+un-slide a base that wanders under a wrist rotation.
+
+`--axis-check` reports the **carriage position on every row**, not just the trigger
+rows. That column is what makes the above visible in one pass; without it the check
+printed nine clean rows while the base was travelling under every one of them.
 
 The **X button toggles the SSG-48's jaws**. This document previously said the gripper
 button drove nothing; that stopped being true when the tool was fitted.

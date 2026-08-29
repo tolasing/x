@@ -90,13 +90,17 @@ class FakeArticulation:
             self._positions[list(indices)] = commanded
 
     # -- helpers the tests read ------------------------------------------
+    # Three writers now, told apart by width: the arm chain, the jaw pair, and the
+    # single rail slot the operator owns. Classifying "chain" as "not the jaws"
+    # stopped working the moment the rail became its own write, and it failed by
+    # counting rail writes as chain writes rather than by raising.
     @property
     def chain_writes(self):
-        # Whatever is not a jaw write. Classifying by width against a fixed number
-        # stopped working the moment the rail widened the chain from six to seven,
-        # and it failed by reporting *no* chain writes at all rather than by
-        # raising -- which reads as "the latch never fired".
-        return [w for w in self.writes if len(w[0]) != len(JAW_JOINT_NAMES)]
+        return [w for w in self.writes if len(w[0]) not in (1, len(JAW_JOINT_NAMES))]
+
+    @property
+    def rail_writes(self):
+        return [w for w in self.writes if len(w[0]) == 1]
 
     @property
     def jaw_writes(self):
@@ -114,16 +118,21 @@ def gripper(urdf_path):
     return flange_frame(urdf_path)
 
 
-def make_solver(urdf_path, *, rail=True):
+def make_solver(urdf_path, *, rail="driven"):
+    """``rail`` mirrors --rail-mode, plus "none" for a build with no rail at all.
+
+    "driven" is the shipped default: the operator owns the carriage and the solver
+    controls the six arm joints about it.
+    """
     from arm_ik import PinocchioArmIK
 
-    names = CHAIN_JOINT_NAMES if rail else list(ARM_JOINT_NAMES)
+    names = CHAIN_JOINT_NAMES if rail == "solved" else list(ARM_JOINT_NAMES)
     return PinocchioArmIK(str(urdf_path), list(names), ee_frame=TOOL_LINK_NAME)
 
 
-def make_controller(urdf_path, gripper, *, mode="perfect", schedule=None, rail=True, **kwargs):
+def make_controller(urdf_path, gripper, *, mode="perfect", schedule=None, rail="driven", **kwargs):
     solver = make_solver(urdf_path, rail=rail)
-    dof_names = DOF_NAMES if rail else [n for n in DOF_NAMES if n != RAIL_JOINT_NAME]
+    dof_names = [n for n in DOF_NAMES if rail != "none" or n != RAIL_JOINT_NAME]
     lower = np.zeros(len(dof_names))
     upper = np.zeros(len(dof_names))
     chain_lower, chain_upper = solver.controlled_limits
@@ -164,17 +173,15 @@ STILL = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
 
 def test_dofs_resolve_by_name_not_index(urdf_path, gripper):
     robot, controller = make_controller(urdf_path, gripper)
-    assert controller.chain_dof_names == CHAIN_JOINT_NAMES
+    assert controller.chain_dof_names == list(ARM_JOINT_NAMES)
     assert controller.chain_dof_indices == [
-        robot.dof_names.index(n) for n in CHAIN_JOINT_NAMES
+        robot.dof_names.index(n) for n in ARM_JOINT_NAMES
     ]
     # And these are the RENAMED names. Upstream calls the joints L1..L6, the same
     # names it gives the links, which is why parol6_robot renames them -- a
     # resolve-by-name convention needs the names to identify one thing each. The
     # rail is the one exception, and it is this repo's own insertion.
-    assert all(
-        name.startswith("joint") for name in controller.chain_dof_names[1:]
-    )
+    assert all(name.startswith("joint") for name in controller.chain_dof_names)
     # The rail lands at DOF 0, ahead of every arm joint, which is exactly why no
     # call site may hardcode an index: every one of them moved when it arrived.
     assert robot.dof_names.index(RAIL_JOINT_NAME) == 0
@@ -201,31 +208,46 @@ def test_a_missing_arm_dof_is_named_in_the_error(urdf_path, gripper):
         )
 
 
-def test_the_chain_is_the_rail_plus_six_joints(urdf_path, gripper):
-    """Seven against a 6-DOF task, so the arm is redundant and has a null space.
+def test_the_operator_owns_the_rail_by_default(urdf_path, gripper):
+    """The shipped mode: the rail is a DOF, and the SOLVER does not control it.
 
-    It was square, and CLAUDE.md called that "the arm's defining control property"
-    -- a saturated joint being a lost DOF rather than slack taken up elsewhere.
-    The rail retires that, which is why it is a solved DOF rather than a channel
-    driven alongside the solver: the action vector stays the articulation's own.
+    Putting it in the chain makes the arm redundant, which sounds strictly better
+    and measured worse to drive. The minimum-norm IK step minimises ``||dq||`` over
+    a vector mixing metres and radians; a prismatic column is magnitude 1 against
+    this short arm's 0.1..0.35, so the carriage is the cheapest way to satisfy
+    anything with a world-Y component. Live, a swing delivered 96% of itself by
+    sliding the base and a pure wrist roll travelled the carriage 81 mm.
+
+    The action vector is the articulation's own either way -- rail plus six joints
+    plus jaws -- so this changes who decides the rail's value, not what a policy
+    trained on these demonstrations predicts.
+    """
+    _, controller = make_controller(urdf_path, gripper)
+    assert controller.chain_dof_names == list(ARM_JOINT_NAMES)
+    assert not controller.rail_in_chain
+    # But the rail is still a DOF the controller drives, resolved by name.
+    assert controller.rail_dof_index == DOF_NAMES.index(RAIL_JOINT_NAME)
+    # And the jaws stay out of the chain: they move the fingers, not the tool frame.
+    assert not set(JAW_JOINT_NAMES) & set(controller.chain_dof_names)
+
+
+def test_the_solved_mode_puts_the_rail_in_the_chain(urdf_path, gripper):
+    """``--rail-mode solved``, kept for A/B. Seven joints, rail first.
 
     The chain is taken from the SOLVER, never restated, so a controller cannot end
     up writing the solver's answer into a different set of DOFs -- the two lists
     would be the right length only by luck.
     """
-    _, controller = make_controller(urdf_path, gripper)
+    _, controller = make_controller(urdf_path, gripper, rail="solved")
     assert controller.chain_dof_names == CHAIN_JOINT_NAMES
-    assert controller.chain_dof_names[0] == RAIL_JOINT_NAME
-    assert controller.rail_chain_index == 0
-    # And the jaws stay out of it: they move the fingers, not the tool frame.
-    assert not set(JAW_JOINT_NAMES) & set(controller.chain_dof_names)
+    assert controller.rail_in_chain and controller.rail_chain_index == 0
 
 
 def test_a_rail_less_build_still_drives(urdf_path, gripper):
     """``--tool none``-style builds and every pre-rail figure still have to work."""
-    _, controller = make_controller(urdf_path, gripper, rail=False)
+    _, controller = make_controller(urdf_path, gripper, rail="none")
     assert controller.chain_dof_names == list(ARM_JOINT_NAMES)
-    assert controller.rail_chain_index is None
+    assert controller.rail_dof_index is None
     controller.step(DT)
     assert controller.last_rail_position == 0.0
 
@@ -494,7 +516,7 @@ def test_the_gripper_button_drives_the_jaws_over_a_live_schedule(urdf_path, grip
     assert any(toggles) and not all(toggles), "the toggle was never read"
 
     widths = {len(indices) for indices, _ in robot.writes}
-    assert widths <= {len(CHAIN_JOINT_NAMES), len(JAW_JOINT_NAMES)}, (
+    assert widths <= {len(ARM_JOINT_NAMES), len(JAW_JOINT_NAMES), 1}, (
         f"a write of an unexpected width in {sorted(widths)}"
     )
     # Open, closed, open again -- and exactly three writes, because the value only
@@ -512,10 +534,10 @@ def test_the_chain_jacobian_spans_the_whole_chain(urdf_path, gripper):
     rail is doing the work.
     """
     _, controller = make_controller(urdf_path, gripper)
-    assert controller.solver.frame_jacobian(np.zeros(7)).shape == (6, 7)
+    assert controller.solver.frame_jacobian(np.zeros(6)).shape == (6, 6)
     assert len(controller.chain_dof_indices) == len(set(controller.chain_dof_indices))
-    _, square = make_controller(urdf_path, gripper, rail=False)
-    assert square.solver.frame_jacobian(np.zeros(6)).shape == (6, 6)
+    _, redundant = make_controller(urdf_path, gripper, rail="solved")
+    assert redundant.solver.frame_jacobian(np.zeros(7)).shape == (6, 7)
 
 
 # --------------------------------------------------------------------------

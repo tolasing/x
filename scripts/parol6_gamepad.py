@@ -252,13 +252,29 @@ class Parol6GamepadController:
                 "re-derive rather than dropping the joints"
             )
         self.chain_dof_indices = [dof_names.index(name) for name in self.chain_dof_names]
-        # The rail, when there is one. Resolved by name and allowed to be absent, so
-        # a `--tool none` / rail-less build still drives.
-        self.rail_chain_index = (
-            self.chain_dof_names.index(RAIL_JOINT_NAME)
-            if RAIL_JOINT_NAME in self.chain_dof_names
-            else None
+        # The rail, resolved against the ARTICULATION rather than the chain, because
+        # it exists as a DOF whether or not the solver controls it. Allowed to be
+        # absent, so a rail-less build still drives.
+        self.rail_dof_index = (
+            dof_names.index(RAIL_JOINT_NAME) if RAIL_JOINT_NAME in dof_names else None
         )
+        # Whether the SOLVER owns it. False is the shipped default and the reason is
+        # measured: with the rail in the chain, the minimum-norm step prefers it over
+        # every arm joint, because a prismatic column is metres-of-tool per metre-of
+        # joint (magnitude 1) while this short arm's revolute columns are metres per
+        # radian (0.1..0.35). ||dq|| mixes the two units, so the carriage is 3-10x
+        # "cheaper" and the solver reaches for it on anything with a world-Y
+        # component. Driven live, a swing delivered 96% of itself by sliding the
+        # base and a pure wrist ROLL travelled the carriage 81 mm.
+        self.rail_in_chain = RAIL_JOINT_NAME in self.chain_dof_names
+        self.rail_chain_index = (
+            self.chain_dof_names.index(RAIL_JOINT_NAME) if self.rail_in_chain else None
+        )
+        if self.rail_dof_index is not None and not self.rail_in_chain:
+            # The arm is solved ABOUT the carriage, so the model has to know where
+            # the carriage is. Left at neutral, the solver answers for a robot
+            # standing somewhere else -- by however far the rail has travelled.
+            solver.set_fixed_joint(RAIL_JOINT_NAME, 0.0)
 
         # get_dof_limits() returns either a 2-tuple or an (envs, dofs, 2) array
         # depending on the Isaac Sim build; the sim checks already found both.
@@ -271,6 +287,14 @@ class Parol6GamepadController:
             lower_all, upper_all = np.atleast_2d(lower)[0], np.atleast_2d(upper)[0]
         self.arm_lower = np.asarray(lower_all[self.chain_dof_indices], dtype=np.float64)
         self.arm_upper = np.asarray(upper_all[self.chain_dof_indices], dtype=np.float64)
+        # The rail's travel, off the articulation and so out of the derived URDF --
+        # the only copy of that number the solver obeys. Kept separately because the
+        # rail is not in the chain when the operator drives it.
+        self.rail_limits = (
+            (float(lower_all[self.rail_dof_index]), float(upper_all[self.rail_dof_index]))
+            if self.rail_dof_index is not None
+            else (0.0, 0.0)
+        )
 
         # The jaws, when a tool is fitted. Conditional rather than assumed: the bare
         # flange is still a supported build (`--tool none`) and has no jaw DOFs at
@@ -316,6 +340,10 @@ class Parol6GamepadController:
         # with the arm giving up position to chase orientation.
         self.rot_lead_limit = float(lead_limit)
         self.rail_speed = float(rail_speed)
+        # A tenth of a second of travel. Enough that the carriage tracks the stick
+        # without the target running away from it, small enough that releasing the
+        # trigger stops it within a few millimetres.
+        self.rail_lead_limit = max(0.02, 0.1 * self.rail_speed)
 
         self.mount = np.asarray(mount_position, dtype=np.float64)
         self.mount_rotation = (
@@ -381,11 +409,7 @@ class Parol6GamepadController:
         # Measured carriage, and the COMMANDED one the polar frame is centred on.
         # Seeded from where the arm actually composed, so the frame is right on the
         # very first tick rather than one tick late.
-        self.last_rail_position = (
-            float(measured_q[self.rail_chain_index])
-            if self.rail_chain_index is not None
-            else 0.0
-        )
+        self.last_rail_position = self._measured_rail()
         self.rail_target_position = self.last_rail_position
         self.last_command = np.zeros(8, dtype=np.float64)
         self.last_gripper_toggle = False
@@ -417,7 +441,31 @@ class Parol6GamepadController:
 
     # -- measurement -------------------------------------------------------
 
+    def _measured_rail(self) -> float:
+        """The carriage's measured position, off the live articulation."""
+        if self.rail_dof_index is None:
+            return 0.0
+        positions = _as_numpy(self.robot.get_dof_positions())
+        return float(np.atleast_2d(positions)[0][self.rail_dof_index])
+
     def _measured_chain_q(self) -> np.ndarray:
+        """The controlled joints, measured -- and the carriage synced into the model.
+
+        The sync belongs here rather than at the top of ``step()`` because every
+        caller of this is about to hand the result to ``solver.forward()`` or
+        ``min_singular_value()``, and those are right only if the model holds the
+        rail where the robot actually has it. The scripted test reads FK across a
+        physics step, and doing it in ``step()`` alone left the model one tick stale
+        -- 4.2 mm of carriage travel per tick at 0.25 m/s, which showed up as a
+        solver-frame residual that would have tripped its own 5 mm assertion the
+        moment the rail got any faster.
+        """
+        if self.rail_dof_index is not None and not self.rail_in_chain:
+            self.last_rail_position = self._measured_rail()
+            self.solver.set_fixed_joint(RAIL_JOINT_NAME, self.last_rail_position)
+        return self._chain_q()
+
+    def _chain_q(self) -> np.ndarray:
         positions = _as_numpy(self.robot.get_dof_positions())
         return np.asarray(np.atleast_2d(positions)[0][self.chain_dof_indices], dtype=np.float64)
 
@@ -456,7 +504,15 @@ class Parol6GamepadController:
     # -- the control law ---------------------------------------------------
 
     def step(self, dt: float) -> None:
+        # _measured_chain_q() also syncs the carriage into the solver's model. When
+        # the operator owns the rail it is not a controlled joint, so the model
+        # holds it at neutral unless told otherwise -- and every pose below would
+        # then be for a robot standing at rail centre, wrong by the whole excursion.
+        # Measured when that sync was missing: the arm chased a target the carriage
+        # was already carrying it toward, so a slide moved the tool twice as far as
+        # the rail and the solver-frame residual read 364.6 mm.
         measured_q = self._measured_chain_q()
+        self.last_rail_position = self._measured_rail()
         measured_pose = self.solver.forward(measured_q)
         measured_rotation = np.asarray(measured_pose.rotation, dtype=np.float64)
         measured_tool = np.asarray(measured_pose.translation, dtype=np.float64)
@@ -483,13 +539,7 @@ class Parol6GamepadController:
         # supplies it directly. Absent on a rail-less build, and read as 0 there.
         rail_rate = (
             _as_float(self.last_command[7])
-            if (self.rail_chain_index is not None and self.last_command.size > 7)
-            else 0.0
-        )
-
-        self.last_rail_position = (
-            float(measured_q[self.rail_chain_index])
-            if self.rail_chain_index is not None
+            if (self.rail_dof_index is not None and self.last_command.size > 7)
             else 0.0
         )
 
@@ -509,7 +559,7 @@ class Parol6GamepadController:
         # trigger, so the frame stays put while they steer.
         shoulder_local = (
             RAIL_AXIS_LOCAL * self.rail_target_position
-            if self.rail_chain_index is not None
+            if self.rail_dof_index is not None
             else None
         )
 
@@ -554,7 +604,7 @@ class Parol6GamepadController:
             # has to run the rail to follow, because the arm alone cannot reach --
             # and the leash below bounds how far ahead the target may get, which is
             # what keeps a held trigger from winding up.
-            if self.rail_chain_index is not None and abs(rail_rate) > 1e-12:
+            if self.rail_dof_index is not None and abs(rail_rate) > 1e-12:
                 travelled = self._advance_rail_target(rail_rate, float(dt))
                 translation = translation + RAIL_AXIS_LOCAL * travelled
             rotation = self.target_rotation
@@ -660,6 +710,22 @@ class Parol6GamepadController:
             )
         )
         self.last_world_translation = self.to_world(self.target_translation)
+        self._apply_rail()
+
+    def _apply_rail(self) -> None:
+        """Command the carriage, when the operator rather than the solver owns it.
+
+        Written every tick rather than on change, unlike the jaws: this is a moving
+        target during a slide and a settling one afterwards. When the rail IS in the
+        chain the solver has already commanded it as part of the arm write, and a
+        second write here would fight it.
+        """
+        if self.rail_dof_index is None or self.rail_in_chain:
+            return
+        self.robot.set_dof_position_targets(
+            np.array([self.rail_target_position], dtype=np.float32),
+            dof_indices=[self.rail_dof_index],
+        )
 
     def _advance_rail_target(self, rate: float, dt: float) -> float:
         """Integrate the slide command, clamped to the rail's own travel.
@@ -670,13 +736,24 @@ class Parol6GamepadController:
         The travel comes from the **articulation's** limits, which come from the
         derived URDF, which is the only copy of that number the solver obeys.
         """
-        index = self.rail_chain_index
-        lower = float(self.arm_lower[index])
-        upper = float(self.arm_upper[index])
+        lower, upper = self.rail_limits
         before = self.rail_target_position
-        self.rail_target_position = float(
-            np.clip(before + rate * dt, lower, upper)
+        # **Leashed against the measured carriage, and it is not optional.** This is
+        # a velocity input, and CLAUDE.md's rule for those is the same everywhere on
+        # this project: an accumulated target the hardware cannot keep up with winds
+        # up, and the operator has no way to see how far ahead it has got. Measured
+        # without it: releasing the trigger left the target ~20 mm past the carriage,
+        # so the carriage kept travelling after the operator stopped asking, and the
+        # idle-latch check read 17.4 mm of "droop" that was really the slide
+        # finishing itself.
+        advanced = float(
+            np.clip(
+                before + rate * dt,
+                self.last_rail_position - self.rail_lead_limit,
+                self.last_rail_position + self.rail_lead_limit,
+            )
         )
+        self.rail_target_position = float(np.clip(advanced, lower, upper))
         return self.rail_target_position - before
 
     def _apply_jaws(self) -> None:
@@ -718,12 +795,7 @@ class Parol6GamepadController:
         # Not zero: reset() runs on a live articulation and the carriage is wherever
         # it was left. Assuming rail centre would centre the polar frame on a
         # shoulder the arm is not at, silently.
-        measured_q = self._measured_chain_q()
-        self.last_rail_position = (
-            float(measured_q[self.rail_chain_index])
-            if self.rail_chain_index is not None
-            else 0.0
-        )
+        self.last_rail_position = self._measured_rail()
         self.rail_target_position = self.last_rail_position
         self.last_lead = 0.0
         self.last_rot_lead = 0.0
@@ -777,7 +849,7 @@ class Parol6GamepadController:
             + (
                 "[parol6_teleop] TRIGGERS = slide the carriage along the rail "
                 f"(RT = +Y, LT = -Y, {self.rail_speed:.2f} m/s at full pull).\n"
-                if self.rail_chain_index is not None
+                if self.rail_dof_index is not None
                 else ""
             )
             + "[parol6_teleop] X = toggle the SSG-48 jaws (binary, not analog: "

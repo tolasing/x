@@ -172,6 +172,19 @@ def _parse_args() -> argparse.Namespace:
     # y = +0.66, and that default put the home point 0.66 m off to one side of a
     # work zone 0.31 m deep.
     parser.add_argument(
+        "--rail-mode",
+        choices=("driven", "solved"),
+        default="driven",
+        help=(
+            "who owns rail_joint. 'driven' (default): the triggers command it and "
+            "the arm is solved about wherever the carriage is. 'solved': it joins "
+            "the IK chain as a 7th DOF, which is measurably worse to drive -- the "
+            "minimum-norm step prefers a prismatic column over this short arm's "
+            "revolute ones, so a swing slides the base and a pure wrist roll "
+            "travelled the carriage 81 mm. Kept for A/B"
+        ),
+    )
+    parser.add_argument(
         "--rail-speed",
         type=float,
         default=0.25,
@@ -905,7 +918,10 @@ def _run_axis_check(world, controller, robot, tool, dof_names, q_home, render) -
     print(f"frame={controller.command_frame}  home_yaw={ARGS.home_yaw:+.1f} deg  {ticks} ticks each")
     print("A 'translation' row should name a world axis; the frame decides WHICH.")
     print()
-    print(f"{'control':>20}  {'ch':>2}  {'measured world delta':>26}  {'lands on':>16}  {'sat':>3}")
+    print(
+        f"{'control':>20}  {'ch':>2}  {'measured world delta':>26}  {'lands on':>16}  "
+        f"{'rail':>8}  {'sat':>3}"
+    )
 
     for label, channel, sign, kind in AXIS_CHECK_CHANNELS:
         # Re-home between rows so every channel starts from the same pose.
@@ -926,6 +942,7 @@ def _run_axis_check(world, controller, robot, tool, dof_names, q_home, render) -
         controller.gamepad = ScriptedGamepadStub([(label, ticks + 5, vector)])
 
         start = _as_numpy(tool.get_world_poses()[0])[0].copy()
+        start_rail = controller.last_rail_position
         start_rot = np.asarray(
             controller.solver.forward(controller._measured_chain_q()).rotation, dtype=np.float64
         )
@@ -937,23 +954,23 @@ def _run_axis_check(world, controller, robot, tool, dof_names, q_home, render) -
             controller.solver.forward(controller._measured_chain_q()).rotation, dtype=np.float64
         )
 
+        # The carriage's own excursion, on EVERY row. It used to print only on the
+        # rail rows, and that was the blind spot: a row can move the tool exactly
+        # where it should while the redundant solver quietly delivers it by sliding
+        # the base. The operator sees the robot travel; the tool delta does not.
+        # Reported live before it was reported here.
+        rail_moved = controller.last_rail_position - start_rail
         if kind in ("translation", "rail"):
             delta = end - start
             measured = f"({delta[0]:+.4f},{delta[1]:+.4f},{delta[2]:+.4f}) m"
             lands = _axis_label(delta)
-            if kind == "rail":
-                # The rail's own excursion as well as the tool's, because the two
-                # can disagree: the solver is free to answer a slide command with
-                # arm joints alone, and a row that moved the tool while the
-                # carriage stayed put has proved nothing about the rail.
-                measured = f"{measured}  rail {controller.last_rail_position:+.4f}"
         else:
             delta = rodrigues_log(end_rot @ start_rot.T)
             measured = f"({delta[0]:+.4f},{delta[1]:+.4f},{delta[2]:+.4f}) rad"
             lands = _axis_label(delta)
         print(
             f"{label:>20}  {channel:>2}  {measured:>26}  {lands:>16}  "
-            f"{controller.last_saturated_joints:>3}",
+            f"{rail_moved:+8.4f}  {controller.last_saturated_joints:>3}",
             flush=True,
         )
 
@@ -1145,7 +1162,19 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
                     f"{math.degrees(settled_spin):.2f} deg after settling with the sticks "
                     "centred -- the idle joint latch is not holding"
                 )
-            if drift > 0.01:
+            # The whole-phase bound gets the carriage's stopping distance added to
+            # it, and ONLY when the carriage was actually moving into this phase.
+            # The rail is a 0.25 m/s axis carrying a 6 kg robot: releasing the
+            # trigger re-bases its target onto the measured position immediately,
+            # but a position drive still needs about three ticks to arrest it, and
+            # it coasts ~13 mm doing so. That is the drive, not the latch -- and the
+            # settled-half check above, which stays at 1 mm, is the assertion that
+            # actually guarantees the latch holds. Measured: 13.29 mm total, of
+            # which 0.49 mm in the settled half.
+            coasting = 0.0
+            if abs(start_rail - controller.last_rail_position) > 1e-4:
+                coasting = 0.06 * controller.rail_speed
+            if drift > 0.01 + coasting:
                 failures.append(
                     f"FAIL: idle droop of {drift * 1000:.1f} mm is far past the drive's "
                     "expected take-up; check the latch, not the gains"
@@ -1374,11 +1403,18 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
             "Both stayed above it, which the Arctos's equivalent did not -- this "
             "arm's short reach retires an over-drive before the elbow straightens."
             if min(normal_sv, stall_sv) >= SINGULARITY_FLOOR
-            else "The rail makes this chain REDUNDANT, and that did not lift these "
-            "numbers -- measured, a sustained wrist yaw came out worse with the rail "
-            "than without (1.6e-04 against 5.3e-03), because the null space lets the "
-            "solver answer it from an arm posture a square chain could not reach. "
-            "min_sv is reported and never gated; what matters is that neither dip "
+            else (
+                "The IK chain is SQUARE in --rail-mode driven: the operator owns the "
+                "rail, so there is no null space to absorb a bad step and a dip below "
+                "the floor is expected."
+                if ARGS.rail_mode == "driven"
+                else "The rail makes this chain REDUNDANT and that did NOT lift these "
+                "numbers -- measured, a sustained wrist yaw came out worse with the "
+                "rail in the chain than without (1.6e-04 against 5.3e-03), because "
+                "the null space lets the solver answer it from an arm posture a "
+                "square chain could not reach."
+            )
+            + " min_sv is reported and never gated; what matters is that neither dip "
             "stopped the arm tracking."
         ),
         flush=True,
@@ -1525,11 +1561,20 @@ def main() -> int:
     )
     mount_rotation = np.array(mount.rotation_matrix, dtype=np.float64)
 
-    # Seven controlled joints against a 6-DOF task, so the arm is **redundant** and
-    # has a null space. That is the whole reason the rail is a solved DOF rather
-    # than a channel bolted alongside: the action vector stays the articulation's
-    # own, which is what a policy trained on these demonstrations will predict.
-    solver = PinocchioArmIK(str(urdf_path), list(CHAIN_JOINT_NAMES), ee_frame=TOOL_LINK_NAME)
+    # **The action vector is the articulation's own either way** -- rail_joint plus
+    # six arm joints plus the jaws -- which is what a policy trained on these
+    # demonstrations predicts. What --rail-mode changes is who decides the rail's
+    # value, not whether it is in the action.
+    #
+    # 'driven' is the default because 'solved' is measurably worse to drive, and the
+    # reason is a units mismatch rather than anything about this arm: the minimum-
+    # norm IK step minimises ||dq|| over a vector mixing metres and radians, and a
+    # prismatic column is magnitude 1 against this short arm's 0.1..0.35, so the
+    # carriage is the cheapest way to satisfy anything with a world-Y component.
+    # Measured on --axis-check: a swing delivered 96% of itself by sliding the base,
+    # and a pure wrist roll travelled the carriage 81 mm.
+    controlled = list(ARM_JOINT_NAMES) if ARGS.rail_mode == "driven" else list(CHAIN_JOINT_NAMES)
+    solver = PinocchioArmIK(str(urdf_path), controlled, ee_frame=TOOL_LINK_NAME)
     # Homing solves the ARM only, with the rail left at its neutral 0. A redundant
     # chain has a continuum of solutions for one pose, and best_conditioned_grasp
     # draws random restarts across every controlled limit -- so a 7-DOF home solve
@@ -1589,7 +1634,14 @@ def main() -> int:
             )
         )
     )
-    fk_error = float(np.linalg.norm(solver.forward(q_home).translation - local_home))
+    # Through home_solver and the ARM vector that produced it. `solver` controls a
+    # different set in --rail-mode driven (six joints, not seven), and handing it the
+    # 7-wide q_home there silently zips the rail's 0.0 onto joint1 and shifts every
+    # angle down one -- which read as a 26 mm solver FK error against a home pose the
+    # arm was in fact reaching to 0.4 mm.
+    fk_error = float(
+        np.linalg.norm(home_solver.forward(q_arm_home).translation - local_home)
+    )
     # Measured flange -> measured tool point, so the error reported is the one the
     # operator and the tool floor both care about.
     measured_flange = _as_numpy(tool.get_world_poses()[0])[0]
