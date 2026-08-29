@@ -400,6 +400,13 @@ its authored length, and nothing trips `FALL_Z`.
   kitchen counter, a **driven floor rail** — `rail_joint` at DOF 0, part of the IK
   chain, so the arm is 7-DOF against a 6-DOF task and 9 DOFs in total.
   `scripts/parol6_rail.py` and `scripts/kitchen_scene.py` build that cell.
+- `scripts/kitchen_spill.py`, `scripts/parol6_sponge.py`,
+  `scripts/kitchen_spill_check.py` — the wiping task: a PBD water puddle and loose
+  crumbs on the counter, a rigid sponge sized entirely by the SSG-48's measured jaw
+  numbers, and the sink as the goal. `kitchen_spill_check.py` proves the sponge with
+  **no robot in the scene** — a kinematic sponge on a scripted stroke — before the arm
+  is asked for anything. `kitchen_spill` is arm-agnostic and imports nothing from the
+  PAROL6 stack; `parol6_sponge` is the piece that knows about the gripper.
   Independent of both the B601 bench stack and the Arctos modules in both directions
   — the shared code is `arm_ik`, `bench_scene` (the table, on the pre-kitchen
   builds), `bench_floor`, `bench_reach.SINGULARITY_FLOOR`, `stl_normals`, and — for
@@ -1791,6 +1798,159 @@ it is 0.16). Concretely:
 It is a **desktop** arm, which is what its own documentation calls it. A counter
 needs the gantry-plus-rail approach the kitchen build used, or an arm in the
 0.8-1.0 m class.
+
+### Wiping a spill into the sink
+
+The arm grabs a sponge and pushes spilled water and loose crumbs into the sink.
+Teleoperated (`parol6_teleop.py --spill`); the sponge is proved first with **no arm in
+the scene at all** by `kitchen_spill_check.py`.
+
+**"Clean" needs no cleaning model, and that is the whole reason this shape was
+chosen.** `kitchen_scene` already publishes the sink opening as a measured *hole* in
+the work surface -- `SINK_BASIN_Z` = 0.7029 against `COUNTER_TOP_Z` = 0.92710, recorded
+there because a body placed over it drops 0.164 m. So success is
+`z < COUNTER_TOP_Z and over the opening`: physics read off the scene, the same test for
+a water particle and for a crumb, with no soiling scalar, no swept-distance rule and
+nothing that can be tuned into agreeing with a desired answer.
+
+Measured, `kitchen_spill_check.py --headless --no-render`, 4 strokes of a **kinematic**
+sponge:
+
+| | in the sink |
+|---|---|
+| liquid (144 particles, 16 g) | **55%** |
+| crumbs (12) | **75%** |
+| `--dry-run` control, stroke displaced to miss the spill | **0%** |
+
+That last row is the point of the control: without it, a puddle that slid off on its
+own would read as a successful wipe.
+
+#### Isaac Sim 6.0.1 has PBD fluid, and enabling it is what hides it
+
+The full stack is present -- `PhysxSchema.PhysxParticleSystem`,
+`omni.physx.scripts.particleUtils` (`AddPBDMaterialWater`, isosurface, anisotropy,
+Poisson sampling) and three demos in `omni.physx.demos`. There is **no Isaac-level
+wrapper**: nothing under `isaacsim*` mentions `PhysxParticleSystem`, so this authors
+the schema directly.
+
+**Three settings can each freeze the puddle, silently, and two of them are switched on
+by fixing the first.** Measured in this order, each one looking exactly like the last:
+
+1. PBD is **GPU-only**, and `World()` sets the physics device to CPU, overwriting the
+   `enableGPUDynamics` the stage authored. PhysX *does* log "Particles feature is only
+   supported on GPU" -- among thousands of startup lines, while the scene composes
+   perfectly. Fix: `World(device="cuda")`.
+2. That device then calls `enable_fabric(True)`, and with Fabric on the
+   `UsdGeom.Points` `points` attribute keeps its authored value while the simulation
+   runs somewhere else. (Upstream's `ParticleSamplerDemo` constructs with
+   `fabric_compatible=False` -- the same fact stated as a constructor argument.)
+3. And it sets **`/physics/suppressReadback = True`** -- literally "do not write
+   results back to USD". Turning Fabric off is **not enough on its own**; measured,
+   that left the particles just as still.
+
+So enabling the only device the feature runs on is precisely what stops it being
+measurable. `verify_particles_are_live()` exists for this: it compares the read-back
+against the seeded grid and raises if nothing moved. Without it the symptom is 242
+particles that "settled correctly" -- of course they had, they were sitting exactly
+where they were authored.
+
+#### The unit trap is real, and upstream's own helper proves it
+
+Every particle demo is authored in **centimetres and Y-up**; this stage is metres and
+Z-up. That is not a caveat, it is arithmetic: `AddPBDMaterialWater` reads the stage's
+`metersPerUnit` and scales surface tension by `mpu**3` and viscosity by its inverse, so
+water's viscosity is **1.7 in centimetres and 0.0000017 in metres** -- six orders of
+magnitude, on a number nothing would flag. `SpillConfig` rejects a particle contact
+offset on **both** sides (`MIN_/MAX_PARTICLE_CONTACT_OFFSET_M`): too small is the
+discarded-collider trap this file already records against the cable, too large is a
+centimetre value pasted into a metre stage.
+
+#### The sponge's height is set by two measurements meeting
+
+Everything about it comes from `parol6_gripper`, the way `GraspCubeConfig` and
+`cable.ConnectorConfig` are sized by the tool rather than by the object:
+
+* **width 0.036 m** -- `MEASURED_TIP_GAP_M` is 0.0474 and 0.040 is already recorded as
+  "did not go in";
+* **height 0.075 m**, and this one needed both constraints. `MEASURED_JAW_PAD_SPAN_M`
+  is 0.0509: a sponge shorter than that sits entirely inside the jaws with its
+  underside flush with the fingertips, so **the fingers, not the sponge, take the press
+  load**. And `TOPDOWN_FLOOR_M` is **0.020 and bounds the TCP**, so the protrusion
+  `height - 0.0509` must clear it or the floor clamps the descent and the sponge stops
+  in mid-air. 0.075 gives **24.1 mm** of protrusion, 4.1 mm clear of the floor.
+
+That protrusion is one number doing two jobs: it is the TCP height for *grasping* (the
+pads take the top 50.9 mm with the sponge standing on the counter) and for *wiping*
+(underside on the counter). Note `TOPDOWN_FLOOR_M` was a **flange** floor of 0.080 when
+this file was first written and is a **TCP** floor of 0.020 now; the pair is not
+comparable and `parol6_teleop_math` records why.
+
+#### Size the mess to the tool, and aim the tool at the hole
+
+Two placement facts, both of which cost most of a spill before they were understood:
+
+* **the sponge's whole 90 mm band has to fit inside the basin's x-span**, which ends at
+  +0.2289. Material migrates along the pushing face and leaves at its *ends*; with the
+  band at +0.145..+0.235 one end overhung the hole by **6 mm** and the leftovers ran out
+  to x = +0.278, on the solid strip beyond the basin. Liquid went 31% -> 48% on moving
+  the stroke 15 mm.
+* **a spill wider than the sponge cannot be cleared**, and a puddle does not stay the
+  size it was seeded -- it collapses out of its layers and spreads. At 0.10 x 0.10 the
+  first stroke took 25.6% and the second and third took **nothing**, which is the
+  giveaway that what was left had escaped sideways rather than been left behind.
+
+Measured, at otherwise identical settings:
+
+| spill | liquid in the sink |
+|---|---|
+| 0.06 m footprint (shipped) | 55% |
+| 0.04 m footprint | **73%** |
+| 0.06 m, cohesion 0.10 instead of water's 0.01 | 42% |
+| 0.06 m, sweep 0.05 m/s instead of 0.10 | 31% |
+
+So narrowing the spill helps a lot; making the water stickier and pushing it slower
+both make it **worse**. The residual is honest and is the model's own limit: **a rigid
+flat-faced sponge squeezes roughly half a water film out sideways**, because that is
+what a rigid block does. A real sponge absorbs, and nothing here absorbs -- see
+`cable.py` for why this project does not reach for PhysX deformables.
+
+#### "In the sink" is not "resting in the basin", and both readings were wrong once
+
+The scoring bucket was got wrong in each direction, which is worth recording because
+the two fixes pull against each other:
+
+* the opening's footprint is the **rim**, and the basin is wider below it, so a crumb
+  resting on the basin floor can settle *outside* `SINK_OPENING_X/Y`. Scoring on the
+  bare footprint marked 4 or 5 of 12 crumbs a run as lost while they sat in the sink,
+  and made the whole dirt figure look far noisier than it was. Hence `basin_margin_m`;
+* scoring instead on **height** between the counter top and the basin floor fails the
+  other way: measured, **45 of 144 water particles pour into the basin and keep going**,
+  through its collider to the room floor. A 4.8 mm fluid particle leaks through
+  geometry that holds a 10 mm crumb. `below_basin()` reports that and nothing scores
+  it -- the liquid did leave the counter, through the sink, which is the task.
+
+`is_over_the_sink()` is still exactly right for the job it was written for, deciding
+where material may be **seeded**, and the configs still use it there.
+
+#### Small things that were not what they looked like
+
+* **Crumbs "drifting" 12 mm before anything wiped** is not the discarded-collider trap
+  the first `verify_dirt_settled` reported. They are seeded *under the puddle*, and a
+  16 g spill collapsing onto them nudges them a centimetre. That is the spill behaving
+  like a spill; asserting it away would mean asserting the liquid does nothing. The Z
+  half of that check stays tight, the lateral half is deliberately loose.
+* **Crumbs must be seeded non-overlapping.** A plain uniform scatter interpenetrates,
+  PhysX shoves them apart on the first step, and they slide before anything touches
+  them -- an illegal authored state reading as a physics fault. `DirtConfig` rejection-
+  samples at a diagonal separation.
+* **`--spill` is refused under `--scripted-test` and `--axis-check`**, for a stronger
+  reason than `--cube`'s: GPU PBD is not reproducible run to run. Both of those runs
+  were re-measured with this change in and come back **identical to the baseline** on
+  every phase line.
+
+Note this does not reopen "is it a kitchen arm?" above. The answer is still no: the
+spill is 60 mm across and sits inside the 0.30 m band the arm covers in front of
+itself, which is exactly the constraint that section describes.
 
 ## Known unfinished
 

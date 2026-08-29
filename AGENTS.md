@@ -408,6 +408,56 @@ from the *commanded* carriage, never the measured one: measured closes a loop th
 the redundant solver and walked the radius 21.5 mm over a net-zero 30-swing schedule.
 See CLAUDE.md.
 
+### Wiping a spill into the sink
+
+The arm grabs a sponge and pushes spilled water and loose crumbs into the sink. The
+sink is a measured **hole** in the counter (`kitchen_scene.SINK_BASIN_Z` = 0.7029
+against a countertop at 0.92710), so "clean" is `z < COUNTER_TOP_Z and over the
+opening` — physics, with no cleaning model to tune.
+
+**Prove the sponge before involving the arm.** This check builds the kitchen, the
+spill and a *kinematic* sponge on a scripted stroke, with no URDF build, no
+articulation and no IK. It asserts and exits non-zero.
+
+```bash
+cd /workspace/x
+/isaac-sim/python.sh scripts/kitchen_spill_check.py --headless --no-render
+/isaac-sim/python.sh scripts/kitchen_spill_check.py --headless --no-render --dry-run
+```
+
+Last measured, 4 strokes: **55% of the liquid and 75% of the crumbs into the sink**,
+with the puddle read back live off USD, resting on the counter and not through it, and
+the crumbs and sponge read back off PhysX. `--dry-run` displaces the same stroke
+sideways to miss the spill and asserts **0%** reaches the sink — without that control,
+a puddle that slid off on its own would read as a successful wipe.
+
+Then drive it:
+
+```bash
+/isaac-sim/python.sh scripts/parol6_teleop.py --spill --debug-input
+```
+
+`--debug-input` adds a per-second `SPILL` line: the two scores, whether the sponge is
+down on the counter, and how wide the leftovers have spread — which separates "not
+pressing hard enough" from "the mess is wider than the tool" from "never picked the
+sponge up".
+
+**Four things to know before touching any of it:**
+
+1. **PBD is GPU-only, and three separate settings each freeze it silently.**
+   `World()` forces the physics device to CPU; fixing that turns Fabric on *and* sets
+   `/physics/suppressReadback`, and either one leaves the puddle simulating perfectly
+   while reading back frozen at its seed. `verify_particles_are_live()` is the guard.
+2. **Every upstream particle demo is centimetres and Y-up**; this stage is metres and
+   Z-up. `SpillConfig` rejects a contact offset on both sides for exactly that reason.
+3. **The sponge is sized by the gripper, and its height by two constraints at once** —
+   it must be taller than the jaws' 50.9 mm pad span (or the fingers take the press
+   load instead of the sponge) *and* protrude past the 20 mm top-down TCP floor (or the
+   floor clamps the descent). Do not shorten it.
+4. **`--spill` is refused under `--scripted-test` and `--axis-check`**, because GPU PBD
+   is not reproducible run to run and both of those assert on measured numbers. Both
+   were re-run with this change in and are identical to the baseline.
+
 ## Canonical validation
 
 ```bash

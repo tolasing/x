@@ -321,6 +321,55 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--spill",
+        action="store_true",
+        help=(
+            "spawn a sponge, a puddle of PBD water and some loose crumbs on the counter, "
+            "for the arm to grab the sponge and push the mess into the sink. Implies "
+            "--no-cube (they share the annulus). Refused under --scripted-test and "
+            "--axis-check: PBD runs on the GPU and is not reproducible run to run, while "
+            "both of those assert on measured numbers. Prove the sponge first with "
+            "kitchen_spill_check.py, which needs no arm at all"
+        ),
+    )
+    parser.add_argument(
+        "--spill-radius",
+        type=float,
+        default=None,
+        metavar="M",
+        help="where the puddle sits, as a radius from the mount (default: 0.233)",
+    )
+    parser.add_argument(
+        "--spill-azimuth",
+        type=float,
+        default=None,
+        metavar="DEG",
+        help="azimuth of the puddle about the mount (default: -31, over the basin)",
+    )
+    parser.add_argument(
+        "--spill-span",
+        type=float,
+        default=None,
+        metavar="M",
+        help=(
+            "edge of the square puddle (default 0.06). The sponge is 0.090 m across and "
+            "a spill wider than the tool cannot be cleared; measured, 0.04 wipes "
+            "considerably better than 0.06"
+        ),
+    )
+    parser.add_argument(
+        "--particles",
+        type=int,
+        default=None,
+        metavar="N",
+        help="approximate particle budget for the puddle. PBD is GPU-only on an 8 GB card",
+    )
+    parser.add_argument(
+        "--no-dirt",
+        action="store_true",
+        help="liquid only, no crumbs",
+    )
+    parser.add_argument(
         "--axis-check",
         action="store_true",
         help=(
@@ -406,7 +455,25 @@ from parol6_teleop_math import (  # noqa: E402
     tool_from_tcp,
     tool_yaw_heading,
 )
+from kitchen_scene import SINK_OPENING_X, SINK_OPENING_Y  # noqa: E402
+from kitchen_spill import (  # noqa: E402
+    DIRT_ROOT,
+    DirtConfig,
+    SpillConfig,
+    build_dirt,
+    build_spill,
+    read_particle_positions,
+    sink_score,
+    verify_dirt_settled,
+    verify_particles_are_live,
+    verify_spill_settled,
+)
+from parol6_sponge import SpongeConfig, build_sponge, verify_sponge  # noqa: E402
 from bench_reach import SINGULARITY_FLOOR  # noqa: E402
+
+# Isaac sets this to True whenever the physics device is CUDA, which is exactly when a
+# PBD puddle can run at all. Cleared in main() under --spill; see the comment there.
+_SUPPRESS_READBACK = "/physics/suppressReadback"
 
 # The DOFs the controller solves and drives as one chain: the rail plus the six
 # arm joints. Not the whole articulation -- with the SSG-48 fitted the jaws are
@@ -501,6 +568,25 @@ def _validate_args(mount: Parol6MountConfig) -> None:
     # arm can collide with is exactly the kind of thing that would move them without
     # ever being suspected. Asked for explicitly, it is refused rather than ignored.
     scripted = ARGS.scripted_test or ARGS.axis_check
+    if ARGS.spill and scripted:
+        raise SystemExit(
+            "--spill cannot be combined with --scripted-test or --axis-check. Both assert "
+            "on measured numbers taken in an empty work zone, and a PBD spill is worse for "
+            "that than the cube: it runs on the GPU and is not reproducible run to run. "
+            "Use kitchen_spill_check.py to check the wiping itself -- it needs no arm"
+        )
+    if ARGS.spill:
+        # They share the annulus, and the arm should be reaching for the sponge rather
+        # than picking its way around a 1 kg payload proxy. Explicit --cube still wins.
+        if ARGS.cube is None:
+            ARGS.cube = False
+        # Constructed here so a bad placement is a clean CLI error, minutes before the
+        # URDF build and the import rather than after them.
+        spill = _spill_config()
+        spill.validate_placement(mount)
+        _sponge_config().validate_placement(mount)
+        if not ARGS.no_dirt:
+            DirtConfig().validate_placement(spill.world_center(mount), mount.surface_z, mount)
     if ARGS.cube and scripted:
         raise SystemExit(
             "--cube cannot be combined with --scripted-test or --axis-check: both assert "
@@ -531,6 +617,36 @@ def _cube_config() -> GraspCubeConfig:
         )
     except ValueError as error:
         raise SystemExit(f"--cube: {error}") from error
+
+
+def _spill_config() -> SpillConfig:
+    """The puddle the flags describe, with its validation surfaced as SystemExit."""
+    try:
+        defaults = SpillConfig()
+        overrides = {}
+        if ARGS.spill_radius is not None:
+            overrides["radius"] = ARGS.spill_radius
+        if ARGS.spill_azimuth is not None:
+            overrides["azimuth_deg"] = ARGS.spill_azimuth
+        if ARGS.spill_span is not None:
+            overrides["span_x"] = ARGS.spill_span
+            overrides["span_y"] = ARGS.spill_span
+        if ARGS.particles is not None:
+            # Coarsen rather than shrink: the footprint is what the sponge is sized
+            # against, so a smaller budget buys bigger particles, not a smaller spill.
+            scale = (defaults.particle_count / max(1, ARGS.particles)) ** 0.5
+            overrides["particle_contact_offset"] = defaults.particle_contact_offset * scale
+        return SpillConfig(**overrides)
+    except ValueError as error:
+        raise SystemExit(f"--spill: {error}") from error
+
+
+def _sponge_config() -> SpongeConfig:
+    """The sponge, with its gripper-derived validation surfaced as SystemExit."""
+    try:
+        return SpongeConfig()
+    except ValueError as error:
+        raise SystemExit(f"--spill: {error}") from error
 
 
 def _home_targets(mount: Parol6MountConfig) -> tuple[float, float, float]:
@@ -750,7 +866,65 @@ class _LoadWatch:
         )
 
 
-def _run_gamepad_session(world, controller, mount, *, render: bool, payload=None) -> None:
+class _SpillWatch:
+    """Per-second readout of the wipe: how much has gone in, and where the rest is.
+
+    The sibling of ``_LoadWatch`` and written for the same kind of confusion. With a
+    spill on the counter there are three quite different reasons the numbers can sit
+    still, and they look identical from the outside: the sponge is not being pressed
+    down far enough to touch the film, the sponge is being pressed but the material is
+    escaping around its ends, or the arm never picked the sponge up at all.
+
+    So it reports the score, the sponge's underside height relative to the counter --
+    which is the press the operator actually controls -- and how far the leftovers
+    have spread. ``kitchen_spill_check.py`` measured the escape route: a rigid flat
+    face squeezes roughly half a water film out sideways, and the leftovers run well
+    past the sponge's own 90 mm band.
+    """
+
+    def __init__(self, stage, mount, sponge_info, sponge_prim, dirt_prim) -> None:
+        self.stage = stage
+        self.mount = mount
+        self.sponge_info = sponge_info
+        self.sponge_prim = sponge_prim
+        self.dirt_prim = dirt_prim
+
+    def _dirt(self):
+        if self.dirt_prim is None:
+            return []
+        return [tuple(float(v) for v in q) for q in _as_numpy(self.dirt_prim.get_world_poses()[0])]
+
+    def line(self) -> str:
+        liquid = read_particle_positions(self.stage)
+        dirt = self._dirt()
+        liquid_score = sink_score(liquid, surface_z=self.mount.surface_z)
+        dirt_score = sink_score(dirt, surface_z=self.mount.surface_z)
+
+        centre = _as_numpy(self.sponge_prim.get_world_poses()[0])[0]
+        # The underside, which is what has to reach the counter -- not the centre the
+        # pose reports. Negative means pressed into the worktop.
+        underside = float(centre[2]) - 0.5 * self.sponge_info.config.height - self.mount.surface_z
+        # Says where the sponge IS, not who put it there. "pressed" read as though the
+        # operator were pressing it, and it is equally true of a sponge sitting
+        # untouched on the counter -- which is what it says at startup, every time.
+        held = f"down{underside * 1000:+.0f}mm" if underside <= 0.002 else f"up{underside * 1000:+.0f}mm"
+
+        spread = "-"
+        on_counter = [p for p in liquid if float(p[2]) >= self.mount.surface_z - 0.02]
+        if on_counter:
+            xs = [float(p[0]) for p in on_counter]
+            spread = f"{(max(xs) - min(xs)) * 1000:.0f}mm wide"
+        return (
+            f"[parol6_teleop] SPILL liquid={liquid_score.fraction_in_sink * 100:.0f}% "
+            f"dirt={dirt_score.fraction_in_sink * 100:.0f}% sponge={held} "
+            f"leftover={spread} (the sponge is "
+            f"{self.sponge_info.config.length * 1000:.0f}mm across)"
+        )
+
+
+def _run_gamepad_session(
+    world, controller, mount, *, render: bool, payload=None, spill_watch=None
+) -> None:
     """Live teleop loop. Play/Stop recovery is kept deliberately in sync with
     ``rebot_vr_teleop._run_isaaclab_gamepad_session``; change both or neither."""
     last_time = time.monotonic()
@@ -794,6 +968,8 @@ def _run_gamepad_session(world, controller, mount, *, render: bool, payload=None
             last_debug = now
             print(_debug_line(controller, mount), flush=True)
             print(load_watch.line(), flush=True)
+            if spill_watch is not None:
+                print(spill_watch.line(), flush=True)
 
 
 def _scripted_schedule(controller) -> list[tuple[str, int, np.ndarray]]:
@@ -1437,11 +1613,12 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
 
 
 def main() -> int:
+    import carb
     from isaacsim.core.api import World
     from isaacsim.core.experimental.prims import Articulation, RigidPrim
     from isaacsim.core.simulation_manager import SimulationManager
     import omni.usd
-    from pxr import Gf, Sdf, UsdGeom, UsdLux, UsdPhysics
+    from pxr import Gf, PhysxSchema, Sdf, UsdGeom, UsdLux, UsdPhysics
 
     from arm_ik import PinocchioArmIK
     from kitchen_scene import build_kitchen
@@ -1486,6 +1663,16 @@ def main() -> int:
     physics_scene.CreateGravityDirectionAttr().Set(Gf.Vec3f(0.0, 0.0, -1.0))
     physics_scene.CreateGravityMagnitudeAttr().Set(9.81)
 
+    physx_scene = None
+    if ARGS.spill:
+        # PBD runs on the GPU or not at all. Authored here and read back after
+        # World(), which overwrites it from its own physics device -- see below.
+        # Only under --spill: every recorded number on this path was taken on the
+        # default device and none of them should move because a flag exists.
+        physx_scene = PhysxSchema.PhysxSceneAPI.Apply(physics_scene.GetPrim())
+        physx_scene.CreateEnableGPUDynamicsAttr().Set(True)
+        physx_scene.CreateBroadphaseTypeAttr().Set("GPU")
+
     dome = UsdLux.DomeLight.Define(stage, Sdf.Path("/World/DomeLight"))
     dome.CreateIntensityAttr().Set(450.0)
     dome.CreateColorAttr().Set(Gf.Vec3f(0.94, 0.96, 1.0))
@@ -1496,6 +1683,21 @@ def main() -> int:
     # The rail the arm stands on. Static hardware only -- the slide is not a DOF.
     build_parol6_rail(stage)
     cube_info = build_grasp_cube(stage, mount, _cube_config()) if ARGS.cube else None
+    spill_config = sponge_info = spill_info = dirt_info = None
+    if ARGS.spill:
+        spill_config = _spill_config()
+        spill_info = build_spill(stage, mount, spill_config)
+        if not ARGS.no_dirt:
+            dirt_info = build_dirt(
+                stage,
+                spill_config.world_center(mount),
+                mount.surface_z,
+                DirtConfig(),
+                mount=mount,
+            )
+        # Dynamic here, unlike kitchen_spill_check's kinematic one: the whole point on
+        # this path is that the arm has to hold it.
+        sponge_info = build_sponge(stage, mount, _sponge_config())
     for _ in range(8):
         simulation_app.update()
     cell = build_parol6_cell(stage, usd_path, mount)
@@ -1507,7 +1709,21 @@ def main() -> int:
     # while the mount adds no rotation, so it is asserted rather than assumed.
     verify_mount_frame(stage, mount)
 
-    world = World()
+    # **device="cuda" under --spill, and the two settings that come with it.** PBD
+    # particles are GPU-only, and Isaac's World writes the physics device's own
+    # broadphase and GPU-dynamics flags over whatever the stage authored -- so the
+    # device is what has to be right, not the authoring. Enabling it then turns Fabric
+    # on and sets /physics/suppressReadback, and BOTH stop particle positions reaching
+    # USD, which is the only way this reads them. Measured on kitchen_spill_check:
+    # with either one left alone the puddle simulates perfectly and reads back frozen
+    # at its seed, with nothing reporting anything.
+    #
+    # Left entirely alone without --spill, so the default path and every number
+    # recorded on it are untouched.
+    world = World(device="cuda") if ARGS.spill else World()
+    if ARGS.spill:
+        SimulationManager.enable_fabric(False)
+        carb.settings.get_settings().set_bool(_SUPPRESS_READBACK, False)
     robot = Articulation(cell.articulation_path)
     tool = RigidPrim(cell.tool_link_path, reset_xform_op_properties=False)
     render = not ARGS.no_render
@@ -1693,6 +1909,79 @@ def main() -> int:
             flush=True,
         )
 
+    spill_watch = None
+    if ARGS.spill:
+        sponge_prim = RigidPrim(sponge_info.prim_path, reset_xform_op_properties=False)
+        dirt_prim = (
+            RigidPrim(f"{DIRT_ROOT}/Crumb.*", reset_xform_op_properties=False)
+            if dirt_info is not None
+            else None
+        )
+        # Settle before reading anything: the puddle is seeded as a grid and has to
+        # collapse onto the worktop first, and it lands on the crumbs on its way.
+        for _ in range(240):
+            world.step(render=render)
+
+        gpu_on = bool(physx_scene.GetEnableGPUDynamicsAttr().Get())
+        readback = not bool(carb.settings.get_settings().get(_SUPPRESS_READBACK))
+        print(
+            f"[parol6_teleop] spill: GPU dynamics {'on' if gpu_on else 'OFF'}, fabric "
+            f"{'on' if SimulationManager.is_fabric_enabled() else 'off'}, USD readback "
+            f"{'on' if readback else 'OFF'}",
+            flush=True,
+        )
+        # All three read back off the live scene rather than trusted. Each one alone is
+        # enough to leave the puddle simulating somewhere this cannot see it, and none
+        # of them reports itself -- see verify_particles_are_live.
+        liquid = read_particle_positions(stage)
+        seeded = spill_config.particle_positions(mount, mount.surface_z)
+        print(verify_particles_are_live(seeded, liquid), flush=True)
+        print(verify_spill_settled(liquid, surface_z=mount.surface_z), flush=True)
+        if dirt_info is not None:
+            crumbs = [
+                tuple(float(v) for v in q)
+                for q in _as_numpy(dirt_prim.get_world_poses()[0])
+            ]
+            print(verify_dirt_settled(dirt_info, crumbs), flush=True)
+        sponge_mass = float(np.atleast_2d(_as_numpy(sponge_prim.get_masses()))[0][0])
+        print(
+            verify_sponge(
+                sponge_info,
+                sponge_mass,
+                _as_numpy(sponge_prim.get_world_poses()[0])[0],
+                # The puddle collapses onto it too, and it is a free body here rather
+                # than the check's kinematic one, so it may shift a few millimetres.
+                tolerance_m=0.015,
+            ),
+            flush=True,
+        )
+        spill_watch = _SpillWatch(stage, mount, sponge_info, sponge_prim, dirt_prim)
+
+        # The arithmetic for actually doing the job, spelled out, because three of its
+        # numbers are measured in other files and one of them is easy to get backwards.
+        sponge_config = sponge_info.config
+        puddle_x, puddle_y = spill_config.world_center(mount)
+        print(
+            f"[parol6_teleop] to wipe: grab the sponge at radius "
+            f"{sponge_config.radius:.3f} m, azimuth {sponge_config.azimuth_deg:+.1f} deg "
+            f"(world {sponge_info.position[0]:+.3f}, {sponge_info.position[1]:+.3f}) with "
+            f"the commanded point {sponge_config.grasp_tcp_height * 1000:.0f} mm above the "
+            f"counter, then the X button. It hangs "
+            f"{sponge_config.protrusion * 1000:.1f} mm below the fingertips, so the SAME "
+            f"height presses it flat -- {sponge_config.floor_clearance * 1000:.1f} mm clear "
+            f"of the {TOPDOWN_FLOOR_M * 1000:.0f} mm tool floor",
+            flush=True,
+        )
+        print(
+            f"[parol6_teleop] then carry it to the spill at ({puddle_x:+.3f}, "
+            f"{puddle_y:+.3f}) and push in -Y: the sink's near lip is at y="
+            f"{SINK_OPENING_Y[1]:+.4f}, about "
+            f"{(puddle_y - SINK_OPENING_Y[1]) * 1000:.0f} mm away. Keep the sponge inside "
+            f"x {SINK_OPENING_X[0]:+.3f}..{SINK_OPENING_X[1]:+.3f} or what leaves its ends "
+            f"lands on solid worktop instead of in the basin",
+            flush=True,
+        )
+
     # Where the Arctos reads its jaw endpoints back off the live articulation --
     # a never-before-driven prismatic pair being exactly the shape of the six cases
     # this project has found of authored physics never reaching PhysX -- there is
@@ -1734,13 +2023,24 @@ def main() -> int:
 
             # The eye stays out in the room; the target follows the yaw onto the
             # work area, which is now on the counter side of the arm.
-            look_x, look_y = mount.to_world(0.2, 0.0)
+            look_x, look_y = (
+                spill_config.world_center(mount)
+                if ARGS.spill
+                else mount.to_world(0.2, 0.0)
+            )
             set_camera_view(
                 eye=[mount.mount_x + 1.1, -0.9, mount.surface_z + 0.75],
                 target=[look_x, look_y, mount.surface_z + 0.1],
                 camera_prim_path="/OmniverseKit_Persp",
             )
-        _run_gamepad_session(world, controller, mount, render=render, payload=cube_prim)
+        _run_gamepad_session(
+            world,
+            controller,
+            mount,
+            render=render,
+            payload=cube_prim,
+            spill_watch=spill_watch,
+        )
     finally:
         controller.close()
     return 0
