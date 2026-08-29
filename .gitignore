@@ -59,3 +59,9 @@ Thumbs.db
 assets/kitchen/*
 !assets/kitchen/SOURCE.md
 !assets/kitchen/counter_with_sink.usda
+
+# Recorded demonstrations and training runs. Large binary artifacts, regenerated
+# from teleoperation (--record) or from --demo-replay; never committed, the same
+# rule the derived URDFs and fetched vendor bundles follow.
+datasets/
+runs/

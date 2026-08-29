@@ -364,6 +364,47 @@ Two more things differ from the stick paths:
   it) at `ik_err` 1.1e-01; after, 0.254 m of 0.235 (1.08) at 1.0e-04. The stick path has
   no equivalent because it *integrates* its target, so a slide simply stays in it.
 
+### Demonstrations and learning: BC now, RL next, VLA elsewhere
+
+```bash
+# record while you drive, from either input path
+/isaac-sim/python.sh scripts/parol6_teleop.py --vr --cloudxr --spill --record datasets/clean.hdf5
+
+# synthetic demos, no pad and no headset -- bootstraps the dataset and checks the pipeline
+/isaac-sim/python.sh scripts/parol6_teleop.py --spill --spill-patches 1 --demo-replay 5 \
+    --record datasets/synthetic.hdf5 --headless --no-render
+
+# train
+/isaac-sim/python.sh scripts/parol6_train_bc.py --dataset datasets/synthetic.hdf5 --validate
+/isaac-sim/python.sh scripts/parol6_train_bc.py --dataset datasets/synthetic.hdf5 --epochs 50
+```
+
+**The action is the articulation's own 9-DOF target vector** — `rail_joint`, six arm
+joints, two jaws — which CLAUDE.md already fixed as the action space when the rail
+became a driven DOF. So a gamepad demo and a VR demo land in the same file and a
+policy drives the same drives the operator did.
+
+**`obs/` and `privileged/` are split at recording time and cannot be unsplit.** `obs/`
+is proprioception plus tool pose — nothing a real PAROL6 could not read off its own
+encoders. The spill scores go to `privileged/`, because a policy that learned to read
+them would be conditioning on a channel no real robot has.
+
+**Why BC first — the ordering is forced, not preferred:**
+
+| | verdict |
+|---|---|
+| **VLA** | **Ruled out locally.** CLAUDE.md's measured 8 GB limit "rules out finetuning a 3B-parameter VLA locally — LoRA and 4-bit included". It also pays least on a single fixed task. |
+| **RL** | **Attractive, and blocked.** The reward already exists and is not a guess: `sink_score` is physics. But it needs thousands of parallel envs and the spill is **PBD fluid, GPU-only** — those do not fit in 8 GB. `rsl_rl`/`skrl`/`sb3` are all absent too. |
+| **BC** | **Runs today.** robomimic 0.4.0 and torch 2.10 are installed, and it consumes exactly what teleoperation already produces. |
+
+Measured end to end on the synthetic set: 2 demos / 3030 steps → robomimic loads it
+with no conversion step → BC trains on `cuda:0`, `action_loss` 0.304 → 0.041 over 20
+epochs.
+
+**The route to RL is already open and costs nothing to keep:** `--no-fluid` makes the
+task crumbs-only, which is rigid bodies alone — parallelisable in a way the fluid is
+not, with the *identical* `sink_score` reward.
+
 ### Joint efforts ship at the motors' stall torque
 
 `ASSUMED_USABLE_TORQUE_FRACTION` is **1.0**, so the effort table is each joint's own

@@ -443,6 +443,50 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--record",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=(
+            "record the session as demonstrations into a robomimic HDF5 file. The "
+            "action is the ARTICULATION'S OWN 9-DOF target vector (rail, six arm "
+            "joints, two jaws), which is what CLAUDE.md already fixed as the action "
+            "space -- so a gamepad demo and a VR demo land in the same file and a "
+            "policy trained on them drives the same drives the operator did"
+        ),
+    )
+    parser.add_argument(
+        "--demo-replay",
+        type=int,
+        default=0,
+        metavar="N",
+        help=(
+            "drive the arm from a scripted stick schedule and record N episodes of it, "
+            "with no pad and no headset. **Synthetic demonstrations, and labelled as "
+            "such in the file** -- they bootstrap the dataset and let the training "
+            "pipeline be checked end to end, but a policy cloned from them learns the "
+            "schedule, not the task. Real demonstrations come from --vr or a gamepad"
+        ),
+    )
+    parser.add_argument(
+        "--record-steps",
+        type=int,
+        default=0,
+        metavar="N",
+        help=(
+            "stop the session after N physics steps instead of running until the "
+            "window closes. What makes a recorded run possible headless, and so what "
+            "makes the recording pipeline checkable without a person at a pad"
+        ),
+    )
+    parser.add_argument(
+        "--record-min-steps",
+        type=int,
+        default=20,
+        metavar="N",
+        help="drop episodes shorter than this rather than writing them",
+    )
+    parser.add_argument(
         "--axis-check",
         action="store_true",
         help=(
@@ -567,6 +611,7 @@ from kitchen_spill import (  # noqa: E402
 )
 from parol6_sponge import SpongeConfig, build_sponge, verify_sponge  # noqa: E402
 from parol6_rail import DEFAULT_TRAVEL as RAIL_TRAVEL_M  # noqa: E402
+from parol6_record import DemoRecorder, action_vector, observation  # noqa: E402
 from parol6_vr import (  # noqa: E402
     Parol6VRGamepad,
     Parol6VRSnapshot,
@@ -1097,8 +1142,107 @@ class _SpillWatch:
         )
 
 
+def _run_demo_replay(world, controller, recorder, tap, *, render: bool) -> None:
+    """Record N synthetic episodes driven by a scripted stick schedule.
+
+    Steps at the fixed physics dt, for the reason ``--scripted-test`` does: headless
+    with no rendering the loop runs far faster than real time, so the live loop's
+    wall-clock dt clamp would hand each tick ~2 ms instead of a frame's 16.7 and the
+    motion per episode would vary with machine load. Recording that would put the
+    variation into the dataset.
+    """
+    schedule = _scripted_schedule(controller)
+    physics_dt = float(world.get_physics_dt())
+    for episode in range(int(ARGS.demo_replay)):
+        if episode:
+            recorder.start()
+            tap.last_score = 0.0
+        for label, ticks, vector in schedule:
+            controller.gamepad = ScriptedGamepadStub([(label, ticks + 2, vector)])
+            for _ in range(ticks):
+                controller.step(physics_dt)
+                tap.sample()
+                world.step(render=render)
+        cleared = tap.last_score
+        recorder.end(success=cleared > 0.25, reason=f"synthetic, cleared {cleared * 100:.0f}%")
+        print(
+            f"[parol6_teleop] synthetic episode {episode + 1}/{ARGS.demo_replay} done",
+            flush=True,
+        )
+
+
+class _DemoTap:
+    """Samples one recorded transition per physics tick.
+
+    Sits beside the controller rather than inside it, so recording cannot perturb
+    the control law -- the same separation that keeps ``--scripted-test``'s numbers
+    reproducible. Everything it reads is already being read for other reasons.
+    """
+
+    def __init__(self, recorder, robot, tool, mount, dof_names, controller, spill_watch=None):
+        self.recorder = recorder
+        self.robot = robot
+        self.tool = tool
+        self.mount = mount
+        self.dof_names = list(dof_names)
+        self.controller = controller
+        self.spill_watch = spill_watch
+        self.last_score = 0.0
+
+    def _scores(self) -> tuple[float, float]:
+        if self.spill_watch is None:
+            return 0.0, 0.0
+        liquid = read_particle_positions(self.spill_watch.stage)
+        dirt = self.spill_watch._dirt()
+        return (
+            sink_score(liquid, surface_z=self.mount.surface_z).fraction_in_sink,
+            sink_score(dirt, surface_z=self.mount.surface_z).fraction_in_sink,
+        )
+
+    def sample(self) -> None:
+        positions = np.atleast_2d(_as_numpy(self.robot.get_dof_positions()))[0]
+        velocities = np.atleast_2d(_as_numpy(self.robot.get_dof_velocities()))[0]
+        tool_position = _as_numpy(self.tool.get_world_poses()[0])[0]
+        tool_quat = _as_numpy(self.tool.get_world_poses()[1])[0]
+        rail = float(self.controller.last_rail_position)
+
+        # The action: what the controller COMMANDED this tick, by name. Not the
+        # measured position -- a policy has to learn the target the drives were
+        # given, which is what teleoperation actually produced, and the two differ
+        # by the tracking error the drives are there to close.
+        targets = {}
+        for name, value in zip(CHAIN_JOINT_NAMES, self.controller._chain_q()):
+            targets[name] = float(value)
+        if self.controller.jaw_dof_names and self.controller.last_sent_jaw is not None:
+            for name in self.controller.jaw_dof_names:
+                targets[name] = float(self.controller.last_sent_jaw)
+        action = action_vector(self.dof_names, targets)
+
+        liquid_score, dirt_score = self._scores()
+        # Reward is the INCREMENT in what has been cleared, so it sums to the final
+        # score over an episode and is dense enough for RL to use directly. It is the
+        # same sink_score the check asserts on -- physics, not a shaped guess.
+        score = 0.5 * (liquid_score + dirt_score)
+        reward = score - self.last_score
+        self.last_score = score
+
+        self.recorder.record(
+            observation(
+                self.dof_names, positions, velocities, tool_position, tool_quat, rail
+            ),
+            {
+                "liquid_in_sink": np.asarray([liquid_score], dtype=np.float32),
+                "dirt_in_sink": np.asarray([dirt_score], dtype=np.float32),
+                "measured_joint_pos": positions.astype(np.float32),
+            },
+            action,
+            reward=reward,
+            done=False,
+        )
+
+
 def _run_gamepad_session(
-    world, controller, mount, *, render: bool, payload=None, spill_watch=None
+    world, controller, mount, *, render: bool, payload=None, spill_watch=None, tap=None
 ) -> None:
     """Live teleop loop. Play/Stop recovery is kept deliberately in sync with
     ``rebot_vr_teleop._run_isaaclab_gamepad_session``; change both or neither."""
@@ -1134,7 +1278,16 @@ def _run_gamepad_session(
         dt = min(float(world.get_physics_dt()), max(0.0, now - last_time))
         last_time = now
         controller.step(dt)
+        if tap is not None:
+            tap.sample()
         physics_step += 1
+        if ARGS.record_steps and physics_step >= ARGS.record_steps:
+            print(
+                f"[parol6_teleop] --record-steps {ARGS.record_steps} reached; ending "
+                "the session",
+                flush=True,
+            )
+            return
         should_render = render and physics_step % ARGS.render_every == 0
         world.step(render=should_render)
         if not should_render:
@@ -2514,14 +2667,59 @@ def main() -> int:
                 target=[look_x, look_y, mount.surface_z + 0.1],
                 camera_prim_path="/OmniverseKit_Persp",
             )
-        _run_gamepad_session(
-            world,
-            controller,
-            mount,
-            render=render,
-            payload=cube_prim,
-            spill_watch=spill_watch,
-        )
+        if ARGS.demo_replay and ARGS.record is None:
+            raise SystemExit("--demo-replay needs --record PATH to write to")
+        recorder = tap = None
+        if ARGS.record is not None:
+            recorder = DemoRecorder(
+                ARGS.record,
+                env_meta={
+                    "env_name": "Parol6Clean-v0",
+                    "type": 1,
+                    "dof_names": dof_names,
+                    "chain_joints": list(CHAIN_JOINT_NAMES),
+                    "jaw_joints": list(JAW_JOINT_NAMES),
+                    "input": (
+                        "scripted" if ARGS.demo_replay else ("vr" if ARGS.vr else "gamepad")
+                    ),
+                    "synthetic": bool(ARGS.demo_replay),
+                    "spill_patches": len(spill_configs),
+                    "mount": list(mount.mount_position),
+                    "surface_z": float(mount.surface_z),
+                },
+                min_steps=ARGS.record_min_steps,
+            )
+            tap = _DemoTap(
+                recorder, robot, tool, mount, dof_names, controller, spill_watch
+            )
+            recorder.start()
+            print(
+                f"[parol6_teleop] recording to {ARGS.record}. The action is the "
+                f"articulation's own {len(dof_names)}-DOF target vector; the spill "
+                "scores go to privileged/, never to obs/, so a policy cannot read the "
+                "answer off a channel no real robot has",
+                flush=True,
+            )
+        try:
+            if ARGS.demo_replay:
+                _run_demo_replay(world, controller, recorder, tap, render=render)
+            else:
+                _run_gamepad_session(
+                    world,
+                    controller,
+                    mount,
+                    render=render,
+                    payload=cube_prim,
+                    spill_watch=spill_watch,
+                    tap=tap,
+                )
+        finally:
+            if recorder is not None:
+                # Success is whatever actually got cleared, not the operator's
+                # opinion: the score is physics and is already being computed.
+                cleared = 0.0 if tap is None else tap.last_score
+                recorder.end(success=cleared > 0.25, reason=f"cleared {cleared * 100:.0f}%")
+                recorder.close()
     finally:
         controller.close()
     return 0
