@@ -218,6 +218,80 @@ def _anchor_fixture_to_world(stage: object, prim_path: str, joint_path: str) -> 
     print(f"[kitchen_scene] anchored {prim_path} via {joint_path}", flush=True)
 
 
+def _fix_produce_physics(stage: object) -> None:
+    """Make the produce graspable: convex collision, and a mass that matches its size.
+
+    Two separate faults, both caused by *scaling a SimReady asset*, and both silent.
+
+    **1. Its collider is an SDF, and so is the gripper's.** The asset ships
+    ``physics:approximation = "sdf"`` with ``PhysxSDFMeshCollisionAPI``, and
+    ``parol6_gripper.author_sdf_collision`` gives the SSG-48's jaws an SDF too, at
+    resolution 256. PhysX's SDF collision is built for a mesh against **convex**
+    shapes -- it samples one body's vertices against the other's distance field --
+    and **SDF against SDF is not a supported pair**. The symptom is exactly what it
+    was reported as: the jaws stop on something invisible and the vegetable will not
+    be picked up, while every collider looks perfectly correct on screen.
+
+    A courgette is a slightly bent cylinder, so ``convexHull`` loses nothing that
+    matters and puts the pair back to SDF-against-convex, which is the case SDF
+    collision exists for.
+
+    **2. A USD scale does not rescale an authored mass.** ``counter_with_sink.usda``
+    scales the asset 0.70 to bring it inside the jaws, which cuts its volume to
+    0.343 of native -- but ``physics:mass`` is an authored number and stays at the
+    full-size 0.3356 kg. That leaves a 144 mm vegetable weighing what a 205 mm one
+    did: **2247 kg/m3, denser than concrete**. Grip is friction against clamp force,
+    so tripling an object's mass is a direct way to make it slip out of the jaws --
+    a second, independent reason the grasp would fail.
+
+    Rescaled by the cube of the scale actually authored on the prim, so the fix
+    follows the scale rather than assuming it.
+    """
+    from pxr import PhysxSchema, Usd, UsdGeom, UsdPhysics
+
+    root = stage.GetPrimAtPath(PRODUCE_PATH)
+    if not root or not root.IsValid():
+        return
+    # USD refuses any opinion on an instance proxy, and this asset arrives
+    # instanceable -- which is also why a plain Usd.PrimRange walks straight past the
+    # collider without finding it. Same helper the counter already needs.
+    _deinstance_subtree(stage, PRODUCE_PATH)
+
+    scale = 1.0
+    ops = UsdGeom.Xformable(root).GetOrderedXformOps()
+    for op in ops:
+        if op.GetOpName() == "xformOp:scale":
+            value = op.Get()
+            if value is not None:
+                scale = float(value[0])
+
+    for prim in Usd.PrimRange(root, Usd.TraverseInstanceProxies()):
+        if prim.HasAPI(UsdPhysics.MeshCollisionAPI):
+            approximation = UsdPhysics.MeshCollisionAPI(prim).GetApproximationAttr()
+            if approximation.Get() == "sdf":
+                approximation.Set("convexHull")
+                if prim.HasAPI(PhysxSchema.PhysxSDFMeshCollisionAPI):
+                    prim.RemoveAPI(PhysxSchema.PhysxSDFMeshCollisionAPI)
+                print(
+                    f"[kitchen_scene] produce collider sdf -> convexHull on "
+                    f"{prim.GetName()}: the SSG-48's jaws are SDF too, and PhysX does "
+                    "not support SDF against SDF -- the jaws stop on nothing",
+                    flush=True,
+                )
+        if prim.HasAPI(UsdPhysics.MassAPI) and abs(scale - 1.0) > 1e-6:
+            mass_attr = UsdPhysics.MassAPI(prim).GetMassAttr()
+            mass = mass_attr.Get()
+            if mass:
+                corrected = float(mass) * scale ** 3
+                mass_attr.Set(corrected)
+                print(
+                    f"[kitchen_scene] produce mass {float(mass):.4f} -> "
+                    f"{corrected:.4f} kg: a USD scale of {scale:.2f} cuts the volume to "
+                    f"{scale ** 3:.3f} of native but leaves an authored mass alone",
+                    flush=True,
+                )
+
+
 def verify_produce(stage: object) -> tuple[float, float, float]:
     """Assert the produce composed, and report whether the jaws could close on it.
 
@@ -230,7 +304,7 @@ def verify_produce(stage: object) -> tuple[float, float, float]:
     Raises if it did not compose at all (a remote payload that 404s composes as an
     empty prim, with no error anywhere), and reports the width otherwise.
     """
-    from pxr import Usd, UsdGeom
+    from pxr import Usd, UsdGeom, UsdPhysics
 
     prim = stage.GetPrimAtPath(PRODUCE_PATH)
     if not prim or not prim.IsValid():
@@ -247,6 +321,18 @@ def verify_produce(stage: object) -> tuple[float, float, float]:
             f"{PRODUCE_PATH} composed with an empty bound, so its payload resolved to "
             "nothing. USD reports no error for a payload it cannot fetch"
         )
+    approximations = {
+        str(UsdPhysics.MeshCollisionAPI(child).GetApproximationAttr().Get())
+        for child in Usd.PrimRange(prim, Usd.TraverseInstanceProxies())
+        if child.HasAPI(UsdPhysics.MeshCollisionAPI)
+    }
+    if "sdf" in approximations:
+        raise RuntimeError(
+            f"{PRODUCE_PATH} still has an SDF collider. The SSG-48's jaws are SDF too "
+            "and PhysX does not support SDF against SDF -- the jaws will stop on "
+            "nothing and the produce cannot be picked up, with every collider looking "
+            "correct on screen. _fix_produce_physics should have converted it"
+        )
     width = sorted(size)[1]
     verdict = (
         f"the jaws close on it ({GRASPABLE_WIDTH_M * 1000:.1f} mm max)"
@@ -255,7 +341,8 @@ def verify_produce(stage: object) -> tuple[float, float, float]:
     )
     print(
         f"[kitchen_scene] produce composed at {PRODUCE_PATH}: "
-        f"{max(size) * 1000:.0f} mm long, {width * 1000:.1f} mm across -- {verdict}",
+        f"{max(size) * 1000:.0f} mm long, {width * 1000:.1f} mm across, collider "
+        f"{'/'.join(sorted(approximations)) or 'none'} -- {verdict}",
         flush=True,
     )
     return size
@@ -276,6 +363,7 @@ def build_kitchen(stage: object) -> str:
     if not root or not root.IsValid():
         raise RuntimeError(f"Kitchen scene did not compose at {KITCHEN_ROOT}: {scene_path}")
 
+    _fix_produce_physics(stage)
     verify_produce(stage)
     _fix_counter_collision_offsets(stage)
     _anchor_fixture_to_world(stage, COUNTER_BODY_PATH, f"{KITCHEN_ROOT}/CounterAnchor")

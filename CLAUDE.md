@@ -1695,6 +1695,35 @@ recorded numbers unchanged either way, as the structural-zero argument predicts.
 This is the same family as the entry above it: an IK solver must not credit itself
 with motion it is not going to hand back.
 
+#### SDF against SDF is not a supported pair, and it reads as "something is blocking it"
+
+Reported from driving: the zucchini could not be picked up, *while every collider
+looked correct on screen*. Both causes are consequences of **scaling a SimReady
+asset**, and neither reports itself.
+
+**The collider was an SDF, and so are the jaws.** The asset ships
+`physics:approximation = "sdf"` with `PhysxSDFMeshCollisionAPI`, and
+`parol6_gripper.author_sdf_collision` gives the SSG-48 an SDF at resolution 256.
+PhysX's SDF collision is built for a mesh against **convex** shapes — it samples one
+body's vertices against the other's distance field — and SDF-against-SDF is not
+supported. The jaws stop on nothing. A courgette is a bent cylinder, so `convexHull`
+loses nothing and puts the pair back to the case SDF exists for.
+
+**A USD scale does not rescale an authored mass.** The scene scales the asset 0.70 to
+bring it inside the jaws, cutting its volume to 0.343 of native — but `physics:mass`
+is an authored number and stayed at the full-size 0.3356 kg. That left a 144 mm
+vegetable at **2247 kg/m³, denser than concrete**. Grip is friction against clamp
+force, so that is an independent second reason it would slip. Corrected to 0.115 kg,
+by the cube of the scale actually authored on the prim rather than an assumed one.
+
+Note what made this hard to see: the asset composes **instanceable**, and
+`Usd.PrimRange` walks straight past an instance proxy — so a probe of the produce
+subtree found a rigid body with *no collider at all* until it was re-run with
+`Usd.TraverseInstanceProxies()`. `_deinstance_subtree` already existed for the
+counter and is what the fix reuses. `verify_produce()` now **raises** if an SDF
+collider survives, because the failure it causes looks like anything but a collision
+setting.
+
 #### The scene carried two carriage plates, and the spare one was blocking the arm
 
 `parol6_rail`'s docstring and this file both said the plate on `base_link`
