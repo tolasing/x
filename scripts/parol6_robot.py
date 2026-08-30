@@ -425,11 +425,23 @@ class Parol6UrdfConfig:
     # Reported separately by parol6_sim_check so it cannot be mistaken for arm mass.
     carriage_mass: float = 0.5
     carriage_inertia: float = 0.01
-    # Matches Parol6RailConfig.plate_size/plate_thickness, and offset backwards by
-    # its plate_offset_x for the same reason: base_link's casting is not centred on
-    # the mount, spanning local x -0.1775..+0.0500.
-    carriage_plate_size: tuple[float, float, float] = (0.24, 0.16, 0.012)
-    carriage_plate_offset_x: float = 0.064
+    # **Sized against two things at once, and it was wrong on both.**
+    #
+    # base_link's casting is not centred on the mount: measured off the composed
+    # asset it spans local x -0.1775 .. +0.0500, so the plate has to be offset
+    # BACKWARDS to sit under it -- centre local -0.064. It was authored at *+*0.064,
+    # and base_link is yawed 180 degrees to face the counter, so local +X is world
+    # -X: that pushed the plate 149.5 mm INTO the counter, which is what it looked
+    # like on screen.
+    #
+    # And the length has to clear the counter's front face at +0.3405. With the
+    # centre corrected to world 0.4485, a 0.24 m plate still reached 21.5 mm inside
+    # it. 0.205 spans world 0.346..0.551, clearing the counter by 5.5 mm -- the same
+    # clearance Parol6RailConfig gives the beam -- while still covering the casting
+    # back to 0.5525. The 21 mm of casting it no longer reaches is the part that
+    # overhangs the counter anyway, which is what a real carriage plate would do.
+    carriage_plate_size: tuple[float, float, float] = (0.205, 0.16, 0.012)
+    carriage_plate_offset_x: float = -0.0735
 
     def __post_init__(self) -> None:
         if self.target_total_mass_kg <= 0.0:

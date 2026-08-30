@@ -1695,6 +1695,36 @@ recorded numbers unchanged either way, as the structural-zero argument predicts.
 This is the same family as the entry above it: an IK solver must not credit itself
 with motion it is not going to hand back.
 
+#### The scene carried two carriage plates, and the spare one was blocking the arm
+
+`parol6_rail`'s docstring and this file both said the plate on `base_link`
+**replaces** the static one — because a plate on the rail anchor stays at mid-rail
+while the arm slides 1.37 m away from it. The base_link one was duly added. **The
+static one was never deleted**, so the cell carried both, and the spare had a
+`CollisionAPI` while the rider is visual-only.
+
+It sat at world x 0.3190…0.5590 just under the counter top, and the work zone runs
+x 0.085…0.3405 — so **21.5 mm of it lay inside the reachable band**, at rail centre,
+which is exactly where the work-zone check probes. That is what
+`parol6_sim_check --scene` had been reporting as
+
+    FAIL: parol6 reach -- worst tool error 139.1 mm (tolerance 10 mm)
+
+for long enough that it was twice written off as a pre-existing failure unrelated to
+whatever was being changed. It was pre-existing; it was also a box the arm was
+hitting. Deleting the duplicate returns the check to **5 of 5 points, worst 1.0 mm**.
+
+The rider had its own bug, cosmetic but glaring: `carriage_plate_offset_x` was
+`+0.064` where the casting it sits under is centred at local **−0.064**. `base_link`
+is yawed 180° to face the counter, so local +X is world −X, and the plate was pushed
+**149.5 mm into the counter**. Corrected, and shortened 0.24 → 0.205 m so it clears
+the counter's front face by 5.5 mm — the same clearance the beam gets.
+
+Two lessons worth keeping. **A "replaces" in a docstring is not a deletion**, and
+nothing here checked that the thing being replaced was gone. And a reach failure
+that survives several unrelated changes is not thereby *explained* — this one was
+filed as background noise for as long as it was inconvenient.
+
 #### Measured
 
 Rail length is derived, not chosen: `DEFAULT_TRAVEL = COUNTER_HALF_LENGTH_Y -

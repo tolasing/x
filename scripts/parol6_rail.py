@@ -140,12 +140,9 @@ class Parol6RailConfig:
     counter_front_x: float = COUNTER_FRONT_X
     beam_section: float = 0.06
     post_section: float = DEFAULT_POST_SECTION
+    # Still used -- beam_z is derived from it -- even though this module no longer
+    # draws a plate. See build_parol6_rail.
     plate_thickness: float = 0.012
-    # Sized to the base casting's own footprint, which is NOT centred on the mount:
-    # measured off the composed asset, base_link spans local x -0.1775 .. +0.0500
-    # and y -0.066 .. +0.059, so the plate is offset backwards to sit under it.
-    plate_size: tuple[float, float] = (0.24, 0.16)
-    plate_offset_x: float = 0.064
     foot_size: tuple[float, float, float] = (0.26, 0.14, 0.02)
     aluminium_color: tuple[float, float, float] = (0.72, 0.73, 0.75)
 
@@ -282,18 +279,13 @@ def build_parol6_rail(
             (foot_x, foot_y, foot_z),
             material,
         )
-    plate_x, plate_y = config.plate_size
-    _define_box(
-        stage,
-        f"{PAROL6_RAIL_ROOT}/Carriage",
-        (
-            config.rail_x + config.plate_offset_x,
-            config.carriage_y,
-            config.mount_z - 0.5 * config.plate_thickness,
-        ),
-        (plate_x, plate_y, config.plate_thickness),
-        material,
-    )
+    # **No carriage plate here.** ``parol6_robot._add_carriage_visual`` draws it on
+    # ``base_link`` instead, so it rides the carriage it represents rather than
+    # sitting at rail centre while the arm slides 1.37 m away from it. This module's
+    # own docstring and CLAUDE.md both already said the base_link one "replaces" the
+    # static one -- but the static one was still being drawn, so the scene carried
+    # two, and this one had a COLLIDER 21.5 mm inside the counter's front face.
+    # ``plate_thickness`` stays: ``beam_z`` is derived from it.
     print(
         f"[parol6_rail] rail at x={config.rail_x:.3f} (beam front {config.beam_front_x:.4f}, "
         f"{config.counter_clearance * 1000:.1f} mm off the counter's {config.counter_front_x:.4f} "
