@@ -200,22 +200,47 @@ def _fix_counter_collision_offsets(stage: object) -> None:
 
 
 def _anchor_fixture_to_world(stage: object, prim_path: str, joint_path: str) -> None:
-    """Pin a free dynamic body exactly where it currently sits."""
-    from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+    """Pin a fixture so it cannot move. **Kinematic, not a fixed joint.**
+
+    Both fixtures compose as free dynamic bodies with no joint to world, so
+    something has to hold them. This used to author a ``UsdPhysics.FixedJoint``,
+    carried over from the ``gamepad`` branch, and that is a *solver constraint*
+    rather than infinite rigidity: the body is still simulated, still has finite
+    mass, and every contact pushes it a little before the constraint pulls it back.
+
+    Measured, 240 steps after settling, peak-to-peak:
+
+    | scene | sink | counter | crumbs |
+    |---|---|---|---|
+    | CPU, no fluid | 0.000 mm | 0.000 mm | 0.000 mm |
+    | GPU dynamics, no fluid | 0.000 mm | 0.000 mm | 0.000 mm |
+    | **GPU + PBD fluid, fixed joints** | **0.432 mm** | 0.000 mm | 0.648 mm |
+    | GPU + PBD fluid, **kinematic** | **0.000 mm** | 0.000 mm | 0.724 mm |
+
+    So the buzz only appears once the fluid is in the scene -- particles reaching
+    the basin nudge the sink, and a joint-held body answers by oscillating. A
+    kinematic body is not simulated at all: it is infinitely massive by definition
+    and cannot be pushed, which is what a fixture actually is.
+
+    The remaining crumb motion is water flowing around 2 g crumbs. That one is real
+    physics and is left alone.
+
+    ``joint_path`` is kept in the signature so callers read unchanged; nothing is
+    authored at it any more.
+    """
+    from pxr import UsdPhysics
 
     prim = stage.GetPrimAtPath(prim_path)
     if not prim or not prim.IsValid():
         raise RuntimeError(f"Cannot anchor missing prim: {prim_path}")
-    transform = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
-    translation = transform.ExtractTranslation()
-    rotation = transform.ExtractRotationQuat()
-    joint = UsdPhysics.FixedJoint.Define(stage, Sdf.Path(joint_path))
-    joint.CreateBody1Rel().SetTargets([Sdf.Path(prim_path)])
-    joint.CreateLocalPos0Attr().Set(Gf.Vec3f(*translation))
-    joint.CreateLocalRot0Attr().Set(
-        Gf.Quatf(float(rotation.GetReal()), Gf.Vec3f(*rotation.GetImaginary()))
-    )
-    print(f"[kitchen_scene] anchored {prim_path} via {joint_path}", flush=True)
+    # USD refuses any opinion on an instance proxy, and these bundles arrive
+    # instanceable -- the same reason the collider fixes need this.
+    _deinstance_subtree(stage, prim_path)
+    rigid_body = UsdPhysics.RigidBodyAPI(prim)
+    if not rigid_body:
+        rigid_body = UsdPhysics.RigidBodyAPI.Apply(prim)
+    rigid_body.CreateKinematicEnabledAttr().Set(True)
+    print(f"[kitchen_scene] pinned {prim_path} as a kinematic body", flush=True)
 
 
 def _fix_produce_physics(stage: object) -> None:

@@ -1695,6 +1695,39 @@ recorded numbers unchanged either way, as the structural-zero argument predicts.
 This is the same family as the entry above it: an IK solver must not credit itself
 with motion it is not going to hand back.
 
+#### A fixed joint is not a fixture, and the fluid is what exposed it
+
+Reported as "the things on the table are jumpy, including the sink". The sink is the
+tell: it is a *fixture* and should not move at all.
+
+Both fixtures compose as free dynamic bodies with no joint to world, and the
+`gamepad` branch held them with a `UsdPhysics.FixedJoint`. **That is a solver
+constraint, not rigidity**: the body is still simulated, still has finite mass, and
+every contact pushes it before the constraint pulls it back. Measured, 240 steps
+after settling, peak-to-peak:
+
+| scene | sink | counter | crumbs |
+|---|---|---|---|
+| CPU, no fluid | 0.000 mm | 0.000 mm | 0.000 mm |
+| GPU dynamics, no fluid | 0.000 mm | 0.000 mm | 0.000 mm |
+| **GPU + PBD fluid, fixed joints** | **0.432 mm** | 0.000 mm | 0.648 mm |
+| GPU + PBD fluid, **kinematic** | **0.000 mm** | 0.000 mm | 0.724 mm |
+
+So it appears only once the fluid is in the scene — particles reaching the basin
+nudge the sink, and a joint-held body answers by oscillating. **The scene had been
+fine for its whole life until a spill was added to it**, which is why nothing had
+noticed.
+
+Kinematic is the right authoring and the fix: a kinematic body is not simulated at
+all, is infinitely massive by definition, and cannot be pushed. Which is what a
+fixture *is*.
+
+The remaining ~0.6 mm of crumb motion is water flowing around 2 g crumbs — real
+physics, left alone. Raising the solver to TGS with 32 position iterations was tried
+and is **not** shipped: it moved the crumbs' worst case 0.772 → 0.575 mm while making
+the *mean* worse (0.223 → 0.267), which is noise, not an improvement, and it costs
+solver time every step.
+
 #### SDF against SDF is not a supported pair, and it reads as "something is blocking it"
 
 Reported from driving: the zucchini could not be picked up, *while every collider
