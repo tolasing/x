@@ -344,6 +344,16 @@ scripts/launch_parol6_vr.sh --spill --record datasets/clean.hdf5
 /isaac-sim/python.sh scripts/parol6_teleop.py --vr-scripted-test --headless --no-render
 ```
 
+**Starting `TeleopManager` is not enough to get a picture in the headset.** It owns
+tracking and the controller callbacks and does *not* start the XR display, so
+connecting only the manager leaves Kit rendering the ordinary desktop viewport while
+CloudXR streams nothing — the symptom being "the GUI opens on the laptop, not in VR,
+although it is connected". `_start_stereo_xr()` selects Kit's `vr` profile and brings
+the stereo display up, and it must run **before** the manager connects.
+`_configure_xr_view()` then anchors the operator's eyes at `XR_EYE_POSITION` looking
+at `XR_LOOK_AT`; without it the anchor sits at the world origin, which in this cell is
+inside the counter.
+
 `--restart-cloudxr` replaces a running server, `--keep-cloudxr` leaves it up when the
 teleop exits, and `--accept-eula` is **passed to CloudXR**, not to the teleop — CloudXR
 will not start until NVIDIA's licence is accepted, and the launcher deliberately does

@@ -173,6 +173,56 @@ class Parol6VRSnapshot:
 
 
 @dataclass
+class Parol6HeadSnapshot:
+    """Latest raw OpenXR headset pose, for the one-time XR view calibration.
+
+    Ported from ``rebot_vr_teleop.HeadPoseSnapshot``. Only the *raw* pose is kept:
+    ``compute_xr_anchor`` works in OpenXR axes, before any conversion.
+    """
+
+    raw_position: np.ndarray | None = None
+    raw_orientation_xyzw: np.ndarray | None = None
+    callback_count: int = 0
+    last_tracking_state: str = "waiting for headset snapshot"
+
+    def update(self, head: object | None) -> None:
+        self.callback_count += 1
+        if head is None or not bool(getattr(head, "is_valid", False)):
+            self.raw_position = None
+            self.raw_orientation_xyzw = None
+            self.last_tracking_state = "headset snapshot invalid"
+            return
+        pose = getattr(head, "pose", None)
+        position = getattr(pose, "position", None)
+        orientation = getattr(pose, "orientation", None)
+        if position is None or orientation is None:
+            self.raw_position = None
+            self.raw_orientation_xyzw = None
+            self.last_tracking_state = "headset pose unavailable"
+            return
+        raw_position = np.array(
+            [float(position.x), float(position.y), float(position.z)], dtype=np.float64
+        )
+        raw_orientation = np.array(
+            [
+                float(orientation.x),
+                float(orientation.y),
+                float(orientation.z),
+                float(orientation.w),
+            ],
+            dtype=np.float64,
+        )
+        if not np.isfinite(raw_position).all() or not np.isfinite(raw_orientation).all():
+            self.raw_position = None
+            self.raw_orientation_xyzw = None
+            self.last_tracking_state = "headset pose not finite"
+            return
+        self.raw_position = raw_position
+        self.raw_orientation_xyzw = raw_orientation
+        self.last_tracking_state = "headset pose valid"
+
+
+@dataclass
 class Parol6VRSource:
     """Turns the snapshot into an absolute solver-frame target, or ``None``.
 
@@ -326,6 +376,7 @@ def _matrix_to_quat(rotation: np.ndarray) -> np.ndarray:
 __all__ = [
     "DEFAULT_WORKSPACE_RADIUS_M",
     "MAX_POSE_AGE_S",
+    "Parol6HeadSnapshot",
     "Parol6VRGamepad",
     "Parol6VRSnapshot",
     "Parol6VRSource",

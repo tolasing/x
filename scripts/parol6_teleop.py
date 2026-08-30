@@ -634,7 +634,9 @@ from kitchen_spill import (  # noqa: E402
 from parol6_sponge import SpongeConfig, build_sponge, verify_sponge  # noqa: E402
 from parol6_rail import DEFAULT_TRAVEL as RAIL_TRAVEL_M  # noqa: E402
 from parol6_record import DemoRecorder, action_vector, observation  # noqa: E402
+from vr_teleop_math import compute_xr_anchor  # noqa: E402
 from parol6_vr import (  # noqa: E402
+    Parol6HeadSnapshot,
     Parol6VRGamepad,
     Parol6VRSnapshot,
     Parol6VRSource,
@@ -747,6 +749,11 @@ def _validate_args(mount: Parol6MountConfig) -> None:
         )
     if ARGS.cloudxr and not ARGS.vr:
         raise SystemExit("--cloudxr only means anything with --vr")
+    if ARGS.vr and ARGS.no_render and not ARGS.vr_scripted_test:
+        raise SystemExit(
+            "--vr cannot be combined with --no-render: live XR has to render frames "
+            "for the headset. --vr-scripted-test is the headless path"
+        )
     # --vr-scripted-test asserts on measured numbers too, so it joins the set that
     # keeps the work zone empty. A loose 1 kg cube the arm can collide with is exactly
     # the kind of thing that moves those numbers without ever being suspected.
@@ -1496,6 +1503,151 @@ def _axis_label(vector) -> str:
     scores = axes @ unit
     best = int(np.argmax(scores))
     return f"{names[best]} ({scores[best]:.2f} pure)"
+
+
+# Where the operator's eyes end up, and what they face. Chosen for this cell: the
+# arm stands on a rail at x=0.375 facing the counter (world -X), so this is roughly
+# where a person would stand at the counter, at standing height, looking at the work
+# band along its front edge.
+XR_EYE_POSITION = (1.15, 0.0, 1.55)
+XR_LOOK_AT = (0.18, 0.0, 0.95)
+
+
+def _start_stereo_xr() -> None:
+    """Select and start Kit's stereo VR display. **Must run before TeleopManager.**
+
+    This is the step whose absence produces "the GUI opens on the laptop, not in
+    VR, although the headset is connected". ``TeleopManager`` owns tracking and the
+    controller callbacks; it does **not** start the XR display. Connect only the
+    manager and Kit keeps rendering the ordinary desktop viewport while CloudXR
+    receives an empty stream -- the headset is genuinely connected, and there is
+    simply nothing being drawn for it.
+
+    Ported from ``rebot_vr_teleop._start_stereo_xr``, including the two ordering
+    quirks it records: the profile has to be selected **before** the global enable,
+    and XR 109 can reset an early per-profile request, so ``enabled`` is toggled off
+    and on with a Kit update in between.
+    """
+    import carb
+    import omni.kit.app
+
+    try:
+        from omni.kit.xr.core import XRCore, XRSettings
+    except (ImportError, RuntimeError) as exc:
+        raise RuntimeError(
+            "Isaac Sim XR Core is unavailable; this build cannot drive a headset"
+        ) from exc
+
+    extension_manager = omni.kit.app.get_app().get_extension_manager()
+    required = ("omni.kit.xr.core", "omni.kit.xr.system.openxr")
+    missing = [n for n in required if not extension_manager.is_extension_enabled(n)]
+    if missing:
+        raise RuntimeError(f"Stereo XR extensions are not enabled: {missing}")
+
+    xr_core = XRCore.get_singleton()
+    if xr_core is None:
+        raise RuntimeError("XR Core did not initialize; refusing to run tracking-only")
+    xr_settings = XRSettings.get_singleton()
+
+    deadline = time.monotonic() + 15.0
+    profiles: set[str] = set()
+    systems: set[str] = set()
+    while simulation_app.is_running() and time.monotonic() < deadline:
+        profiles = {str(n) for n in xr_core.get_profile_name_list()}
+        systems = {str(n) for n in xr_core.get_system_names()}
+        if "vr" in profiles and "OpenXR" in systems:
+            break
+        simulation_app.update()
+    if "vr" not in profiles or "OpenXR" not in systems:
+        raise RuntimeError(
+            "Stereo XR did not register the required profile/system: "
+            f"profiles={sorted(profiles)} systems={sorted(systems)}. Is CloudXR "
+            "running, and was its environment sourced before Isaac Sim started?"
+        )
+
+    xr_settings.set_setting("persistent/activeProfile", "vr")
+    xr_settings.set_setting(("profile/persistent/system/display", "vr"), "OpenXR")
+    xr_settings.set_setting(("profile/persistent/renderQuality", "vr"), "quality")
+    xr_settings.set_setting(("profile/persistent/device/requestQuadviewMode", "vr"), False)
+    xr_settings.set_setting(("profile/persistent/render/resolutionMultiplier", "vr"), 0.9)
+    xr_settings.set_setting("enabled", False)
+    simulation_app.update()
+    xr_settings.set_setting("enabled", True)
+
+    print("[parol6_teleop] starting stereo XR display (waiting for headset frames)", flush=True)
+
+    def _waiting() -> bool:
+        message = str(carb.settings.get_settings().get("/xr/status/message") or "")
+        return message.strip().lower() in {"waiting for connection", "no xr system"}
+
+    display_deadline = time.monotonic() + 15.0
+    while simulation_app.is_running() and time.monotonic() < display_deadline:
+        if (
+            xr_core.get_current_profile_name() == "vr"
+            and xr_core.is_xr_enabled()
+            and xr_core.is_xr_display_enabled()
+            and not _waiting()
+        ):
+            break
+        simulation_app.update()
+
+    profile = xr_core.get_current_profile_name()
+    enabled = xr_core.is_xr_enabled()
+    display = xr_core.is_xr_display_enabled()
+    message = str(carb.settings.get_settings().get("/xr/status/message") or "")
+    print(
+        f"[parol6_teleop] XR state: profile={profile!r} enabled={enabled} "
+        f"display={display} status={message or 'none'}",
+        flush=True,
+    )
+    if profile != "vr" or not enabled or not display or _waiting():
+        raise RuntimeError(
+            "Stereo XR display is not ready: "
+            f"profile={profile!r} enabled={enabled} display={display} "
+            f"status={message or 'none'} "
+            f"error={carb.settings.get_settings().get('/xr/status/error') or 'none'}"
+        )
+
+
+def _configure_xr_view(manager, head_snapshot, world, *, render: bool) -> None:
+    """Put the operator's eyes at a stable viewpoint on the cell.
+
+    Without this the XR anchor sits at the world origin, which for this cell is
+    inside the counter. Calibrated from the live headset pose so that wherever the
+    operator is physically standing becomes ``XR_EYE_POSITION`` looking at
+    ``XR_LOOK_AT``.
+    """
+    deadline = time.monotonic() + 30.0
+    while simulation_app.is_running():
+        if (
+            head_snapshot.raw_position is not None
+            and head_snapshot.raw_orientation_xyzw is not None
+        ):
+            position, orientation = compute_xr_anchor(
+                head_snapshot.raw_position,
+                head_snapshot.raw_orientation_xyzw,
+                XR_EYE_POSITION,
+                XR_LOOK_AT,
+            )
+            if manager.xr_anchor is None:
+                raise RuntimeError("TeleopManager connected without creating an XR anchor")
+            # Rotation first, then translation: the combined transform is what puts
+            # the current raw head pose exactly at the requested eye.
+            manager.xr_anchor.set_anchor_rot(tuple(float(v) for v in orientation))
+            manager.set_xr_anchor_pos(tuple(float(v) for v in position))
+            print(
+                f"[parol6_teleop] XR view calibrated: eye={XR_EYE_POSITION} "
+                f"look_at={XR_LOOK_AT} anchor={tuple(np.round(position, 4))}",
+                flush=True,
+            )
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                "Timed out waiting for a valid headset pose to calibrate the XR view: "
+                f"callbacks={head_snapshot.callback_count} "
+                f"state={head_snapshot.last_tracking_state}"
+            )
+        world.step(render=render)
 
 
 def _run_vr_scripted_test(world, controller, source, snapshot, tool, mount) -> int:
@@ -2659,17 +2811,29 @@ def main() -> int:
                 TeleopManager,
             )
 
+            # **Order matters and this is the whole fix.** The display has to be
+            # started BEFORE the manager connects. TeleopManager owns tracking and
+            # the controller callbacks and does not start the XR display itself, so
+            # connecting only the manager leaves Kit rendering the ordinary desktop
+            # viewport while the headset -- genuinely connected -- receives nothing.
+            _start_stereo_xr()
+
             manager = TeleopManager()
             manager.set_coordinate_system(CoordinateSystem.ISAAC_SIM)
             manager.add_controller_inputs_observer(vr_snapshot.update)
+            head_snapshot = Parol6HeadSnapshot()
+            manager.add_head_observer(head_snapshot.update)
             connected, message = manager.execute_command(TeleopCommand.CONNECT)
             if not connected:
                 raise RuntimeError(
-                    "OpenXR connection failed. Launch through scripts/launch_cloudxr.sh "
-                    "with the Quest client connected, and pass --cloudxr so the runtime "
-                    "env is applied before Isaac Sim starts."
+                    "OpenXR connection failed. Start CloudXR first, connect the Quest "
+                    "client, and pass --cloudxr so the runtime env is applied before "
+                    "Isaac Sim starts."
                 )
             print(f"[parol6_teleop] OpenXR: {message}", flush=True)
+            # Without this the anchor sits at the world origin, which in this cell
+            # is inside the counter.
+            _configure_xr_view(manager, head_snapshot, world, render=render)
         if ARGS.axis_check:
             return _run_axis_check(world, controller, robot, tool, dof_names, q_home, render)
         if ARGS.scripted_test:
