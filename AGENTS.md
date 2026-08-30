@@ -336,13 +336,26 @@ modes. Right grip is the motion clutch, right trigger the SSG-48 jaws, **left**
 thumbstick X the rail (the triggers are taken on this path).
 
 ```bash
-# live, needs a Quest over CloudXR
-/isaac-sim/python.sh scripts/launch_cloudxr.sh          # terminal 1
-/isaac-sim/python.sh scripts/parol6_teleop.py --vr --cloudxr --spill
+# live: ONE command. Starts CloudXR, waits for its runtime, launches the teleop,
+# and stops CloudXR again on exit. Everything after it goes to parol6_teleop.py.
+scripts/launch_parol6_vr.sh --spill --record datasets/clean.hdf5
 
 # headless, no headset, asserts and exits non-zero
 /isaac-sim/python.sh scripts/parol6_teleop.py --vr-scripted-test --headless --no-render
 ```
+
+`--restart-cloudxr` replaces a running server, `--keep-cloudxr` leaves it up when the
+teleop exits, and `--accept-eula` is **passed to CloudXR**, not to the teleop — CloudXR
+will not start until NVIDIA's licence is accepted, and the launcher deliberately does
+not do that for you. It detects that specific failure and prints the command to re-run.
+
+**It waits for the runtime SOCKET, not the env file.** CloudXR writes
+`~/.cloudxr/run/cloudxr.env` and only later brings up the runtime it points at;
+launching Isaac Sim in between gets a file that parses fine and a runtime that is not
+there, and the failure surfaces deep inside the OpenXR extension naming neither. A
+stale env file is worse than none — it parses and points at last session's dead
+runtime — so the launcher deletes it before starting. `--cloudxr` validates the same
+things on the Python side, ported from the B601's path.
 
 **`controller_pose_to_root()` is load-bearing here, where the B601 asserts it inert.**
 CLAUDE.md records that on the B601 bench `base_link`'s world quaternion is exactly

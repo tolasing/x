@@ -521,14 +521,36 @@ def _source_cloudxr_env() -> None:
     from vr_teleop_math import parse_export_env
 
     env_path = ARGS.cloudxr_env or Path("~/.cloudxr").expanduser() / "run" / "cloudxr.env"
-    if not env_path.is_file():
+    if env_path.is_file():
+        for key, value in parse_export_env(env_path.read_text()).items():
+            os.environ[key] = value
+        print(f"[parol6_teleop] CloudXR env applied from {env_path}", flush=True)
+    elif os.environ.get("XR_RUNTIME_JSON") and os.environ.get("NV_CXR_RUNTIME_DIR"):
+        # launch_parol6_vr.sh exports these directly, so there is nothing to source.
+        print("[parol6_teleop] CloudXR environment already present in the process", flush=True)
+    else:
         raise SystemExit(
-            f"--cloudxr needs {env_path}, which does not exist. Generate it with "
-            "/isaac-sim/python.sh -m isaacteleop.cloudxr, then rerun"
+            f"--cloudxr needs {env_path}, which does not exist. Start CloudXR first "
+            "(scripts/launch_parol6_vr.sh does it for you), then rerun"
         )
-    for key, value in parse_export_env(env_path.read_text()).items():
-        os.environ[key] = value
-    print(f"[parol6_teleop] CloudXR env applied from {env_path}", flush=True)
+
+    # **Validate the runtime, not just the file.** Ported from the B601's path: a
+    # stale env from a previous session points XR_RUNTIME_JSON at a runtime that is
+    # no longer there, and Isaac Sim then fails deep inside the OpenXR extension
+    # with nothing that names CloudXR. Checking here says which of the two is wrong.
+    runtime_json = os.environ.get("XR_RUNTIME_JSON", "")
+    runtime_dir = os.environ.get("NV_CXR_RUNTIME_DIR", "")
+    if not runtime_json or not Path(runtime_json).is_file():
+        raise SystemExit(
+            f"CloudXR set XR_RUNTIME_JSON to {runtime_json or '<unset>'}, which is not a "
+            "file. The env is stale -- restart CloudXR and rerun"
+        )
+    socket = Path(runtime_dir) / "ipc_cloudxr" if runtime_dir else None
+    if socket is None or not socket.exists():
+        raise SystemExit(
+            f"CloudXR's runtime socket is not at {socket or '<unset>'}. The server is "
+            "not up yet -- wait for it to print its runtime, or restart it"
+        )
 
 
 if ARGS.cloudxr:
