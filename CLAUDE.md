@@ -1852,6 +1852,169 @@ onto the measured position at once, and the drive still needs about three ticks 
 arrest it, coasting ~13 mm. The settled-half check stays at 1 mm and is the assertion
 that actually guarantees the latch holds -- 0.49 mm through that same phase.
 
+### VR over CloudXR: the picture is live and the arm is not
+
+**OPEN BUG.** `--vr --cloudxr` streams a correct stereo picture to a Meta Quest and the
+arm cannot be driven at all. `TeleopManager` never invokes the head or the controller
+observer. Measured live:
+
+    [parol6_teleop] XR state: profile='vr' enabled=True display=True status=Running XR
+    [parol6_teleop] OpenXR: Connected
+    [Teleop][Anchor] Created at '/World/XRAnchor', pos=(0,0,0), mode=fixed
+    WARNING: no valid headset pose after 30s ... callbacks=0 state=waiting for headset snapshot
+    WARNING: no valid right controller grip pose after 30s ... callbacks=0 source=none
+    color swapchain failures: 0    "did not call every XR Function": 0
+
+Getting here cost four separate faults, three of them now fixed. They are recorded
+because each one **completely masked the next**, and three of the four produced the
+identical user-facing symptom -- "it connects and the headset is blank" -- from
+unrelated causes.
+
+#### 1. The experience file, which decides whether XR exists at all
+
+`parol6_teleop.py` hardcoded `experience="/isaac-sim/apps/isaacsim.exp.full.kit"`. That
+experience only **registers** `omni.kit.xr.core` and never starts it -- the Kit log says
+`[ext: omni.kit.xr.core-109.0.0] registered` with no matching `startup` -- so
+`_start_stereo_xr()` died on `ModuleNotFoundError: No module named 'omni.kit.xr'`, which
+reads like a broken install and is really the wrong `.kit` file. `12a653c` had ported
+`_start_stereo_xr` from the B601 and left behind the line directly above it in the
+reference. `isaacsim.exp.base.xr.vr.kit` is the right one; `_WANT_XR` selects it.
+
+**`--vr-scripted-test` runs on the XR experience too**, as the B601 keeps both of its
+headless checks there. It never calls `_start_stereo_xr()`, so it needs no headset --
+and it is the only automated proof this cell composes under that experience at all. Its
+13 phase lines are bit-identical either way, which is what makes the move safe.
+
+#### 2. The B601's render budget is not portable to this cell
+
+`renderQuality="quality"` with `resolutionMultiplier=0.9` asks CloudXR for a
+**4096x3584 RGBA8 swapchain per eye**. The B601's bench fits that on the 8 GB dev card.
+This cell does not: CloudXR's own runtime holds ~2 GB and `--spill` puts a PBD fluid on
+the same GPU. Two identical runs reached `Running XR` and `OpenXR: Connected` and then
+**crashed** 72 s in, inside `CreateRtxHydraEngineWithFlags`:
+
+    [omni.rtx] Out of GPU memory allocating resource 'XR Shareable Swapchain Texture
+      - display: hmdRight aov: LdrColor resolution: 4096 x 3584 ...'
+    VkResult: ERROR_OUT_OF_DEVICE_MEMORY        crash report: gpuOutOfMemory='oom'
+
+It is a **crash, not an exception** -- Kit dies in the renderer, so no Python guard can
+catch it and the only defence is not asking for the allocation. `--xr-render-quality`
+(default `balanced`) and `--xr-resolution-scale` (default 0.5, i.e. 31% of the pixels)
+exist for this. Pixel cost is quadratic; the `omni.rtx` error names the exact resolution
+it failed on, which is the number to size against.
+
+#### 3. An anchor at the world origin is inside the counter
+
+`TeleopManager` creates `/World/XRAnchor` at `(0,0,0)` and the B601 leaves it there
+until a head pose arrives. That is safe **on its stage** -- a bare table in open space --
+and fatal here, where the origin is floor level directly under the counter body. The
+operator sat inside geometry looking at black, and if the head observer never fired
+(see 4) they stayed there until `_configure_xr_view` timed out and **raised**, killing a
+connected session. Same code as the B601, different scene, opposite outcome.
+
+`_configure_xr_view` now seeds position **and** a yaw-only rotation taken from the
+eye->look_at bearing before waiting, and warns instead of raising. Two further notes:
+
+- **The seeded anchor is a FLOOR origin, not an eye.** CloudXR reports a stage-relative
+  head pose, so the operator's own standing height stacks on top of it: seeding at eye
+  height 1.28 put them ~1.5 m higher again, reported from the headset as "right above
+  the bot". `ASSUMED_STANDING_EYE_M` (1.55) is subtracted so `--xr-eye-position` means
+  the same thing on the seeded and calibrated paths. The calibrated path never had the
+  problem -- `compute_xr_anchor()` subtracts the measured head position.
+- Seeding position alone leaves the anchor rotation at identity, so the operator's world
+  heading is whichever way they happen to be physically facing. It was reported as the
+  view being off to the "left" with eye and look_at both on y=0.
+
+#### 4. `world.step()` does not dispatch Kit's global update event
+
+`TeleopManager._on_update` is registered against `omni.kit.app.GLOBAL_EVENT_UPDATE` and
+is the **only** thing that ever calls `_notify_head_observers` or
+`_notify_controller_inputs_observers`. `world.step()` does not dispatch that event at any
+render cadence. The session loop read
+
+    should_render = render and physics_step % ARGS.render_every == 0
+    world.step(render=should_render)
+    if not should_render:
+        simulation_app.update()
+
+and at the default `--render-every 1` `should_render` is True on every tick, so
+`simulation_app.update()` was **never reached for the whole session**. Both XR wait loops
+had the same shape. Measured by A/B on `--vr-emulate`, same schedule, one line the
+difference:
+
+| pump | controller callbacks | arm |
+|---|---|---|
+| `world.step()` + `simulation_app.update()` | **650** | tracks, every check passes |
+| `world.step()` alone | **0 in every phase** | dead |
+
+`_pump_teleop_observers()` does both, and the session loop now pumps under `ARGS.vr`.
+Scoped to VR deliberately: the gamepad and keyboard paths read input through carb, not
+through this event, and their recorded numbers must not move.
+
+#### What is left, and what it is not
+
+The live run **still reports `callbacks=0` with all four fixes in**. What that rules
+out matters as much as what it leaves:
+
+- it is **not** the control law, the OpenXR->base conversion, the 180 degree mount
+  rotation, the IK, PhysX, or the `TeleopManager -> observer -> Parol6VRSnapshot`
+  plumbing. `--vr-emulate` drives all of that through the **real** `TeleopManager` and
+  passes at 650 callbacks;
+- it is **not** the display -- swapchain created, every frame submitted, zero
+  `did not call every XR Function`;
+- it is **not** the missing pump, which was real and is fixed.
+
+What remains is `TeleopManager._on_update` returning early at
+
+    if not self._deviceio_session.update():
+        if self._update_fail_count == 0 and self._on_status_changed:
+            self._on_status_changed("Connected (no data)")
+        self._update_fail_count += 1
+        return
+
+before any observer is notified. **This path is completely silent here**, because
+`parol6_teleop.py` passes no `on_status_changed` -- a permanently failing tracking
+session is indistinguishable from a quiet one. Note that `TeleopManager` opens a
+**second** OpenXR instance beside Kit's own, in headless mode, against the same runtime:
+
+    Kit's:    applicationName 'Isaac-Sim XR VR',  engine 'Omniverse Kit XR'
+    Teleop's: applicationName 'IsaacSimTeleop',   engine 'OXR_Tracking'
+              "Created OpenXR session (headless mode)"
+              "DeviceIOSession: Creating session with 2 trackers"
+
+Whether a second, non-rendering session can receive input from CloudXR at all -- OpenXR
+delivers input only to the **focused** session, which the rendering one owns -- is the
+open question. Unverified either way; do not assume it before measuring.
+
+#### Two lessons that outlive this bug
+
+**CloudXR's runtime can lose its Vulkan device, and then nothing you do in this repo
+matters.** Its own log said
+
+    ERROR [vk_cmd_submit_locked] vkQueueSubmit: VK_ERROR_DEVICE_LOST
+    ERROR [comp_swapchain_create_init] do_post_create_vulkan_setup failed: XRT_ERROR_VULKAN
+    ERROR [ipc_handle_swapchain_create] Error xrt_comp_create_swapchain failed!
+
+`VK_ERROR_DEVICE_LOST` is terminal per process: every later call on that device fails,
+so `xrCreateSwapchain` returns nothing, Kit gets `swapchain == NULL`, `xrEndFrame` is
+never called and the headset is black at 100% reproducibility -- while Isaac Sim reports
+`Running XR` and `Connected` and looks entirely healthy. A GPU OOM in Isaac Sim can take
+the runtime's device down with it, which is how fault 2 turned into hours of chasing a
+blank screen. **Check `grep -c DEVICE_LOST` in the newest
+`~/.cloudxr/logs/cxr_server.*.log` before suspecting this repo**, and restart CloudXR;
+it cannot recover in place.
+
+**`--vr-scripted-test` could never have found fault 4.** It calls `snapshot.update()`
+directly, so it proves the conversion, the solver and PhysX and says *nothing* about how
+a pose reaches the snapshot -- which is exactly where every one of these faults lived.
+`--vr-emulate` exists for that gap: it drives the real `TeleopManager` through the
+extension's own `set_debug_tracking(True)`, so the clutch, trigger and thumbstick travel
+the same observer path a Quest uses, with no headset and no CloudXR. Two seams are real
+and handled rather than papered over -- `_DebugControllerSnapshot` carries only
+`inputs` and never a `grip_pose`, so the pose comes from the schedule; and the extension
+exposes setters for trigger, thumbstick and clicks but **none for squeeze**, which is
+this project's motion clutch, so the harness sets that field directly.
+
 ### What is still assumed, and what is not done
 
 - **The joint limits**, though far less so than the Arctos's -- upstream publishes
@@ -2087,6 +2250,15 @@ spill is 60 mm across and sits inside the 0.30 m band the arm covers in front of
 itself, which is exactly the constraint that section describes.
 
 ## Known unfinished
+
+`--vr --cloudxr` on the PAROL6 gives a correct stereo picture and **an arm that cannot
+be driven**: `TeleopManager` reports `callbacks=0` for both the head and the controller
+observer. Four faults were found and three fixed on the way to that; the whole chain,
+what it rules out, and the two lessons that outlive it are in "VR over CloudXR: the
+picture is live and the arm is not" above. `--vr-emulate` is the headset-free check that
+bounds it -- it drives the real `TeleopManager` and passes at 650 callbacks, so
+everything downstream of the tracking session is known good.
+
 
 `--cable-test` is a scripted side-approach pinch and lift on the cable's end
 connector. **It does not pass**, and it is deliberately not part of canonical

@@ -274,16 +274,21 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cube",
         action=argparse.BooleanOptionalAction,
-        # None means "decide from the run": on for a live session, off for the two
-        # runs that assert on measured numbers. Passing --cube explicitly is what
-        # tells those two apart from an operator who actually wants it there.
-        default=None,
+        # **Opt-in, never automatic.** It used to be on for any live session, and at
+        # this flag's own default azimuth of 0 deg the cube lands at world
+        # (0.155, 0.000) -- inside SINK_OPENING_X (-0.2620..0.2289) and
+        # SINK_OPENING_Y (-0.6647..0.0551), i.e. squarely over the sink. It drops
+        # 185 mm into the basin, verify_grasp_cube reads that as the
+        # discarded-collider trap, and every live session died before it started.
+        # Nothing in this cell needs the cube -- the task here is the spill.
+        default=False,
         help=(
             "spawn a free rigid cube on the work surface for the jaws to pick up. Sized to "
             "the SSG-48's measured 0.0474 m fingertip gap and massed at the vendor's 1 kg "
-            "payload claim. ON by default for a live session; --no-cube leaves the work "
-            "zone empty. Off automatically under --scripted-test / --axis-check, whose "
-            "numbers are asserted and have to stay reproducible"
+            "payload claim. OFF unless asked for. Note --cube-azimuth defaults to 0 deg, "
+            "which puts it over the sink opening and into the basin; pass an azimuth that "
+            "clears SINK_OPENING_Y, e.g. --cube-azimuth -45. Refused under "
+            "--scripted-test / --axis-check, whose numbers are asserted"
         ),
     )
     parser.add_argument(
@@ -442,6 +447,77 @@ def _parse_args() -> argparse.Namespace:
             "and the rail exactly as the live path does. Exits non-zero on failure"
         ),
     )
+    # Resolved against XR_EYE_POSITION/XR_LOOK_AT in _validate_args, the way the
+    # B601 resolves its own per-scene defaults: the constants are declared beside
+    # _configure_xr_view, a long way below this parser.
+    parser.add_argument(
+        "--vr-emulate",
+        action="store_true",
+        help=(
+            "drive the arm through the REAL TeleopManager with emulated controller "
+            "input -- no headset, no CloudXR, no display. Uses the extension's own "
+            "debug-tracking mode, so the clutch, trigger and thumbstick travel the "
+            "same observer path a Quest uses. This is the only check that covers the "
+            "TeleopManager -> snapshot plumbing; --vr-scripted-test bypasses it and "
+            "feeds the snapshot directly. Asserts and exits non-zero"
+        ),
+    )
+    parser.add_argument(
+        "--xr-eye-position",
+        nargs=3,
+        type=float,
+        default=None,
+        metavar=("X", "Y", "Z"),
+        help=(
+            "where the operator's eyes end up after the live headset calibration. "
+            "Defaults to XR_EYE_POSITION, roughly where a person would stand at this "
+            "counter. The first thing to nudge if the view is wrong for where you are "
+            "physically standing"
+        ),
+    )
+    parser.add_argument(
+        "--xr-look-at",
+        nargs=3,
+        type=float,
+        default=None,
+        metavar=("X", "Y", "Z"),
+        help="world point the yaw-only calibrated XR view faces. Defaults to XR_LOOK_AT",
+    )
+    parser.add_argument(
+        "--xr-render-quality",
+        choices=("performance", "balanced", "quality", "off"),
+        default="balanced",
+        metavar="PRESET",
+        help=(
+            "XR render preset. **Not the B601's 'quality'.** Paired with a 0.9 scale "
+            "that asked for a 4096x3584 swapchain per eye and killed this cell with "
+            "ERROR_OUT_OF_DEVICE_MEMORY on the 8 GB dev card -- the bench scene "
+            "survived it, the kitchen counter plus a GPU PBD spill plus CloudXR's own "
+            "~2 GB does not. 'off' uses the stage's own render settings"
+        ),
+    )
+    parser.add_argument(
+        "--xr-resolution-scale",
+        type=float,
+        default=0.5,
+        metavar="SCALE",
+        help=(
+            "per-eye resolution multiplier (default: 0.5). Pixel cost is quadratic, so "
+            "0.5 against the B601's 0.9 is 31%% of the swapchain. Raise it until the "
+            "stream looks right or the run OOMs -- the omni.rtx error names the exact "
+            "resolution it failed to allocate, which is the number to size against"
+        ),
+    )
+    parser.add_argument(
+        "--calibration-timeout",
+        type=float,
+        default=30.0,
+        metavar="SEC",
+        help=(
+            "wait this long for a valid headset pose, and then for a valid right "
+            "controller pose, before giving up with the tracking diagnostics"
+        ),
+    )
     parser.add_argument(
         "--record",
         type=Path,
@@ -563,16 +639,38 @@ sys.stdout.reconfigure(line_buffering=True)
 
 from isaacsim import SimulationApp  # noqa: E402
 
+# **The experience decides whether XR exists at all**, and this was the whole fault.
+# The full experience only *registers* `omni.kit.xr.core` and never starts it -- the
+# Kit log says `[ext: omni.kit.xr.core-109.0.0] registered` with no matching
+# `startup` -- so `_start_stereo_xr()` cannot even import XRCore and the run dies
+# with `ModuleNotFoundError: No module named 'omni.kit.xr'`. That reads like a broken
+# install and is really the wrong .kit file. `12a653c` ported `_start_stereo_xr` from
+# the B601 and left this line, the one directly above it in the reference, behind.
+#
+# `--vr-scripted-test` joins the XR experience rather than staying on the desktop
+# one, exactly as the B601 keeps both of its headless checks there "so nothing
+# already verified changes". It returns before the `if ARGS.vr:` block and never
+# calls `_start_stereo_xr()`, so it needs no headset and no CloudXR -- which makes it
+# the only automated proof that this cell composes under the XR experience at all.
+DESKTOP_EXPERIENCE = "/isaac-sim/apps/isaacsim.exp.full.kit"
+XR_EXPERIENCE = "/isaac-sim/apps/isaacsim.exp.base.xr.vr.kit"
+_WANT_XR = ARGS.vr or ARGS.vr_scripted_test or ARGS.vr_emulate
+
 simulation_app = SimulationApp(
     {
         "headless": ARGS.headless,
+        # XR stereo submission is owned by the VR experience. Keep the renderer on
+        # its ordinary Vulkan path -- the B601's note is that MinimalRendering suits
+        # a desktop loop but can leave the XR compositor unbound.
         "renderer": "RaytracedLighting",
-        "width": 1280,
-        "height": 720,
+        # Under XR these are per-eye pixels going through the CloudXR encoder, not a
+        # desktop window, so they are the reference's smaller pair.
+        "width": 960 if _WANT_XR else 1280,
+        "height": 540 if _WANT_XR else 720,
         "multi_gpu": False,
         "limit_cpu_threads": 8,
     },
-    experience="/isaac-sim/apps/isaacsim.exp.full.kit",
+    experience=XR_EXPERIENCE if _WANT_XR else DESKTOP_EXPERIENCE,
 )
 
 import numpy as np  # noqa: E402
@@ -739,8 +837,12 @@ def _validate_args(mount: Parol6MountConfig) -> None:
     # it cost to make them reproducible in the first place -- a loose 1 kg body the
     # arm can collide with is exactly the kind of thing that would move them without
     # ever being suspected. Asked for explicitly, it is refused rather than ignored.
-    if ARGS.vr_scripted_test:
+    if ARGS.vr_scripted_test or ARGS.vr_emulate:
         ARGS.vr = True
+    if ARGS.vr_emulate and ARGS.vr_scripted_test:
+        raise SystemExit("--vr-emulate and --vr-scripted-test are two different checks; run one")
+    if ARGS.vr_emulate and ARGS.cloudxr:
+        raise SystemExit("--vr-emulate needs no CloudXR: it emulates the controller, not the runtime")
     if ARGS.vr and (ARGS.scripted_test or ARGS.axis_check):
         raise SystemExit(
             "--vr cannot be combined with --scripted-test or --axis-check: both replay a "
@@ -749,15 +851,30 @@ def _validate_args(mount: Parol6MountConfig) -> None:
         )
     if ARGS.cloudxr and not ARGS.vr:
         raise SystemExit("--cloudxr only means anything with --vr")
-    if ARGS.vr and ARGS.no_render and not ARGS.vr_scripted_test:
+    if ARGS.vr and ARGS.no_render and not (ARGS.vr_scripted_test or ARGS.vr_emulate):
         raise SystemExit(
             "--vr cannot be combined with --no-render: live XR has to render frames "
             "for the headset. --vr-scripted-test is the headless path"
         )
+    ARGS.xr_eye_position = tuple(
+        float(v) for v in (ARGS.xr_eye_position or XR_EYE_POSITION)
+    )
+    ARGS.xr_look_at = tuple(float(v) for v in (ARGS.xr_look_at or XR_LOOK_AT))
+    if not np.isfinite(ARGS.xr_eye_position).all() or not np.isfinite(ARGS.xr_look_at).all():
+        raise SystemExit("--xr-eye-position and --xr-look-at must be finite")
+    if ARGS.xr_eye_position == ARGS.xr_look_at:
+        raise SystemExit(
+            "--xr-eye-position and --xr-look-at cannot be the same point: the anchor "
+            "yaw is taken from the vector between them and would be undefined"
+        )
+    if ARGS.calibration_timeout <= 0.0:
+        raise SystemExit("--calibration-timeout must be positive")
+    if not 0.0 < ARGS.xr_resolution_scale <= 1.0:
+        raise SystemExit("--xr-resolution-scale must be in (0, 1]")
     # --vr-scripted-test asserts on measured numbers too, so it joins the set that
     # keeps the work zone empty. A loose 1 kg cube the arm can collide with is exactly
     # the kind of thing that moves those numbers without ever being suspected.
-    scripted = ARGS.scripted_test or ARGS.axis_check or ARGS.vr_scripted_test
+    scripted = ARGS.scripted_test or ARGS.axis_check or ARGS.vr_scripted_test or ARGS.vr_emulate
     if ARGS.spill and scripted:
         raise SystemExit(
             "--spill cannot be combined with --scripted-test or --axis-check. Both assert "
@@ -766,10 +883,6 @@ def _validate_args(mount: Parol6MountConfig) -> None:
             "Use kitchen_spill_check.py to check the wiping itself -- it needs no arm"
         )
     if ARGS.spill:
-        # They share the annulus, and the arm should be reaching for the sponge rather
-        # than picking its way around a 1 kg payload proxy. Explicit --cube still wins.
-        if ARGS.cube is None:
-            ARGS.cube = False
         # Constructed here so a bad placement is a clean CLI error, minutes before the
         # URDF build and the import rather than after them.
         _sponge_config().validate_placement(mount)
@@ -790,7 +903,7 @@ def _validate_args(mount: Parol6MountConfig) -> None:
             "on measured numbers taken in an empty work zone, and a 1 kg body the arm can "
             "collide with would move them silently"
         )
-    ARGS.cube = (ARGS.cube is None and not scripted) or bool(ARGS.cube)
+    ARGS.cube = bool(ARGS.cube)
     if ARGS.cube:
         # Constructed here so a bad size or placement is a clean CLI error, minutes
         # before the URDF build and the import rather than after them.
@@ -1319,7 +1432,24 @@ def _run_gamepad_session(
             return
         should_render = render and physics_step % ARGS.render_every == 0
         world.step(render=should_render)
-        if not should_render:
+        # **On --vr this is not optional, and its absence is why the arm was dead.**
+        # `TeleopManager._on_update` -- the ONLY thing that ever calls the head or
+        # controller observers -- is registered against
+        # `omni.kit.app.GLOBAL_EVENT_UPDATE`, and `world.step()` does not dispatch
+        # that event at any render cadence. At the default --render-every 1,
+        # `should_render` is True on every tick, so the old `if not should_render`
+        # guard meant `simulation_app.update()` was never reached and the observers
+        # never fired for the whole session: a perfect stereo picture attached to an
+        # arm that cannot be driven.
+        #
+        # Measured by A/B on --vr-emulate, same schedule, one line the difference:
+        #
+        #   world.step() + simulation_app.update()  -> 650 callbacks, arm tracks
+        #   world.step() alone                      -> 0 callbacks in every phase
+        #
+        # Scoped to ARGS.vr so the gamepad and keyboard paths keep their recorded
+        # numbers -- they read input through carb, not through this event.
+        if not should_render or ARGS.vr:
             simulation_app.update()
         if ARGS.debug_input and now - last_debug >= 1.0:
             last_debug = now
@@ -1505,12 +1635,32 @@ def _axis_label(vector) -> str:
     return f"{names[best]} ({scores[best]:.2f} pure)"
 
 
-# Where the operator's eyes end up, and what they face. Chosen for this cell: the
-# arm stands on a rail at x=0.375 facing the counter (world -X), so this is roughly
-# where a person would stand at the counter, at standing height, looking at the work
-# band along its front edge.
-XR_EYE_POSITION = (1.15, 0.0, 1.55)
-XR_LOOK_AT = (0.18, 0.0, 0.95)
+# Where the operator's eyes end up, and what they face. **Derived from the mount,
+# not chosen.** The shoulder sits at world (0.375, 0.000, 0.927) and the arm is yawed
+# 180 deg, so it faces world -X; its work band is world x 0.17..0.34, y -0.25..+0.25
+# on a counter top at z 0.927. Facing -X with +Z up puts the arm's own LEFT at world
+# -Y and its REAR at world +X, so a left-rear three-quarter view is
+#
+#     eye = shoulder + (+0.40 rear, -0.35 left, +0.35 up)
+#
+# 0.64 m from the shoulder on the diagonal. The first version of these numbers stood
+# the operator 0.78 m straight back and 0.62 m up, dead centre in Y, and read as
+# "far, top left" from the headset -- too far to work in and, because the seed below
+# used to set position only, at whatever heading the operator happened to be facing.
+# These are the *defaults* for --xr-eye-position and --xr-look-at; _validate_args
+# resolves the flags against them, so the view is tunable without a rebuild.
+XR_EYE_POSITION = (0.70, -0.55, 1.30)
+XR_LOOK_AT = (0.20, 0.0, 1.00)
+
+# **The seeded anchor is a FLOOR origin, not an eye.** CloudXR reports a
+# stage/floor-relative head pose, so the operator's own standing height stacks on
+# top of whatever the anchor is set to: seeding the anchor at eye height 1.28 put
+# them ~1.5 m higher again, reported from the headset as "right above the bot".
+# The calibrated path never has this problem -- compute_xr_anchor() subtracts the
+# measured head position -- so this constant only exists for the seed, which by
+# definition runs before any head pose is available. Subtracting it keeps
+# --xr-eye-position meaning the same thing on both paths.
+ASSUMED_STANDING_EYE_M = 1.55
 
 
 def _start_stereo_xr() -> None:
@@ -1535,7 +1685,9 @@ def _start_stereo_xr() -> None:
         from omni.kit.xr.core import XRCore, XRSettings
     except (ImportError, RuntimeError) as exc:
         raise RuntimeError(
-            "Isaac Sim XR Core is unavailable; this build cannot drive a headset"
+            f"Isaac Sim XR Core is unavailable under {XR_EXPERIENCE}. The desktop "
+            "experience does not load omni.kit.xr at all, so this usually means the "
+            "wrong .kit file was selected rather than a broken install"
         ) from exc
 
     extension_manager = omni.kit.app.get_app().get_extension_manager()
@@ -1567,14 +1719,45 @@ def _start_stereo_xr() -> None:
 
     xr_settings.set_setting("persistent/activeProfile", "vr")
     xr_settings.set_setting(("profile/persistent/system/display", "vr"), "OpenXR")
-    xr_settings.set_setting(("profile/persistent/renderQuality", "vr"), "quality")
+    # **These two are a VRAM budget, not a taste setting**, and they are the one
+    # place the B601's numbers must not be copied. Its "quality" + 0.9 asked for a
+    # 4096x3584 RGBA8 swapchain *per eye*; the bench scene fits that on the 8 GB dev
+    # card and this cell does not, because CloudXR's own runtime already holds ~2 GB
+    # and --spill puts a PBD fluid on the same GPU. Measured: two identical runs
+    # reached "Running XR" and "OpenXR: Connected", then died 72 s in inside
+    # CreateRtxHydraEngineWithFlags with
+    #
+    #   [omni.rtx] Out of GPU memory allocating resource 'XR Shareable Swapchain
+    #   Texture - display: hmdRight aov: LdrColor resolution: 4096 x 3584 ...'
+    #   VkResult: ERROR_OUT_OF_DEVICE_MEMORY
+    #
+    # and a crash report tagged gpuOutOfMemory='oom'. Note the failure is a *crash*,
+    # not an exception -- Kit dies in the renderer, so nothing here can catch it and
+    # the only defence is not asking for the allocation in the first place.
+    xr_settings.set_setting(
+        ("profile/persistent/renderQuality", "vr"), ARGS.xr_render_quality
+    )
     xr_settings.set_setting(("profile/persistent/device/requestQuadviewMode", "vr"), False)
-    xr_settings.set_setting(("profile/persistent/render/resolutionMultiplier", "vr"), 0.9)
+    xr_settings.set_setting(
+        ("profile/persistent/render/resolutionMultiplier", "vr"),
+        float(ARGS.xr_resolution_scale),
+    )
     xr_settings.set_setting("enabled", False)
     simulation_app.update()
     xr_settings.set_setting("enabled", True)
 
-    print("[parol6_teleop] starting stereo XR display (waiting for headset frames)", flush=True)
+    print(
+        "[parol6_teleop] starting stereo XR display (waiting for headset frames); "
+        f"renderQuality={ARGS.xr_render_quality} resolutionMultiplier="
+        f"{float(ARGS.xr_resolution_scale):.2f}"
+        + (
+            " -- note --spill puts a PBD fluid on the same GPU as the stereo "
+            "swapchains and CloudXR's runtime"
+            if ARGS.spill
+            else ""
+        ),
+        flush=True,
+    )
 
     def _waiting() -> bool:
         message = str(carb.settings.get_settings().get("/xr/status/message") or "")
@@ -1614,10 +1797,63 @@ def _configure_xr_view(manager, head_snapshot, world, *, render: bool) -> None:
 
     Without this the XR anchor sits at the world origin, which for this cell is
     inside the counter. Calibrated from the live headset pose so that wherever the
-    operator is physically standing becomes ``XR_EYE_POSITION`` looking at
-    ``XR_LOOK_AT``.
+    operator is physically standing becomes ``--xr-eye-position`` looking at
+    ``--xr-look-at``.
+
+    **Seed first, calibrate second, and never die with the operator inside a
+    cabinet.** The B601 waits for a head pose before touching the anchor at all,
+    which is safe *on its stage* -- a bare table in open space, where
+    ``TeleopManager``'s default anchor at the world origin still shows you the room.
+    It is not safe here. Measured off a live session:
+
+        [Teleop][Anchor] Created at '/World/XRAnchor', pos=(0.0, 0.0, 0.0), mode=fixed
+        [parol6_teleop] OpenXR: Connected
+        (no "XR view calibrated" line ever printed)
+
+    The origin of this cell is floor level directly under the counter body, so from
+    the instant the stereo display comes up until a head pose arrives the operator
+    is inside solid geometry looking at black -- and if the head observer never
+    fires, the old code spent the whole calibration timeout there and then raised,
+    which reads as "it connects and stays blank". Seeding the anchor at the
+    requested eye costs nothing, is strictly better than the origin however the
+    runtime reports head pose, and turns a fatal timeout into a usable session on a
+    slightly-off view. Same code as the B601, different scene, opposite outcome.
     """
-    deadline = time.monotonic() + 30.0
+    if manager.xr_anchor is None:
+        raise RuntimeError("TeleopManager connected without creating an XR anchor")
+    # **Seed the heading as well as the position.** Setting only the position leaves
+    # the anchor's rotation at identity, so the operator's world heading is whatever
+    # direction they happen to be physically facing -- which is why the seeded view
+    # was reported as being off to the "left" even though eye and look_at are both on
+    # y=0. A yaw-only rotation about Z, taken straight from the eye->look_at bearing,
+    # is defined without needing a head pose at all. The full calibration below still
+    # supersedes it the moment one arrives; this is the floor, not the answer.
+    # set_anchor_rot takes XYZW -- the B601 reads its yaw back as
+    # 2*atan2(q[2], q[3]), which is z and w.
+    bearing = np.arctan2(
+        ARGS.xr_look_at[1] - ARGS.xr_eye_position[1],
+        ARGS.xr_look_at[0] - ARGS.xr_eye_position[0],
+    )
+    manager.xr_anchor.set_anchor_rot(
+        (0.0, 0.0, float(np.sin(bearing / 2.0)), float(np.cos(bearing / 2.0)))
+    )
+    seed = (
+        float(ARGS.xr_eye_position[0]),
+        float(ARGS.xr_eye_position[1]),
+        float(ARGS.xr_eye_position[2]) - ASSUMED_STANDING_EYE_M,
+    )
+    manager.set_xr_anchor_pos(seed)
+    print(
+        f"[parol6_teleop] XR anchor seeded at {tuple(round(v, 3) for v in seed)} "
+        f"(eye {ARGS.xr_eye_position} less the assumed {ASSUMED_STANDING_EYE_M} m "
+        "standing height, because the runtime's head pose is floor-relative) facing "
+        f"{ARGS.xr_look_at} (bearing {np.degrees(bearing):+.1f} deg) so the operator is "
+        "never at the world origin, which in this cell is inside the counter; refining "
+        "from the live headset pose next",
+        flush=True,
+    )
+
+    deadline = time.monotonic() + ARGS.calibration_timeout
     while simulation_app.is_running():
         if (
             head_snapshot.raw_position is not None
@@ -1626,8 +1862,8 @@ def _configure_xr_view(manager, head_snapshot, world, *, render: bool) -> None:
             position, orientation = compute_xr_anchor(
                 head_snapshot.raw_position,
                 head_snapshot.raw_orientation_xyzw,
-                XR_EYE_POSITION,
-                XR_LOOK_AT,
+                ARGS.xr_eye_position,
+                ARGS.xr_look_at,
             )
             if manager.xr_anchor is None:
                 raise RuntimeError("TeleopManager connected without creating an XR anchor")
@@ -1635,19 +1871,244 @@ def _configure_xr_view(manager, head_snapshot, world, *, render: bool) -> None:
             # the current raw head pose exactly at the requested eye.
             manager.xr_anchor.set_anchor_rot(tuple(float(v) for v in orientation))
             manager.set_xr_anchor_pos(tuple(float(v) for v in position))
+            yaw_deg = np.degrees(2.0 * np.arctan2(orientation[2], orientation[3]))
             print(
-                f"[parol6_teleop] XR view calibrated: eye={XR_EYE_POSITION} "
-                f"look_at={XR_LOOK_AT} anchor={tuple(np.round(position, 4))}",
+                f"[parol6_teleop] XR view calibrated: eye={ARGS.xr_eye_position} "
+                f"look_at={ARGS.xr_look_at} anchor={tuple(np.round(position, 4))} "
+                f"yaw={yaw_deg:+.1f}deg",
                 flush=True,
             )
             return
+        _pump_teleop_observers(world, render=render)
         if time.monotonic() >= deadline:
-            raise RuntimeError(
-                "Timed out waiting for a valid headset pose to calibrate the XR view: "
+            # Not fatal any more -- the seeded anchor above is already a usable
+            # viewpoint, and killing a connected headset over a missing head pose
+            # throws away a working session for a view that is merely uncalibrated.
+            print(
+                "[parol6_teleop] WARNING: no valid headset pose after "
+                f"{ARGS.calibration_timeout:.0f}s, so the XR view keeps the seeded "
+                f"anchor at {ARGS.xr_eye_position} and is NOT calibrated to where you "
+                "are standing. Diagnostics: "
                 f"callbacks={head_snapshot.callback_count} "
-                f"state={head_snapshot.last_tracking_state}"
+                f"state={head_snapshot.last_tracking_state}",
+                flush=True,
             )
-        world.step(render=render)
+            return
+
+
+def _wait_for_right_controller(snapshot, world, *, render: bool) -> None:
+    """Block until the right controller reports a valid grip pose.
+
+    Ported from ``rebot_vr_teleop``'s equivalent, which this path had dropped. Two
+    reasons it is not merely cosmetic:
+
+    * it keeps stepping with ``world.step(render=render)`` rather than idling, so XR
+      frames go on being submitted while the operator picks the controller up -- a
+      stalled stream at exactly this moment reads as a dead session;
+    * a headset that streams a picture but never delivers a *grip* pose otherwise
+      surfaces as "the arm does not respond to the clutch", with nothing said about
+      tracking. ``select_valid_grip_pose`` deliberately never substitutes the aim
+      pose, so this is a real and silent state.
+    """
+    deadline = time.monotonic() + ARGS.calibration_timeout
+    while simulation_app.is_running():
+        if snapshot.position is not None and snapshot.orientation is not None:
+            print(
+                "[parol6_teleop] right controller ready; hold right grip to engage "
+                "and rebase the tool target",
+                flush=True,
+            )
+            return
+        _pump_teleop_observers(world, render=render)
+        if time.monotonic() >= deadline:
+            # **Warn, never raise.** Killing a connected headset because the operator
+            # has not picked the controller up yet throws away a working stereo
+            # session, and that is exactly what it did: a live run reached
+            # "Running XR" and "OpenXR: Connected", then died here on
+            # "Timed out waiting for a valid right controller grip pose". The
+            # display and the tracking are separate concerns and only one of them
+            # is broken.
+            print(
+                "[parol6_teleop] WARNING: no valid right controller grip pose after "
+                f"{ARGS.calibration_timeout:.0f}s -- the picture is live but the arm "
+                "will not respond until one arrives. Diagnostics: "
+                f"callbacks={snapshot.callback_count} source={snapshot.pose_source} "
+                f"state={snapshot.last_tracking_state}",
+                flush=True,
+            )
+            return
+
+
+def _run_vr_emulated_test(world, controller, source, snapshot, tool, mount) -> int:
+    """Drive the arm through the REAL ``TeleopManager`` with emulated input.
+
+    **This is the check that covers the plumbing ``--vr-scripted-test`` skips.**
+    That test calls ``snapshot.update()`` directly, so it proves the conversion, the
+    solver and PhysX and says nothing about how a pose gets from the headset into the
+    snapshot. The live failure was entirely in that gap: the stereo display ran
+    perfectly while both observers reported ``callbacks=0``.
+
+    ``TeleopManager.set_debug_tracking(True)`` is the extension's own emulation mode.
+    It subscribes the same ``_on_update`` observer to
+    ``omni.kit.app.GLOBAL_EVENT_UPDATE`` and routes through ``_on_update_debug``,
+    which calls ``_notify_controller_inputs_observers`` exactly as the live path
+    does -- so the thing under test here is the real one.
+
+    Two seams are real and are handled rather than papered over:
+
+    * ``_DebugControllerSnapshot`` carries **only** ``inputs``; debug mode sources
+      pose from marker prims and never attaches a ``grip_pose``, so
+      ``select_valid_grip_pose`` would return None and nothing would move. The
+      observer below therefore takes the *inputs* from the manager (the path under
+      test) and supplies the *pose* from the schedule.
+    * The extension exposes setters for the trigger, thumbstick and clicks but
+      **none for squeeze**, which is this project's motion clutch. It is set on the
+      dataclass field directly, which is what a harness may do and shipped code
+      may not.
+    """
+    from isaacsim.replicator.teleop import CoordinateSystem, TeleopManager
+
+    identity_xyzw = (0.0, 0.0, 0.0, 1.0)
+    origin = np.array([0.0, 1.2, -0.4], dtype=np.float64)
+    state = {"delta": np.zeros(3, dtype=np.float64)}
+
+    manager = TeleopManager()
+    manager.set_coordinate_system(CoordinateSystem.ISAAC_SIM)
+
+    def observer(left_ctrl, right_ctrl) -> None:
+        left_inputs = getattr(left_ctrl, "inputs", None)
+        right_inputs = getattr(right_ctrl, "inputs", None)
+        snapshot.update(
+            _SyntheticVRController(
+                origin,
+                identity_xyzw,
+                stick=float(getattr(left_inputs, "thumbstick_x", 0.0)),
+            ),
+            _SyntheticVRController(
+                origin + state["delta"],
+                identity_xyzw,
+                trigger=float(getattr(right_inputs, "trigger_value", 0.0)),
+                squeeze=float(getattr(right_inputs, "squeeze_value", 0.0)),
+            ),
+        )
+
+    manager.add_controller_inputs_observer(observer)
+    manager.set_debug_tracking(True)
+    if not manager.debug_tracking_enabled:
+        raise RuntimeError("TeleopManager refused debug tracking; cannot emulate the controller")
+    print(
+        "[parol6_teleop] emulating the Quest through TeleopManager debug tracking: "
+        "inputs travel the real observer path, pose comes from the schedule",
+        flush=True,
+    )
+
+    physics_dt = float(world.get_physics_dt())
+    failures: list[str] = []
+    results: dict[str, dict] = {}
+
+    for label, ticks, spec in _vr_schedule():
+        start = _as_numpy(tool.get_world_poses()[0])[0].copy()
+        start_rail = controller.last_rail_position
+        before_callbacks = snapshot.callback_count
+        state["delta"] = np.asarray(spec["d"], dtype=np.float64)
+        manager.set_debug_thumbstick("left", x=float(spec.get("stick", 0.0)))
+        manager.set_debug_trigger("right", float(spec.get("trigger", 0.0)))
+        # No public setter exists for squeeze; see the docstring.
+        manager._debug_right_snapshot.inputs.squeeze_value = float(spec.get("squeeze", 0.0))
+        for _ in range(ticks):
+            controller.step(physics_dt)
+            _pump_teleop_observers(world, render=False)
+        end = _as_numpy(tool.get_world_poses()[0])[0]
+        results[label] = {
+            "moved": end - start,
+            "rail": controller.last_rail_position - start_rail,
+            "callbacks": snapshot.callback_count - before_callbacks,
+            "clutch": source.clutch_active,
+        }
+        print(
+            f"[parol6_teleop] emu phase={label:<16} moved=[{results[label]['moved'][0]:+.4f} "
+            f"{results[label]['moved'][1]:+.4f} {results[label]['moved'][2]:+.4f}] "
+            f"rail={results[label]['rail']:+.4f} callbacks={results[label]['callbacks']:<4} "
+            f"clutch={int(source.clutch_active)} ik_err={controller.last_ik_error:.2e}",
+            flush=True,
+        )
+
+    manager.set_debug_tracking(False)
+    manager.remove_controller_inputs_observer(observer)
+
+    def check(condition, message):
+        if not condition:
+            failures.append(f"FAIL: {message}")
+
+    # 1. **The assertion this whole mode exists for.** The live symptom was
+    # callbacks=0 with the display running; anything above zero means the
+    # TeleopManager -> observer -> snapshot path is intact.
+    total = snapshot.callback_count
+    check(
+        total > 0,
+        "TeleopManager never invoked the controller observer (callbacks=0). The arm "
+        "cannot be driven no matter how good the picture is -- this is the live fault",
+    )
+    check(
+        all(r["callbacks"] > 0 for r in results.values()),
+        "the observer stopped firing partway through: "
+        + ", ".join(f"{k}={v['callbacks']}" for k, v in results.items() if v["callbacks"] == 0),
+    )
+    # 2. The clutch still gates motion through this path.
+    check(
+        float(np.linalg.norm(results["idle_unclutched"]["moved"])) < 0.002,
+        f"the arm moved {np.linalg.norm(results['idle_unclutched']['moved']) * 1000:.1f} mm "
+        "with the clutch OUT",
+    )
+    # 3. The mount rotation, end to end: OpenXR +X must reach world -Y.
+    hand = results["hand_+X"]["moved"]
+    check(
+        hand[1] < -0.01,
+        f"a hand movement along OpenXR +X moved the tool {hand[1]:+.4f} m in world Y; "
+        "it must be NEGATIVE",
+    )
+    # 4. And the control: a yaw about Z cannot change the vertical axis.
+    check(
+        results["hand_up"]["moved"][2] > 0.01,
+        f"raising the hand moved the tool {results['hand_up']['moved'][2]:+.4f} m in world Z",
+    )
+    # 5. The left thumbstick reaches the rail through the manager's own inputs.
+    check(
+        abs(results["rail_+"]["rail"]) > 0.05,
+        f"the emulated left thumbstick moved the carriage {results['rail_+']['rail']:+.4f} m; "
+        "the rail channel is not reaching the controller",
+    )
+
+    for line in failures:
+        print(line, flush=True)
+    if failures:
+        print(f"FAIL: parol6 vr-emulate -- {len(failures)} check(s) failed", flush=True)
+        return 1
+    print(
+        f"PASS: parol6 vr-emulate -- TeleopManager delivered {total} controller "
+        "callbacks through its real observer path; the clutch gates motion, the 180 "
+        "degree mount rotation is applied, and the thumbstick drives the rail",
+        flush=True,
+    )
+    return 0
+
+
+def _pump_teleop_observers(world, *, render: bool) -> None:
+    """Advance the sim AND dispatch Kit's global update event.
+
+    **This is what makes the head and controller observers fire at all.**
+    ``TeleopManager._on_update`` is registered with
+    ``carb.eventdispatcher ... observe_event(omni.kit.app.GLOBAL_EVENT_UPDATE)``
+    and is the only thing that ever calls ``_notify_head_observers`` or
+    ``_notify_controller_inputs_observers``. Stepping physics alone does not
+    dispatch that event -- ``rebot_vr_teleop`` records the same fact for its
+    reduced-render cadence -- so a wait loop built only on ``world.step()`` can
+    spin its whole timeout while the observers are never invoked once. Measured
+    on a live headset: ``callbacks=0`` for both head and controller after 30 s,
+    with the stereo display running perfectly the whole time.
+    """
+    world.step(render=render)
+    simulation_app.update()
 
 
 def _run_vr_scripted_test(world, controller, source, snapshot, tool, mount) -> int:
@@ -2804,6 +3265,8 @@ def main() -> int:
     try:
         if ARGS.vr_scripted_test:
             return _run_vr_scripted_test(world, controller, vr_source, vr_snapshot, tool, mount)
+        if ARGS.vr_emulate:
+            return _run_vr_emulated_test(world, controller, vr_source, vr_snapshot, tool, mount)
         if ARGS.vr:
             from isaacsim.replicator.teleop import (
                 CoordinateSystem,
@@ -2834,11 +3297,18 @@ def main() -> int:
             # Without this the anchor sits at the world origin, which in this cell
             # is inside the counter.
             _configure_xr_view(manager, head_snapshot, world, render=render)
+            _wait_for_right_controller(vr_snapshot, world, render=render)
         if ARGS.axis_check:
             return _run_axis_check(world, controller, robot, tool, dof_names, q_home, render)
         if ARGS.scripted_test:
             return _run_scripted_test(world, controller, robot, tool, mount, dof_names)
-        if not ARGS.headless:
+        if not ARGS.headless and not ARGS.vr:
+            # **Not on the XR path.** Once the stereo display is up the operator's
+            # eyes come from the XR anchor, and re-aiming Kit's persp camera under
+            # it is at best pointless. The B601 reaches its own desktop-camera call
+            # only from the keyboard and gamepad sessions, both of which return
+            # before _start_stereo_xr(); this branch sits after it, so it needs the
+            # guard the reference gets from its control flow.
             from isaacsim.core.utils.viewports import set_camera_view
 
             # The eye stays out in the room; the target follows the yaw onto the
