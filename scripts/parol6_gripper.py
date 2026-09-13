@@ -160,6 +160,33 @@ MEASURED_TIP_GAP_M = 0.0474
 MEASURED_JAW_ROOT_Z_M = -0.0543
 MEASURED_JAW_TIP_Z_M = -0.1052
 MEASURED_JAW_PAD_SPAN_M = MEASURED_JAW_ROOT_Z_M - MEASURED_JAW_TIP_Z_M
+
+# **How deep an object can actually go in, which is NOT the pad span above.**
+#
+# ``MEASURED_JAW_PAD_SPAN_M`` is the finger mesh's own Z-extent -- how much *finger*
+# there is. It says nothing about how far a block can be inserted between the
+# fingers, because the gripper BODY hangs into that space. Slicing
+# ``ssg48_body_simplified.stl`` inside the slot (|y| <= 23.5 mm):
+#
+#     x band (mm)      body underside z (mm)    insertion available (mm)
+#     +-0 .. 5         -67.05                   38.18   <- the central drive boss
+#     +-5 .. 15         -8.00                   97.23
+#     +-15 .. 35       -53.80                   51.43
+#
+# Anything crossing the tool's X centreline meets the boss, so 38.18 mm is the real
+# limit for a block like the sponge. The 51.43 mm off-centreline figure is the
+# coincidence that made the 50.9 mm pad span *look* like a grip depth.
+#
+# **Substituting one for the other made every legal sponge ungraspable**, because
+# ``SpongeConfig.protrusion`` was ``height - pad_span``, so the insertion it demanded
+# was 50.90 mm for ANY height -- 12.72 mm more than exists. Five autonomous grasps
+# failed on a pose that could not be reached. Same class as the COM-vs-origin
+# Jacobian substitution CLAUDE.md records: two real measurements of two different
+# things, swapped.
+MEASURED_USABLE_GRIP_DEPTH_M = -MEASURED_JAW_TIP_Z_M - 0.06705
+# What to design against. Six millimetres under the boss, so a grasp that arrives a
+# little low does not drive the object into it.
+SAFE_GRIP_DEPTH_M = 0.0320
 # Read out of the xacro and asserted against it, rather than transcribed blind.
 UPSTREAM_JAW_TRAVEL_M = 0.024
 UPSTREAM_TCP_OFFSET_M = 0.105

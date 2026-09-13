@@ -35,6 +35,7 @@ testable.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import sys
@@ -348,6 +349,137 @@ def _parse_args() -> argparse.Namespace:
             "--axis-check: PBD runs on the GPU and is not reproducible run to run, while "
             "both of those assert on measured numbers. Prove the sponge first with "
             "kitchen_spill_check.py, which needs no arm at all"
+        ),
+    )
+    parser.add_argument(
+        "--auto-clean",
+        action="store_true",
+        help=(
+            "drive the wipe autonomously from a waypoint plan instead of a pad. Implies "
+            "--spill. The arm grabs the sponge and runs a fan of strokes over each patch, "
+            "through the same absolute-pose seam VR uses, so the IK, the orientation "
+            "floor and the jaws are the code a human already drives. Reports the score "
+            "rather than asserting it: PBD is not reproducible run to run"
+        ),
+    )
+    parser.add_argument(
+        "--auto-skip-grasp",
+        action="store_true",
+        help=(
+            "start the plan already at the spill, omitting the four grasp waypoints. "
+            "The jaws stay empty, so the strokes sweep rather than push and the score "
+            "will not move -- this is for watching the wipe MOTION, not for measuring "
+            "a wipe. The grasp does not currently succeed anyway: the jaw opening "
+            "narrows above the fingertips, so a 36 mm sponge that passes the tip-gap "
+            "validation still cannot be entered to the full pad span"
+        ),
+    )
+    parser.add_argument(
+        "--auto-loop",
+        action="store_true",
+        help=(
+            "repeat the plan instead of exiting when it finishes, so the window stays "
+            "open. Scores are reported per cycle and drift downward as the spill is "
+            "consumed, which is real; nothing is reseeded between cycles"
+        ),
+    )
+    parser.add_argument(
+        "--auto-strokes",
+        type=int,
+        default=3,
+        metavar="N",
+        help=(
+            "how many laterally offset strokes to run per patch (default 3). Repeating "
+            "ONE stroke is measurably worthless -- kitchen_spill_check reports the "
+            "identical 47.2%% liquid after each of its four -- because the leftovers "
+            "escape past both ends of the sponge's 90 mm band. Fanned centre-out"
+        ),
+    )
+    parser.add_argument(
+        "--auto-stroke-step",
+        type=float,
+        default=0.060,
+        metavar="M",
+        help=(
+            "lateral spacing between those strokes (default 0.060). Two thirds of the "
+            "sponge's 90 mm band, so consecutive strokes overlap rather than leaving a "
+            "ridge between them"
+        ),
+    )
+    parser.add_argument(
+        "--co-drive",
+        action="store_true",
+        help=(
+            "shared control: you keep the pad, and a sweep can be handed to the "
+            "running session by writing --co-drive-file. It takes the arm until the "
+            "plan finishes, then hands it straight back. Pair it with --debug-input, "
+            "which already prints the measured tool pose and the leftovers' extent "
+            "once a second. Implies --spill"
+        ),
+    )
+    parser.add_argument(
+        "--co-drive-file",
+        default="scratchpad/codrive.json",
+        metavar="PATH",
+        help=(
+            "the command file polled while --co-drive runs (default "
+            "scratchpad/codrive.json, gitignored). Read once and deleted"
+        ),
+    )
+    parser.add_argument(
+        "--sponge-width",
+        type=float,
+        default=None,
+        metavar="M",
+        help=(
+            "override the sponge's pinch axis (default 0.030). What this buys is YAW "
+            "tolerance: the jaw slot is a measured constant 47.363 mm and the sponge is "
+            "90 mm long, so its corners jam at 7.45 deg when 36 mm wide and 11.52 deg "
+            "when 30 mm. It does NOT change the commanded descent -- protrusion and both "
+            "TCP heights are derived from height alone"
+        ),
+    )
+    parser.add_argument(
+        "--sponge-height",
+        type=float,
+        default=None,
+        metavar="M",
+        help=(
+            "override the sponge's height (default 0.075). This DOES move the descent: "
+            "protrusion is height less the jaws' 50.9 mm pad span, and it is both the "
+            "grasp and the wipe TCP height. SpongeConfig rejects anything under "
+            "MIN_SPONGE_HEIGHT_M"
+        ),
+    )
+    parser.add_argument(
+        "--sponge-radius",
+        type=float,
+        default=None,
+        metavar="M",
+        help=(
+            "override where the sponge sits, as a radius about the mount (default "
+            "0.180). With --sponge-azimuth, this is what separates 'the sponge is the "
+            "obstruction' from 'the arm cannot descend at that part of its workspace' "
+            "-- the wipe strokes descend cleanly at azimuth -31 deg while the grasp "
+            "does not at +55 deg"
+        ),
+    )
+    parser.add_argument(
+        "--sponge-azimuth",
+        type=float,
+        default=None,
+        metavar="DEG",
+        help="override the sponge's azimuth about the mount (default +55.0)",
+    )
+    parser.add_argument(
+        "--auto-grip-ticks",
+        type=int,
+        default=45,
+        metavar="N",
+        help=(
+            "ticks to hold still while the jaws close on the sponge (default 45). The "
+            "wrist arrives long before a prismatic jaw pair finishes travelling, and "
+            "lifting early is how a grasp reports success and drops the sponge"
         ),
     )
     parser.add_argument(
@@ -695,6 +827,20 @@ from parol6_robot import (  # noqa: E402
     build_parol6_urdf,
     build_parol6_usd,
 )
+from parol6_autonomy import (  # noqa: E402
+    DEFAULT_HOVER_HEIGHT_M,
+    DEFAULT_WIPE_SPEED_M_S,
+    AutonomyGamepad,
+    HandoverSource,
+    Waypoint,
+    WaypointSource,
+    grasp_at,
+    grasp_waypoints,
+    offset_strokes,
+    plan_clean,
+    tcp_z_for_wipe,
+    wipe_waypoints,
+)
 from parol6_scene import (  # noqa: E402
     WORK_ZONE_AZIMUTH_RAD,
     WORK_ZONE_KEEP_OUT_M,
@@ -723,12 +869,17 @@ from kitchen_spill import (  # noqa: E402
     SpillConfig,
     build_dirt,
     build_spill,
+    leftovers_on_counter,
     read_particle_positions,
     sink_score,
+    stroke_for,
+    stroke_from_points,
     verify_dirt_settled,
     verify_particles_are_live,
     verify_spill_settled,
 )
+from omni.physx import get_physx_scene_query_interface  # noqa: E402
+from parol6_gripper import MEASURED_JAW_PAD_SPAN_M, MEASURED_TIP_GAP_M  # noqa: E402
 from parol6_sponge import SpongeConfig, build_sponge, verify_sponge  # noqa: E402
 from parol6_rail import DEFAULT_TRAVEL as RAIL_TRAVEL_M  # noqa: E402
 from parol6_record import DemoRecorder, action_vector, observation  # noqa: E402
@@ -875,6 +1026,21 @@ def _validate_args(mount: Parol6MountConfig) -> None:
     # keeps the work zone empty. A loose 1 kg cube the arm can collide with is exactly
     # the kind of thing that moves those numbers without ever being suspected.
     scripted = ARGS.scripted_test or ARGS.axis_check or ARGS.vr_scripted_test or ARGS.vr_emulate
+    if ARGS.co_drive:
+        # Same reason as --auto-clean: there is nothing to hand a sweep plan
+        # about without a spill and a sponge in the scene.
+        ARGS.spill = True
+    if ARGS.auto_clean:
+        # Implied rather than required: the plan is built entirely from the spill's
+        # own measured geometry, so there is nothing to wipe without one.
+        ARGS.spill = True
+    if ARGS.auto_clean and scripted:
+        raise SystemExit(
+            "--auto-clean cannot be combined with --scripted-test or --axis-check: "
+            "those replay a fixed stick schedule through the stick path, and this "
+            "drives the absolute-pose path instead. They would fight over the same "
+            "controller"
+        )
     if ARGS.spill and scripted:
         raise SystemExit(
             "--spill cannot be combined with --scripted-test or --axis-check. Both assert "
@@ -998,8 +1164,17 @@ def _spill_config() -> SpillConfig:
 
 def _sponge_config() -> SpongeConfig:
     """The sponge, with its gripper-derived validation surfaced as SystemExit."""
+    overrides = {}
+    if ARGS.sponge_width is not None:
+        overrides["width"] = ARGS.sponge_width
+    if ARGS.sponge_height is not None:
+        overrides["height"] = ARGS.sponge_height
+    if ARGS.sponge_radius is not None:
+        overrides["radius"] = ARGS.sponge_radius
+    if ARGS.sponge_azimuth is not None:
+        overrides["azimuth_deg"] = ARGS.sponge_azimuth
     try:
-        return SpongeConfig()
+        return SpongeConfig(**overrides)
     except ValueError as error:
         raise SystemExit(f"--spill: {error}") from error
 
@@ -1121,6 +1296,8 @@ def _debug_line(controller, mount: Parol6MountConfig) -> str:
     """
     world = controller.last_world_translation
     measured = controller.last_measured_tool_world
+    # Both, and LABELLED. See parol6_gamepad.step(): these differ by 105 mm.
+    tcp = controller.last_measured_tcp_world
     heading = tool_yaw_heading(
         controller.target_rotation, controller.flange.approach, controller.flange.normal
     )
@@ -1133,7 +1310,8 @@ def _debug_line(controller, mount: Parol6MountConfig) -> str:
         f"rot_lead={controller.last_rot_lead:.4f} ik_err={controller.last_ik_error:.2e} "
         f"min_sv={controller.min_singular_value:.3e} "
         f"cmd=({world[0]:+.3f},{world[1]:+.3f},{world[2]:+.3f}) "
-        f"measured=({measured[0]:+.3f},{measured[1]:+.3f},{measured[2]:+.3f}) "
+        f"flange=({measured[0]:+.3f},{measured[1]:+.3f},{measured[2]:+.3f}) "
+        f"tcp=({tcp[0]:+.3f},{tcp[1]:+.3f},{tcp[2]:+.3f}) "
         f"heading={heading_text} "
         f"floor={int(controller.last_floor_clamped)} sat={controller.last_saturated_joints} "
         f"rail={controller.last_rail_position:+.4f} "
@@ -1248,6 +1426,20 @@ class _SpillWatch:
         if self.dirt_prim is None:
             return []
         return [tuple(float(v) for v in q) for q in _as_numpy(self.dirt_prim.get_world_poses()[0])]
+
+    def scores(self) -> tuple[float, float]:
+        """``(liquid, dirt)`` fractions in the sink, for a before/after comparison.
+
+        Zero for the liquid when the isosurface is on and there are no particle
+        positions to read -- ``line()`` says "blind" for that case and this cannot,
+        being a number. Callers differencing two of these get 0.0 either way, which
+        is honest: an unmeasurable channel shows no change rather than a false one.
+        """
+        liquid = read_particle_positions(self.stage)
+        return (
+            sink_score(liquid, surface_z=self.mount.surface_z).fraction_in_sink if liquid else 0.0,
+            sink_score(self._dirt(), surface_z=self.mount.surface_z).fraction_in_sink,
+        )
 
     def line(self) -> str:
         liquid = read_particle_positions(self.stage)
@@ -1383,8 +1575,437 @@ class _DemoTap:
         )
 
 
+class _CoDrive:
+    """Lets a plan be handed to a running session from outside the process.
+
+    **The operator keeps the pad throughout.** ``HandoverSource`` returns ``None``
+    whenever no plan is running, which the controller already reads as "the stick
+    branch drives" -- so shared control needs no mode inside the control law.
+
+    One file, read once and deleted. There is deliberately no status file to go
+    with it: ``--debug-input`` already prints the measured tool pose every second
+    and ``_SpillWatch.line`` already prints the leftovers' extent and the score, so
+    anything a planner needs to look at is in the session's own output.
+    """
+
+    def __init__(self, path, handover, mount, sponge_config, spill_watch, controller):
+        self.command_path = Path(path)
+        self.command_path.parent.mkdir(parents=True, exist_ok=True)
+        self.handover = handover
+        self.mount = mount
+        self.sponge_config = sponge_config
+        self.spill_watch = spill_watch
+        self.controller = controller
+        self._rail_goal: float | None = None
+        self._was_busy = False
+        self._physics_dt = 1.0 / 60.0
+
+    def _leftovers(self):
+        """Everything still on the counter, liquid and crumbs pooled.
+
+        Pooled because a stroke pushes whatever is in front of it; the score keeps
+        the two apart, the plan does not need to.
+        """
+        if self.spill_watch is None:
+            return []
+        points = list(read_particle_positions(self.spill_watch.stage))
+        points.extend(self.spill_watch._dirt())
+        return leftovers_on_counter(points, surface_z=self.mount.surface_z)
+
+    def rail_goal_step(self) -> None:
+        """Walk the carriage toward a commanded position, leash and all.
+
+        Written rather than setting ``rail_target_position`` outright: that field is
+        an accumulating target the drive chases, and jumping it 240 mm hands the
+        carriage a lead the leash exists to prevent. Stepping it at the trigger's own
+        rate reuses ``_advance_rail_target``, so a commanded slide behaves exactly
+        like a held trigger and stops the same way.
+        """
+        if self._rail_goal is None:
+            return
+        remaining = self._rail_goal - self.controller.rail_target_position
+        if abs(remaining) <= 0.002:
+            self.controller.rail_target_position = float(self._rail_goal)
+            print(
+                f"[parol6_teleop] co-drive: carriage at {self.controller.last_rail_position:+.4f}"
+                f" (asked {self._rail_goal:+.4f})",
+                flush=True,
+            )
+            self._rail_goal = None
+            return
+        self.controller._advance_rail_target(
+            math.copysign(ARGS.rail_speed, remaining), float(self._physics_dt)
+        )
+
+    def note_completion(self) -> None:
+        """Say when a handed-in plan ends, because nothing else does.
+
+        Dropping the status file took the only channel that reported it, and a
+        planner sequencing one stroke after another has to know the previous one is
+        over -- otherwise the next command is refused as 'already running' and the
+        loop silently stops.
+        """
+        if self._was_busy and not self.handover.busy:
+            print(f"[parol6_teleop] co-drive: {self.handover.last_note}", flush=True)
+            if self.spill_watch is not None:
+                print(f"[parol6_teleop] co-drive: {self.spill_watch.line()}", flush=True)
+        self._was_busy = self.handover.busy
+
+    def check_reach(self, plan) -> None:
+        """Refuse a plan whose poses the arm cannot cover from where it is standing.
+
+        **Measured the hard way.** A stroke derived from the mess ran from world
+        y +0.272 to +0.025 while the carriage sat at +0.339; the far end was 0.370 m
+        from the shoulder against a 0.3565 m reach, so joint1 saturated, the descent
+        stopped, and the sweep pushed nothing while every number except ``zone``
+        looked healthy. The zone rides the carriage, so this has to be checked
+        against the LIVE mount, not the parked one.
+        """
+        live = _live_mount(self.controller, self.mount)
+        bad = [
+            (w.label, w.position)
+            for w in plan
+            if not live.in_work_zone(float(w.position[0]), float(w.position[1]))
+        ]
+        if bad:
+            names = ", ".join(f"{label} {tuple(round(v, 3) for v in pos)}" for label, pos in bad)
+            raise RuntimeError(
+                f"{len(bad)} of {len(plan)} waypoints are outside the work zone with the "
+                f"carriage at {self.controller.last_rail_position:+.4f}: {names}. Move the "
+                f"rail with {{\"rail\": <y>}} first"
+            )
+
+    def poll(self, physics_dt: float) -> None:
+        self._physics_dt = float(physics_dt)
+        self.rail_goal_step()
+        self.note_completion()
+        if not self.command_path.is_file():
+            return
+        text = self.command_path.read_text()
+        self.command_path.unlink(missing_ok=True)
+        try:
+            command = json.loads(text) if text.strip() else {"action": "sweep"}
+            self._apply(command, physics_dt)
+        except Exception as error:  # a bad command must never end the session
+            print(
+                f"[parol6_teleop] co-drive command failed: {type(error).__name__}: {error}",
+                flush=True,
+            )
+
+    def sponge_drop_m(self) -> float | None:
+        """Measured distance from the tool point down to the sponge's underside.
+
+        **Measured, never taken from ``SpongeConfig.protrusion``.** That property
+        says 24.1 mm, which is where the sponge sits when the pads seat on its top
+        50.9 mm. A hand-driven grasp does not have to seat it there: measured live,
+        the gap was 121 mm, and it changed by 11 mm over a minute, so the sponge is
+        held by friction and creeping. Commanding the config's height with the real
+        gap at 121 mm drives the sponge 97 mm through the worktop, which PhysX
+        answers by stalling the arm -- a sweep that moves nothing while the tool
+        reports it is exactly where it was asked to be.
+        """
+        if self.spill_watch is None or self.spill_watch.sponge_prim is None:
+            return None
+        centre = _as_numpy(self.spill_watch.sponge_prim.get_world_poses()[0])[0]
+        underside = float(centre[2]) - 0.5 * self.sponge_config.height
+        tool_world = self.controller.to_world(self.controller.measured_tool_pose()[0])
+        return float(tool_world[2]) - underside
+
+    def _apply(self, command: dict, physics_dt: float) -> None:
+        action = str(command.get("action", "sweep")).lower()
+        if "rail" in command:
+            lower, upper = self.controller.rail_limits
+            goal = float(np.clip(float(command["rail"]), lower, upper))
+            self._rail_goal = goal
+            print(
+                f"[parol6_teleop] co-drive: carriage {self.controller.last_rail_position:+.4f}"
+                f" -> {goal:+.4f}",
+                flush=True,
+            )
+            if action == "rail":
+                return
+        if action == "stop":
+            self.handover.release("released by command; operator has the arm")
+            print("[parol6_teleop] co-drive: released to the operator", flush=True)
+            return
+        if action == "grasp":
+            if "hover" in command and "grasp" in command:
+                # Poses given outright, in world metres, TCP frame. Preferred over
+                # anything derived: whoever sends these has seen the grasp work.
+                plan = grasp_at(
+                    command["hover"], command["grasp"],
+                    lift_m=float(command.get("lift_m", 0.060)),
+                    dwell_ticks=int(command.get("grip_ticks", ARGS.auto_grip_ticks)),
+                )
+                self.check_reach(plan)
+                self.handover.hand_over(
+                    WaypointSource(
+                        plan,
+                        mount_rotation=self.mount.rotation_matrix,
+                        root_position=self.mount.root_position,
+                        solver_rotation=self.controller.measured_tool_pose()[1].copy(),
+                        measured_pose=self.controller.measured_tool_pose,
+                        physics_dt=float(physics_dt),
+                    ),
+                    f"grasp at {tuple(round(float(v), 4) for v in command['grasp'])}",
+                )
+                print(
+                    f"[parol6_teleop] co-drive: grasp -- hover "
+                    f"{tuple(round(float(v), 4) for v in command['hover'])} then down to "
+                    f"{tuple(round(float(v), 4) for v in command['grasp'])}",
+                    flush=True,
+                )
+                return
+            # The MEASURED prim, not the authored placement. A failed attempt nudges
+            # the sponge, so from the second try onward the authored pose is where it
+            # used to be -- and the symptom is a grasp that closes beside it.
+            measured = None
+            if self.spill_watch is not None and self.spill_watch.sponge_prim is not None:
+                measured = tuple(
+                    float(v)
+                    for v in _as_numpy(self.spill_watch.sponge_prim.get_world_poses()[0])[0]
+                )
+            plan = grasp_waypoints(
+                self.mount, self.sponge_config, lift_m=float(command.get("lift_m", 0.060)),
+                dwell_ticks=int(command.get("grip_ticks", ARGS.auto_grip_ticks)),
+                hover_height_m=float(command.get("hover_m", DEFAULT_HOVER_HEIGHT_M)),
+                position=measured,
+            )
+            self.check_reach(plan)
+            self.handover.hand_over(
+                WaypointSource(
+                    plan,
+                    mount_rotation=self.mount.rotation_matrix,
+                    root_position=self.mount.root_position,
+                    solver_rotation=self.controller.target_rotation.copy(),
+                    measured_pose=self.controller.measured_tool_pose,
+                    physics_dt=float(physics_dt),
+                ),
+                f"grasp, {len(plan)} waypoints",
+            )
+            print("[parol6_teleop] co-drive: grasping the sponge", flush=True)
+            return
+        if action not in ("sweep", "waypoints", "rail"):
+            raise ValueError(f"unknown action {action!r}; want sweep, grasp, waypoints, rail or stop")
+        if self.handover.busy:
+            raise RuntimeError('a plan is already running; send {"action": "stop"} first')
+
+        drop = self.sponge_drop_m()
+        if drop is not None and drop > 0.0 and not bool(command.get("config_height", False)):
+            # Where the tool must ride for the sponge's underside to press the
+            # counter, given how it is ACTUALLY held. See sponge_drop_m.
+            wipe_z = float(self.mount.surface_z) + drop - 0.001
+        else:
+            wipe_z = tcp_z_for_wipe(self.mount, self.sponge_config, press_depth_m=0.001)
+        speed = float(command.get("speed_m_s", DEFAULT_WIPE_SPEED_M_S))
+        if action == "waypoints":
+            points = command.get("points") or []
+            if not points:
+                raise ValueError("waypoints needs a non-empty 'points' list")
+            plan = [
+                Waypoint(
+                    (float(p[0]), float(p[1]), float(p[2])),
+                    label=f"given {index + 1}",
+                    speed_m_s=speed,
+                )
+                for index, p in enumerate(points)
+            ]
+            note = f"{len(plan)} given waypoints"
+        else:
+            if all(k in command for k in ("x", "start_y", "end_y")):
+                stroke = (
+                    float(command["x"]), float(command["start_y"]),
+                    float(command["end_y"]), wipe_z,
+                )
+            else:
+                left = self._leftovers()
+                if not left:
+                    raise RuntimeError("nothing left on the counter to sweep")
+                stroke = stroke_from_points(
+                    left, self.sponge_config, surface_z=self.mount.surface_z,
+                    press_depth_m=0.001,
+                    lateral_offset_m=float(command.get("offset_m", 0.0)),
+                )
+            plan = wipe_waypoints(
+                stroke, lift_m=float(command.get("lift_m", 0.060)), tcp_z=wipe_z,
+                wipe_speed_m_s=speed, label=str(command.get("label", "sweep")),
+            )
+            note = (
+                f"sweep x={stroke[0]:+.4f} y {stroke[1]:+.4f} -> {stroke[2]:+.4f} "
+                f"tcp z={wipe_z:.4f}"
+            )
+
+        self.check_reach(plan)
+        self.handover.hand_over(
+            WaypointSource(
+                plan,
+                mount_rotation=self.mount.rotation_matrix,
+                root_position=self.mount.root_position,
+                # The wrist the OPERATOR left it at, not the homing pose. They chose
+                # it while placing the sponge, and rotating it under them would
+                # twist the block they just set down.
+                solver_rotation=self.controller.measured_tool_pose()[1].copy(),
+                measured_pose=self.controller.measured_tool_pose,
+                physics_dt=float(physics_dt),
+            ),
+            note,
+        )
+        print(f"[parol6_teleop] co-drive: {note}", flush=True)
+
+
+def _report_stall_contacts(controller, mount, flange_spread) -> None:
+    """Ask PhysX which bodies are around the tool when a descent will not finish.
+
+    **Written because inferring it got the answer wrong three times.** A stalled
+    descent was blamed on a narrowing jaw opening (the meshes say the slot is a
+    constant 47.363 mm), then on a corner catching from yaw error (a 12 mm sponge in
+    the same 47 mm slot stalls identically), then on the workspace location (it
+    stalls at both azimuths and at the radius the wipe strokes descend through
+    happily). Each story was plausible and each cost a run.
+
+    So this reports what is actually *there*: a ladder of overlap queries down the
+    tool's own axis, naming every rigid body found. It is a diagnostic, never a
+    gate, and it must not take a run down.
+    """
+    try:
+        translation, _ = controller.measured_tool_pose()
+        tcp_world = controller.to_world(np.asarray(translation, dtype=np.float64))
+        query = get_physx_scene_query_interface()
+        print(
+            f"[parol6_teleop] stall probe about the TCP at world "
+            f"({tcp_world[0]:+.4f}, {tcp_world[1]:+.4f}, {tcp_world[2]:+.4f}), "
+            f"{(float(tcp_world[2]) - mount.surface_z) * 1000:.1f} mm above the counter:",
+            flush=True,
+        )
+        def at(point) -> str:
+            found: list[str] = []
+            query.overlap_sphere(
+                0.004,
+                (float(point[0]), float(point[1]), float(point[2])),
+                lambda hit: (found.append(str(hit.rigid_body).rsplit("/", 1)[-1]), True),
+                False,
+            )
+            return ", ".join(sorted(set(found))) if found else "-"
+
+        # Down the tool axis, on the centreline.
+        for offset in (0.030, 0.015, 0.005, 0.000, -0.005, -0.015):
+            print(
+                f"[parol6_teleop]   centreline {offset * 1000:+5.0f} mm: "
+                f"{at(tcp_world + np.array([0.0, 0.0, offset]))}",
+                flush=True,
+            )
+        # **Across the jaw slot, which is the measurement that matters.** The
+        # centreline is where the sponge is *supposed* to be; what decides whether
+        # the fingers can descend is what sits out at their inner faces, +-23.68 mm.
+        # The spread axis in world comes from the commanded rotation, so this
+        # ladder walks the real slot rather than an assumed world axis.
+        spread = np.asarray(mount.rotation_matrix, dtype=np.float64) @ (
+            controller.target_rotation @ np.asarray(flange_spread, dtype=np.float64)
+        )
+        spread = spread / max(1e-9, float(np.linalg.norm(spread)))
+        for lateral in (0.0, 0.010, 0.015, 0.018, 0.020, 0.0237, 0.028):
+            left = at(tcp_world + spread * lateral)
+            right = at(tcp_world - spread * lateral)
+            print(
+                f"[parol6_teleop]   across slot +-{lateral * 1000:5.1f} mm: "
+                f"{left:<28} | {right}",
+                flush=True,
+            )
+    except Exception as error:  # a probe must never take the run down
+        print(f"[parol6_teleop] stall probe unavailable: {error}", flush=True)
+
+
+def _run_auto_clean(
+    world, controller, source, mount, robot, flange, *, render: bool, spill_watch=None, tap=None
+) -> int:
+    """Run the waypoint plan to completion and report what it cleared.
+
+    Structurally ``_run_gamepad_session`` with the loop's exit condition swapped:
+    the plan finishing ends the run instead of the operator closing the window. It
+    steps at the fixed physics dt for the reason ``_run_demo_replay`` does -- headless
+    with no rendering the wall-clock dt clamp hands each tick ~2 ms instead of a
+    frame's 16.7, so the motion per stroke would vary with machine load, and here
+    that would land in the *score*.
+
+    **Reports, never asserts.** ``AGENTS.md`` already refuses ``--spill`` under the
+    scripted paths because GPU PBD is not reproducible run to run; a fixed threshold
+    here would flake for the same reason.
+    """
+    physics_dt = float(world.get_physics_dt())
+    before = spill_watch.scores() if spill_watch is not None else None
+    ticks = 0
+    last_report = -1
+    # A generous bound rather than a tight one: the leash deliberately holds the
+    # target back, so a plan takes as long as the arm needs. This only stops a
+    # wedged run from hanging forever.
+    budget = max(2000, 400 * len(source.waypoints))
+    cycle = 1
+    while simulation_app.is_running() and not source.finished and ticks < budget:
+        controller.step(physics_dt)
+        if tap is not None:
+            tap.sample()
+        world.step(render=render)
+        ticks += 1
+        if source.finished and ARGS.auto_loop:
+            # Report the cycle's own score before restarting, so a long run reads as
+            # a series of measurements rather than one number at the end. The spill
+            # is NOT reseeded, so later cycles legitimately clear less.
+            if spill_watch is not None:
+                _liq, _dirt = spill_watch.scores()
+                print(
+                    f"[parol6_teleop] auto cycle {cycle} done: liquid {_liq * 100:.1f}% "
+                    f"dirt {_dirt * 100:.1f}% in the sink",
+                    flush=True,
+                )
+            cycle += 1
+            ticks = 0
+            last_report = -1
+            source.restart()
+        if source.index != last_report:
+            last_report = source.index
+            # floor/sat/ik together, because a stalled descent has three quite
+            # different causes that one error number cannot tell apart: the floor
+            # clamped it, a joint ran out, or the solver refused the pose.
+            print(
+                f"[parol6_teleop] auto "
+                + (f"cycle {cycle} " if ARGS.auto_loop else "")
+                + f"{source.progress()} "
+                f"floor={'CLAMPED' if controller.last_floor_clamped else 'clear'} "
+                f"sat={controller.last_saturated_joints} "
+                f"ik_err={controller.last_ik_error:.2e} "
+                f"lead={controller.last_lead * 1000:.0f}mm "
+                f"jaw={_as_numpy(robot.get_dof_positions())[0][controller.jaw_dof_indices]}"
+                f"->{controller.last_sent_jaw}"
+                + (f" | {spill_watch.line()}" if spill_watch is not None else ""),
+                flush=True,
+            )
+
+    if not source.finished:
+        print(
+            f"[parol6_teleop] auto-clean ran out of budget after {ticks} ticks at "
+            f"{source.progress()}",
+            flush=True,
+        )
+        _report_stall_contacts(controller, mount, flange.spread)
+    for stalled in source.timed_out:
+        print(f"[parol6_teleop] auto-clean waypoint timed out: {stalled}", flush=True)
+
+    if spill_watch is None:
+        return 0
+    after = spill_watch.scores()
+    for name, was, now in zip(("liquid", "dirt"), before, after):
+        print(
+            f"[parol6_teleop] auto-clean {name}: {was * 100:.1f}% -> {now * 100:.1f}% "
+            f"in the sink ({(now - was) * 100:+.1f} points)",
+            flush=True,
+        )
+    print(f"[parol6_teleop] auto-clean leftovers: {spill_watch.line()}", flush=True)
+    return 0
+
+
 def _run_gamepad_session(
-    world, controller, mount, *, render: bool, payload=None, spill_watch=None, tap=None
+    world, controller, mount, *, render: bool, payload=None, spill_watch=None, tap=None,
+    co_drive=None,
 ) -> None:
     """Live teleop loop. Play/Stop recovery is kept deliberately in sync with
     ``rebot_vr_teleop._run_isaaclab_gamepad_session``; change both or neither."""
@@ -1451,6 +2072,8 @@ def _run_gamepad_session(
         # numbers -- they read input through carb, not through this event.
         if not should_render or ARGS.vr:
             simulation_app.update()
+        if co_drive is not None:
+            co_drive.poll(float(world.get_physics_dt()))
         if ARGS.debug_input and now - last_debug >= 1.0:
             last_debug = now
             print(_debug_line(controller, mount), flush=True)
@@ -3233,10 +3856,203 @@ def main() -> int:
         command_frame=ARGS.gamepad_frame,
         tool_point=ARGS.tool_point,
         gamepad_override=(
-            ScriptedGamepadStub([]) if (ARGS.scripted_test or ARGS.axis_check) else None
+            # --auto-clean is a placeholder here and is replaced by an
+            # AutonomyGamepad a few lines below: that one needs the controller
+            # (for the measured tool and the homed rotation), so it cannot exist
+            # yet. Passing it stops the constructor reaching for a physical pad
+            # this path does not use.
+            ScriptedGamepadStub([])
+            if (ARGS.scripted_test or ARGS.axis_check or ARGS.auto_clean)
+            else None
         ),
     )
     vr_snapshot = vr_source = None
+    auto_source = None
+    co_drive = None
+    if ARGS.co_drive:
+        # The operator keeps the REAL pad. HandoverSource returns None whenever no
+        # plan is running, which the controller already reads as "the stick branch
+        # drives" -- so shared control needs no mode inside the control law.
+        handover = HandoverSource()
+        controller.absolute_pose_source = handover
+        # Leashed for the same reason the scripted path is: a handed-in waypoint is
+        # coarse, and the leash turns it into a rate-limited approach rather than a
+        # full-speed slew. It costs the operator nothing -- their own branch is the
+        # stick one, which this flag does not touch.
+        controller.leash_absolute_target = True
+        co_drive = _CoDrive(
+            ARGS.co_drive_file, handover, mount, _sponge_config(), spill_watch, controller
+        )
+        print(
+            f"[parol6_teleop] co-drive: you have the pad. A plan written to "
+            f"{co_drive.command_path} takes the arm until it finishes; "
+            f'{{"action": "stop"}} hands it straight back. Run with --debug-input '
+            f"to see the measured tool pose and the leftovers once a second.",
+            flush=True,
+        )
+    if ARGS.auto_clean:
+        sponge_config = _sponge_config()
+        press_depth = 0.001
+        wipe_z = tcp_z_for_wipe(mount, sponge_config, press_depth_m=press_depth)
+        plan = (
+            []
+            if ARGS.auto_skip_grasp
+            else grasp_waypoints(
+                mount, sponge_config, lift_m=0.060, dwell_ticks=ARGS.auto_grip_ticks
+            )
+        )
+        for index, patch in enumerate(spill_configs):
+            # The stroke is derived per patch from that patch's own seeded footprint,
+            # which is why the carriage position is baked into the SpillConfig rather
+            # than applied here.
+            stroke = stroke_for(
+                patch.mount_at_patch(mount), patch, sponge_config, press_depth_m=press_depth
+            )
+            plan.extend(
+                plan_clean(
+                    offset_strokes(
+                        stroke, count=ARGS.auto_strokes, step_m=ARGS.auto_stroke_step
+                    ),
+                    lift_m=0.060,
+                    tcp_z=wipe_z,
+                    labels=[
+                        f"patch{index + 1} stroke{n + 1}" for n in range(ARGS.auto_strokes)
+                    ],
+                )
+            )
+        auto_source = WaypointSource(
+            plan,
+            mount_rotation=mount.rotation_matrix,
+            root_position=mount.root_position,
+            # The grasp orientation the arm was homed into. Held for the whole plan:
+            # wiping never needs the wrist to turn, and a constant rotation keeps the
+            # orientation floor constant so a descent cannot be clamped by a rotation
+            # the plan did not intend.
+            solver_rotation=controller.target_rotation.copy(),
+            # Position AND rotation: the rotation is the wrist term of the staged
+            # descent's alignment gate.
+            measured_pose=controller.measured_tool_pose,
+            # The interpolated segments count their ticks in physics steps, and this
+            # is the only place that knows the step. Passing it keeps parol6_autonomy
+            # importable without a SimulationApp.
+            physics_dt=float(world.get_physics_dt()),
+        )
+        controller.absolute_pose_source = auto_source
+        controller.gamepad = AutonomyGamepad(auto_source)
+        # See the absolute branch in parol6_gamepad.step(): this turns a coarse
+        # waypoint into a rate-limited approach, which is what makes a stroke safe
+        # to write as five poses instead of ninety-six.
+        controller.leash_absolute_target = True
+        # **Does the sponge's authored 36 mm width reach PhysX?** It is a unit Cube
+        # with a NON-UNIFORM scale op, and verify_sponge checks only its mass and
+        # resting position -- so a collider that fell back to a uniform scale would
+        # compose, weigh right, sit right, and silently be 90 mm wide, which the
+        # 47.4 mm jaw gap cannot straddle. This project has found five cases of
+        # authored physics never reaching PhysX; a scaled primitive collider is
+        # exactly that shape. Probed at +-25 mm, outside a 36 mm width and inside a
+        # 90 mm one.
+        _sx, _sy, _sz = sponge_config.world_position(mount)
+        try:
+            _query = get_physx_scene_query_interface()
+            _hits = []
+            for _dy in (0.0, -0.025, +0.025):
+                _found = []
+                _query.overlap_sphere(
+                    0.002, (_sx, _sy + _dy, _sz), lambda h: (_found.append(h.rigid_body), True), False
+                )
+                _hits.append([b for b in _found if "Sponge" in str(b)])
+            # _hits[0] is the CONTROL: a probe at the sponge's own centre must hit,
+            # or a "clear" at the flanks means the query is broken, not the collider
+            # narrow. Same shape as kitchen_spill_check's --dry-run.
+            _wide = any(_hits[1:])
+            print(
+                f"[parol6_teleop] sponge collider probe at +-25 mm in Y: "
+                f"{'HIT -- the collider is WIDER than the authored 36 mm' if _wide else 'clear'}"
+                f" (centre-control/-25/+25 hits: {[len(h) for h in _hits]})",
+                flush=True,
+            )
+        except Exception as _err:  # a probe must never take the run down
+            print(f"[parol6_teleop] sponge collider probe unavailable: {_err}", flush=True)
+
+        # **Is the gap BETWEEN the jaws actually open to PhysX?** The SSG-48 carries
+        # an SDF collider (parol6_gripper.author_sdf_collision, resolution 256), and
+        # an SDF represents a mesh's VOLUME -- if the opening between the fingers is
+        # not resolved, or the source mesh is not watertight there, the gripper is a
+        # solid block to physics and can never straddle anything. It would instead
+        # come to rest on top of whatever it is reaching for, which is exactly the
+        # symptom. Probed in the middle of the pad span, which is air.
+        try:
+            _tcp_world = controller.to_world(controller.target_translation)
+            _mid = (
+                float(_tcp_world[0]),
+                float(_tcp_world[1]),
+                float(_tcp_world[2]) + 0.5 * MEASURED_JAW_PAD_SPAN_M,
+            )
+            _found = []
+            get_physx_scene_query_interface().overlap_sphere(
+                0.002, _mid, lambda h: (_found.append(h.rigid_body), True), False
+            )
+            print(
+                f"[parol6_teleop] jaw-opening probe {MEASURED_JAW_PAD_SPAN_M * 500:.0f} mm "
+                f"up the pad span: {len(_found)} hit(s) {[str(b).split('/')[-1] for b in _found]}"
+                f" -- anything here means the jaw gap is SOLID to PhysX",
+                flush=True,
+            )
+        except Exception as _err:
+            print(f"[parol6_teleop] jaw-opening probe unavailable: {_err}", flush=True)
+
+        # **The finger separation PhysX actually has**, at the commanded-open jaw
+        # value. MEASURED_TIP_GAP_M (0.0474) is a measurement off the *simplified*
+        # finger STL and is what SpongeConfig's width is validated against; the
+        # collider is an SDF of the real mesh. If the two disagree, a sponge that
+        # passes validation still will not fit, and the symptom is the gripper
+        # resting on top of it.
+        try:
+            _jaw_prims = {
+                _n: RigidPrim(
+                    f"{cell.tool_link_path}/tool_body/{_n}",
+                    reset_xform_op_properties=False,
+                )
+                for _n in ("tool_left_jaw", "tool_right_jaw")
+            }
+            _lp = _as_numpy(_jaw_prims["tool_left_jaw"].get_world_poses()[0])[0]
+            _rp = _as_numpy(_jaw_prims["tool_right_jaw"].get_world_poses()[0])[0]
+            print(
+                f"[parol6_teleop] jaw link origins at the open command: "
+                f"left {tuple(round(float(v), 4) for v in _lp)} "
+                f"right {tuple(round(float(v), 4) for v in _rp)}, "
+                f"separation {float(np.linalg.norm(_lp - _rp)) * 1000:.1f} mm "
+                f"vs MEASURED_TIP_GAP_M {MEASURED_TIP_GAP_M * 1000:.1f} mm and a "
+                f"{sponge_config.width * 1000:.0f} mm sponge",
+                flush=True,
+            )
+        except Exception as _err:
+            print(f"[parol6_teleop] jaw separation probe unavailable: {_err}", flush=True)
+
+        # The gripper's spread axis IN WORLD, against the sponge's own axes. The
+        # sponge is authored axis-aligned -- length along X, the 0.036 m pinch width
+        # along Y -- so the jaws have to spread along world Y or they straddle the
+        # 0.090 m face and land on top of it. Measured rather than assumed, which is
+        # this project's standing rule about gripper axes.
+        _spread_world = np.asarray(mount.rotation_matrix, dtype=np.float64) @ (
+            controller.target_rotation @ np.asarray(flange.spread, dtype=np.float64)
+        )
+        print(
+            f"[parol6_teleop] auto-clean gripper spread axis in world: "
+            f"({_spread_world[0]:+.3f}, {_spread_world[1]:+.3f}, {_spread_world[2]:+.3f}); "
+            f"the sponge is {sponge_config.length * 1000:.0f} mm along X and "
+            f"{sponge_config.width * 1000:.0f} mm along Y, so |Y| must dominate",
+            flush=True,
+        )
+        print(
+            f"[parol6_teleop] auto-clean: {len(plan)} waypoints -- "
+            + ("EMPTY JAWS (grasp skipped), " if ARGS.auto_skip_grasp else "grasp the sponge, then ")
+            + f"{ARGS.auto_strokes} stroke(s) fanned {ARGS.auto_stroke_step * 1000:.0f} mm "
+            f"apart over each of {len(spill_configs)} patch(es). Tool point rides at "
+            f"z={wipe_z:.4f} ({sponge_config.wipe_tcp_height * 1000:.1f} mm above the "
+            f"counter), NOT the sponge's centre.",
+            flush=True,
+        )
     if ARGS.vr:
         vr_snapshot = Parol6VRSnapshot()
         vr_source = Parol6VRSource(
@@ -3359,6 +4175,18 @@ def main() -> int:
         try:
             if ARGS.demo_replay:
                 _run_demo_replay(world, controller, recorder, tap, render=render)
+            elif auto_source is not None:
+                _run_auto_clean(
+                    world,
+                    controller,
+                    auto_source,
+                    mount,
+                    robot,
+                    flange,
+                    render=render,
+                    spill_watch=spill_watch,
+                    tap=tap,
+                )
             else:
                 _run_gamepad_session(
                     world,
@@ -3368,6 +4196,7 @@ def main() -> int:
                     payload=cube_prim,
                     spill_watch=spill_watch,
                     tap=tap,
+                    co_drive=co_drive,
                 )
         finally:
             if recorder is not None:

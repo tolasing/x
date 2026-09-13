@@ -200,6 +200,7 @@ from kitchen_spill import (  # noqa: E402
     describe_leftovers,
     read_particle_positions,
     sink_score,
+    stroke_for,
     verify_dirt_settled,
     verify_particles_are_live,
     verify_spill_settled,
@@ -245,26 +246,19 @@ def _spill_config() -> SpillConfig:
 
 
 def _stroke(mount: Parol6MountConfig, spill: SpillConfig, sponge: SpongeConfig):
-    """Where the sponge starts, where it ends, and at what height it presses.
+    """This run's stroke, from ``kitchen_spill.stroke_for`` plus the flags.
 
-    Derived from the spill's own seeded footprint and the measured sink opening, not
-    chosen. ``kitchen_scene`` publishes the basin's near lip at ``SINK_OPENING_Y[1]``;
-    the stroke starts clear of the far edge of the puddle and finishes past that lip.
+    The derivation lives in ``kitchen_spill`` so the arm-driven wipe uses the same
+    one; a second copy of a *derived* stroke would drift from this one silently.
+    Only the two flag values are decided here.
     """
-    seeds = spill.particle_positions(mount, mount.surface_z)
-    center_x, center_y = spill.world_center(mount)
-    far_y = max(p[1] for p in seeds) if seeds else center_y + 0.5 * spill.span_y
-    # Start with the sponge's leading face just outside the puddle, so the first
-    # contact is a push rather than a drop onto the middle of it.
-    start_y = far_y + 0.5 * sponge.width + 0.02
-    # Finish inside the basin's y-span, so the material carried ahead of the sponge
-    # is over the hole when the sponge lifts away from it.
-    end_y = SINK_OPENING_Y[1] - 0.030
-    x = center_x + (DRY_RUN_OFFSET_M if ARGS.dry_run else 0.0)
-    # The sponge's CENTRE height with its underside on the counter, less the commanded
-    # press depth.
-    press_z = mount.surface_z + 0.5 * sponge.height - ARGS.press_depth
-    return float(x), float(start_y), float(end_y), float(press_z)
+    return stroke_for(
+        mount,
+        spill,
+        sponge,
+        press_depth_m=ARGS.press_depth,
+        lateral_offset_m=DRY_RUN_OFFSET_M if ARGS.dry_run else 0.0,
+    )
 
 
 def _drive(prim, world, position, render: bool) -> None:

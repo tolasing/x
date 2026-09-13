@@ -658,9 +658,19 @@ class GraspCubeConfig:
     """
 
     # 0.030, not the 0.0414 these jaws will nominally close on. Reported from
-    # driving it: a 40 mm cube did not go in. The tip gap is measured at the
-    # fingertip band, so it is the widest point of an opening that narrows further
-    # up, and the pads have to reach past the cube's corners rather than its face.
+    # driving it: a 40 mm cube did not go in.
+    #
+    # **The reason recorded here used to be wrong and is worth keeping corrected.**
+    # It said the tip gap was "the widest point of an opening that narrows further
+    # up". Slicing both finger meshes at 0.25 mm steps says otherwise: the gap is a
+    # CONSTANT 47.363 mm from the fingertip plane up to -60.33 mm, where the back
+    # plates interdigitate and it shuts. Nothing tapers.
+    #
+    # What actually bounds a block is its DEPTH and its YAW. The slot is only open
+    # for 44.90 mm, and the body's central drive screw hangs to -67.05 mm, leaving
+    # 38.18 mm for anything crossing the tool's X centreline. And a square cube's
+    # corners sweep wider than its face as it yaws, which is what "the pads have to
+    # reach past the cube's corners" was groping at.
     size: float = 0.030
     # Explicit, never a density -- CLAUDE.md's standing rule, recorded against
     # CableConfig.segment_mass: a density silently re-derives the mass the moment

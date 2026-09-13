@@ -271,6 +271,108 @@ def verify_particles_are_live(seeded, measured, *, min_motion_m: float = 1e-5) -
     )
 
 
+def stroke_for(
+    mount,
+    spill,
+    sponge,
+    *,
+    press_depth_m: float,
+    lateral_offset_m: float = 0.0,
+) -> tuple[float, float, float, float]:
+    """Where the sponge starts, where it ends, and at what height it presses.
+
+    Returns ``(x, start_y, end_y, press_z)``, all in world metres.
+
+    **Derived from the spill's own seeded footprint and the measured sink opening,
+    not chosen.** ``kitchen_scene`` publishes the basin's near lip as
+    ``SINK_OPENING_Y[1]``; the stroke starts clear of the far edge of the puddle and
+    finishes past that lip, so material carried ahead of the sponge is over the hole
+    when the sponge lifts away.
+
+    ``lateral_offset_m`` displaces the whole stroke sideways. It is what
+    ``kitchen_spill_check --dry-run`` uses to sweep solid worktop instead: a control
+    that must move nothing into the sink, without which a puddle that slid off on its
+    own would read as a successful wipe.
+
+    ``sponge`` is duck-typed -- only ``width`` and ``height`` are read -- and ``mount``
+    is whatever ``SpillConfig.mount_at_patch`` already requires (a dataclass carrying
+    ``mount_y`` and ``surface_z``). So this module keeps importing nothing from any
+    robot's stack, which is the property that lets one spill serve several arms.
+    """
+    seeds = spill.particle_positions(mount, mount.surface_z)
+    center_x, center_y = spill.world_center(mount)
+    fallback = (float(center_x), float(center_y + 0.5 * spill.span_y))
+    return stroke_from_points(
+        seeds,
+        sponge,
+        surface_z=mount.surface_z,
+        press_depth_m=press_depth_m,
+        lateral_offset_m=lateral_offset_m,
+        fallback=fallback,
+    )
+
+
+def stroke_from_points(
+    points,
+    sponge,
+    *,
+    surface_z: float,
+    press_depth_m: float,
+    lateral_offset_m: float = 0.0,
+    fallback: tuple[float, float] | None = None,
+) -> tuple[float, float, float, float]:
+    """The same stroke, derived from an explicit set of points.
+
+    ``stroke_for`` feeds this the spill's *seeded* grid. A closed-loop planner feeds
+    it the particles' **measured** positions, so the next stroke is aimed at where
+    the mess actually is rather than where it was poured. One derivation, because
+    two copies of it would drift apart silently -- the reason ``stroke_for`` itself
+    was lifted out of ``kitchen_spill_check``.
+
+    Only two of the four numbers come from the points: the far edge in Y, which is
+    where the sponge must start behind, and the centre in X. ``end_y`` is the
+    measured sink lip and ``press_z`` is sponge-and-counter geometry, neither of
+    which depends on where the material lies.
+
+    **Callers pass points that are still ON THE COUNTER** -- see
+    ``leftovers_on_counter``. Passing everything lets a particle that has already
+    poured into the basin set ``far_y``, which drags the stroke's start toward the
+    sink and shortens the very push that is meant to clear the counter. The seeded
+    path cannot hit that, so it is a bug only the measured path can have.
+    """
+    xs = [float(p[0]) for p in points]
+    ys = [float(p[1]) for p in points]
+    if xs:
+        center_x = 0.5 * (min(xs) + max(xs))
+        far_y = max(ys)
+    elif fallback is not None:
+        center_x, far_y = float(fallback[0]), float(fallback[1])
+    else:
+        raise ValueError("stroke_from_points needs either points or a fallback centre")
+    # Start with the sponge's leading face just outside the puddle, so the first
+    # contact is a push rather than a drop onto the middle of it.
+    start_y = far_y + 0.5 * sponge.width + 0.02
+    # Finish inside the basin's y-span, so the material carried ahead of the sponge
+    # is over the hole when the sponge lifts away from it.
+    end_y = SINK_OPENING_Y[1] - 0.030
+    x = center_x + lateral_offset_m
+    # The sponge's CENTRE height with its underside on the counter, less the
+    # commanded press depth.
+    press_z = float(surface_z) + 0.5 * sponge.height - press_depth_m
+    return float(x), float(start_y), float(end_y), float(press_z)
+
+
+def leftovers_on_counter(positions, *, surface_z: float = COUNTER_TOP_Z) -> list:
+    """The subset of ``positions`` still resting on the worktop.
+
+    The predicate ``describe_leftovers`` and ``_SpillWatch.line`` were both applying
+    inline. Lifted so a planner can act on the same set those two report, rather
+    than a third copy of the same threshold.
+    """
+    floor = float(surface_z) - LEFT_THE_COUNTER_M
+    return [p for p in positions if float(p[2]) >= floor]
+
+
 def describe_leftovers(positions, *, surface_z: float = COUNTER_TOP_Z) -> str:
     """Where the material still on the counter actually is.
 

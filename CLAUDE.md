@@ -2249,6 +2249,84 @@ Note this does not reopen "is it a kitchen arm?" above. The answer is still no: 
 spill is 60 mm across and sits inside the 0.30 m band the arm covers in front of
 itself, which is exactly the constraint that section describes.
 
+### Grasping the sponge autonomously: hover, align, then Z alone
+
+`scripts/parol6_autonomy.py` drives the arm through the same `absolute_pose_source`
+seam VR uses, so the IK, the leash, the orientation floor and the jaws are all the
+code a human already drives. `--co-drive` lets a plan be handed to a *running*
+session through a command file, which is how the poses below were obtained and then
+replayed.
+
+**The procedure is the operator's and it is not optional.** Hover at a fixed height
+well above the object with the jaws open, settle X, Y **and the wrist** there, and
+only then close the Z. Holding Z at "wherever the previous segment ended" is not the
+same thing: the alignment then happens at whatever height the arm was already at,
+which on a lift-and-return is centimetres from the object's top face. A diagonal
+approach drifted the tool 9.5 mm sideways through a nominally vertical 60 mm descent.
+
+Measured, and the first autonomous grasp this cell has achieved -- no stalled
+waypoint, sponge lifted **+58 mm** against a commanded 60 mm:
+
+| pose | world (TCP frame) |
+|---|---|
+| hover | `(+0.280, -0.150, 1.083)` -- 155.9 mm above the counter, 80.9 mm clear of the sponge top |
+| grasp | `(+0.281, -0.149, 0.969)` -- 41.9 mm above the counter, **33.1 mm of insertion** |
+
+Three things had to be right at once, and each was wrong in a different way first.
+
+#### `MEASURED_JAW_PAD_SPAN_M` is a mesh extent, not a grip depth
+
+`SpongeConfig.protrusion` was `height - MEASURED_JAW_PAD_SPAN_M`, so the insertion it
+demanded was **always 50.90 mm whatever the height**. Sliced from the meshes: the jaw
+slot is a **constant 47.363 mm** at every depth (it does *not* narrow above the
+fingertips, whatever the older comments said), open for 44.90 mm, and the gripper
+body's central drive boss cuts that to **38.18 mm** for anything crossing the tool
+centreline -- which a 90 mm sponge does.
+
+Worse, `MIN_SPONGE_HEIGHT_M` was derived from the same 50.90 and rejected anything
+under 74.90 mm, while the tallest sponge that could be inserted at all was 62.18 mm.
+**The accepted band and the graspable band were disjoint: every sponge the validation
+permitted was one the gripper could not take.** Five autonomous attempts failed on a
+pose that did not exist.
+
+`MEASURED_USABLE_GRIP_DEPTH_M` (0.0382) and `SAFE_GRIP_DEPTH_M` (0.032) are now
+separate constants and `protrusion` derives from the latter. The shipped 75 x 30 mm
+sponge is unchanged; its TCP height moves 24.1 -> **43.0 mm**. Same class as the
+COM-vs-origin Jacobian substitution: two real measurements of two different things,
+swapped.
+
+#### The debug line reported the FLANGE, and it is 105 mm from the tool point
+
+`Parol6GamepadController` computed `measured_point = tcp_from_tool(...)` and then
+logged `measured_pose.translation` -- the flange. Every `measured=` in a session's
+output was 105 mm (`UPSTREAM_TCP_OFFSET_M`) above the point the waypoints command.
+A sponge held 16 mm below the fingertips was read as held at 121 mm, which made a
+correctly seated grasp look like a friction pinch and sent a "corrected" wipe height
+105 mm into the air, so the arm swept with the sponge dangling. Both frames are now
+logged and **labelled** -- `flange=` and `tcp=`.
+
+#### A gate below the platform's noise floor reads exactly like an obstruction
+
+The arm holds a commanded pose to about **3 mm** laterally and **0.15-3 deg** at the
+wrist -- drive sag, a bias rather than zero-mean noise, consistent with the
+0.0015..0.0021 rad `parol6_sim_check` reports holding home. Alignment gates were set
+at 0.002 m and 0.02 rad, under both. The gate never closed, Z stayed pinned at the
+segment's start height, and the descent timed out ~50 mm short **having never been
+allowed to begin** -- indistinguishable, from the outside, from hitting something.
+`align_tolerance_m` is 0.005 and `align_tolerance_rad` 0.06.
+
+A second bug hid the first: a gate oscillating at its tolerance reset
+`ticks_on_current` on every transition, so the timeout could never fire and the run
+burned its whole budget printing no stall line at all. The release is latched now.
+
+#### What the executor still does not do
+
+`Waypoint.kind` is only load-bearing where a `speed_m_s` is set, which interpolates
+the path instead of commanding the endpoint. The rail cannot be driven from a handed-in
+plan: with no plan running the controller's idle branch re-bases
+`rail_target_position` onto the measured position every tick, which wipes an
+externally set goal. The operator moves the carriage.
+
 ## Known unfinished
 
 `--vr --cloudxr` on the PAROL6 gives a correct stereo picture and **an arm that cannot

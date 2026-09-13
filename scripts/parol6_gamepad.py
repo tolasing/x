@@ -417,6 +417,11 @@ class Parol6GamepadController:
         # entirely -- see step(). None on every other path, which is what keeps the
         # gamepad numbers this file's measurements were taken against untouched.
         self.absolute_pose_source = None
+        # Whether to CLAMP the absolute path's lead, not merely report it. False
+        # keeps VR's measured behaviour exactly; an autonomous source sets it True.
+        # See the absolute branch in step() for why the reason differs from the
+        # stick paths'.
+        self.leash_absolute_target = False
         # Rail travel accumulated while an absolute pose is driving. **Needed because
         # the absolute target is RECOMPUTED from the calibration every tick**, so a
         # slide added straight onto it survives exactly one tick and is then thrown
@@ -437,6 +442,7 @@ class Parol6GamepadController:
         self.last_saturated_joints = 0
         self.last_world_translation = self.to_world(self.target_translation)
         self.last_measured_tool_world = self.mount.copy()
+        self.last_measured_tcp_world = self.mount.copy()
 
     # -- frames ------------------------------------------------------------
 
@@ -547,6 +553,14 @@ class Parol6GamepadController:
         measured_tool = np.asarray(measured_pose.translation, dtype=np.float64)
         measured_point = tcp_from_tool(measured_rotation, measured_tool, self.tcp_offset)
         self.last_measured_tool_world = self.to_world(measured_tool)
+        # **The FLANGE above, the TOOL POINT here, and the two differ by the SSG-48's
+        # published 0.105 m TCP offset.** Reported separately because reading one for
+        # the other cost most of a session: every `measured=` in the debug line is
+        # the flange, so a tool-to-object gap taken from it reads 105 mm too large. A
+        # sponge held 16 mm below the fingertips was diagnosed as held at 121 mm,
+        # which made a correctly-seated grasp look like a friction pinch and sent the
+        # wipe height 105 mm into the air.
+        self.last_measured_tcp_world = self.to_world(measured_point)
         # Straight from the solver, not from a PhysX tensor read: Pinocchio reports
         # the tool *frame*, so this needs no centre-of-mass correction. The B601's
         # 0.114 m shift_jacobian_reference_point() is structurally unnecessary here.
@@ -639,15 +653,25 @@ class Parol6GamepadController:
             translation, self.last_floor_clamped = clamp_above_floor(
                 translation, self.floor_z_solver(rotation)
             )
-            # Reported so --debug-input still shows how far the hand has run ahead
-            # of the arm, but NOT clamped: the operator can see that gap and close
-            # it by moving their hand, which is the feedback a stick cannot give.
-            _, self.last_lead = leash_translation(
+            # Reported always; clamped only when `leash_absolute_target` says the
+            # pose source is not a person. For VR it stays reported-only, because
+            # the operator can see the gap and close it by moving their hand, which
+            # is the feedback a stick cannot give.
+            #
+            # An autonomous source sets it, and NOT for the windup reason the stick
+            # paths carry: a waypoint is a bounded pose and cannot run away. It is
+            # that the leash turns a coarse waypoint into a **rate-limited
+            # approach** -- capped 0.12 m ahead of the measured tool, a target
+            # 0.4 m away becomes a controlled follow instead of a full-speed slew.
+            # That is what makes a stroke safe to write as five poses.
+            leashed_translation, self.last_lead = leash_translation(
                 translation, measured_point, self.lead_limit
             )
-            _, self.last_rot_lead = leash_rotation(
+            leashed_rotation, self.last_rot_lead = leash_rotation(
                 rotation, measured_rotation, self.rot_lead_limit
             )
+            if self.leash_absolute_target:
+                translation, rotation = leashed_translation, leashed_rotation
             self.target_translation = translation
             self.target_rotation = rotation
             command_active = True

@@ -64,6 +64,8 @@ from kitchen_scene import is_over_the_sink
 from parol6_gripper import (
     MEASURED_JAW_PAD_SPAN_M,
     MEASURED_TIP_GAP_M,
+    MEASURED_USABLE_GRIP_DEPTH_M,
+    SAFE_GRIP_DEPTH_M,
     UPSTREAM_TCP_OFFSET_M,
 )
 from parol6_scene import (
@@ -87,7 +89,23 @@ MAX_SPONGE_WIDTH_M = MEASURED_TIP_GAP_M - 2.0 * JAW_MARGIN_M
 # at exactly the floor the clamp engages on every tick and the operator feels the
 # descent stick without the sponge ever touching down.
 FLOOR_MARGIN_M = 0.004
-MIN_SPONGE_HEIGHT_M = MEASURED_JAW_PAD_SPAN_M + TOPDOWN_FLOOR_M + FLOOR_MARGIN_M
+# **Derived from the usable GRIP DEPTH, not from the jaws' pad span, and the
+# difference is the bug that cost five autonomous grasps.**
+#
+# It used to be ``MEASURED_JAW_PAD_SPAN_M + floor + margin`` = 74.90 mm. But
+# ``protrusion`` was ``height - pad_span``, so the insertion demanded was *always*
+# the pad span, 50.90 mm, whatever the height -- while the gripper body's central
+# boss allows only 38.18 mm for a block crossing the centreline. The tallest sponge
+# that could actually be inserted was 62.18 mm, and this floor rejected everything
+# under 74.90 mm. **The accepted band and the graspable band were disjoint: every
+# sponge the validation permitted was one the gripper could not take.**
+#
+# Sized off SAFE_GRIP_DEPTH_M so both ends now come from the same measurement.
+MIN_SPONGE_HEIGHT_M = SAFE_GRIP_DEPTH_M + TOPDOWN_FLOOR_M + FLOOR_MARGIN_M
+# The ceiling that was missing entirely. Insertion is `height - protrusion`, which is
+# now SAFE_GRIP_DEPTH_M by construction, so what bounds height from above is how much
+# the sponge may protrude before it is a lever rather than a pad.
+MAX_SPONGE_HEIGHT_M = MEASURED_USABLE_GRIP_DEPTH_M + TOPDOWN_FLOOR_M + 0.040
 
 # Where the sponge waits. Mount-polar, like everything else placed in this cell.
 #
@@ -105,10 +123,18 @@ class SpongeConfig:
 
     # The push face, across the stroke. Free -- no gripper measurement bounds it.
     length: float = 0.090
-    # The pinch axis. Bounded by MEASURED_TIP_GAP_M; 0.040 is already recorded in
-    # parol6_scene as "did not go in", the tip gap being the widest point of an
-    # opening that narrows further up.
-    width: float = 0.036
+    # The pinch axis. Bounded by MEASURED_TIP_GAP_M, and set to the one width this
+    # project has a recorded success at -- parol6_scene's grasp cube is 0.030 for the
+    # same reason, with 0.040 recorded as "did not go in".
+    #
+    # **What the extra clearance buys is YAW tolerance, and that is the point.** The
+    # slot is 47.363 mm and this block is 90 mm long, so a yaw error rotates its
+    # corners into the fingers: at 0.036 there is 5.68 mm a side and it jams at 7.45
+    # degrees, at 0.030 there is 8.68 mm and 11.52 degrees. Measured, the arm stopped
+    # its descent with the fingertip plane 1.8 mm ABOVE a 75 mm sponge -- the
+    # signature of a top corner caught on a fingertip rather than of the block being
+    # too wide to enter at all.
+    width: float = 0.030
     # See the module docstring. Two measured constraints meet here.
     height: float = 0.075
     # Explicit, never a density -- CLAUDE.md's standing rule against
@@ -145,13 +171,17 @@ class SpongeConfig:
         if self.height < MIN_SPONGE_HEIGHT_M:
             raise ValueError(
                 f"a sponge {self.height:.4f} m tall protrudes only "
-                f"{self.height - MEASURED_JAW_PAD_SPAN_M:.4f} m below the fingertip plane, "
+                f"{self.height - SAFE_GRIP_DEPTH_M:.4f} m below the fingertip plane, "
                 f"under the {TOPDOWN_FLOOR_M:.3f} m top-down TCP floor (plus "
                 f"{FLOOR_MARGIN_M:.3f} m margin), so it can never be pressed to the "
                 f"counter: the floor clamps the descent and the sponge stops in mid-air. "
-                f"It also has to clear the jaws' own {MEASURED_JAW_PAD_SPAN_M:.4f} m pad "
-                f"span, or the fingertips reach the counter first and take the press load "
-                f"instead of the sponge. Minimum {MIN_SPONGE_HEIGHT_M:.4f} m"
+                f"Minimum {MIN_SPONGE_HEIGHT_M:.4f} m"
+            )
+        if self.height > MAX_SPONGE_HEIGHT_M:
+            raise ValueError(
+                f"a sponge {self.height:.4f} m tall protrudes "
+                f"{self.height - SAFE_GRIP_DEPTH_M:.4f} m below the fingertips, which is "
+                f"more lever than pad. Maximum {MAX_SPONGE_HEIGHT_M:.4f} m"
             )
         if not WORK_ZONE_KEEP_OUT_M <= self.radius <= WORK_ZONE_RADIUS_M:
             raise ValueError(
@@ -175,11 +205,17 @@ class SpongeConfig:
         """How far the sponge's underside hangs below the jaws' fingertip plane.
 
         The single derived number this whole design turns on. It is simultaneously
-        the TCP height for grasping (pads engage the top ``MEASURED_JAW_PAD_SPAN_M``
-        of the sponge with it standing on the counter) and the TCP height for wiping
-        (underside on the counter). One number, both jobs.
+        the TCP height for grasping (the sponge enters ``SAFE_GRIP_DEPTH_M`` with it
+        standing on the counter) and the TCP height for wiping (underside on the
+        counter). One number, both jobs.
+
+        **It is derived from the grip DEPTH, not the jaws' pad span.** The pad span
+        is how much finger there is; the grip depth is how far an object can go in
+        before it meets the body's drive boss -- 38.18 mm against the span's 50.90.
+        Using the span here demanded an insertion 12.72 mm deeper than exists, so the
+        commanded grasp pose was unreachable and five attempts stalled on it.
         """
-        return float(self.height) - MEASURED_JAW_PAD_SPAN_M
+        return float(self.height) - SAFE_GRIP_DEPTH_M
 
     @property
     def grasp_tcp_height(self) -> float:
@@ -392,6 +428,7 @@ def verify_sponge(
 __all__ = [
     "FLOOR_MARGIN_M",
     "JAW_MARGIN_M",
+    "MAX_SPONGE_HEIGHT_M",
     "MAX_SPONGE_WIDTH_M",
     "MIN_SPONGE_HEIGHT_M",
     "SPONGE_PATH",
