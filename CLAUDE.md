@@ -138,19 +138,15 @@ plans the 7-DOF chain including the rail, because a dragged target is otherwise
 unreachable almost everywhere, and it prices the rail explicitly
 (`cspace_distance_weight`) rather than letting the units decide.
 
-**Its target is a ghost of the SSG-48, not a cube** — a detached, translucent
-copy of the gripper's own visual meshes, origin at the TCP to match the config's
-`ee_link: tool_tcp`. That is worth more than a marker because the goal carries an
-*orientation*: a cube looks the same from every side, so a wrist roll that would
-put the jaws across an object rather than around it is invisible until the arm
-moves. The copies are placed by measuring each visual's transform relative to
-`tool_tcp` on the composed stage, and verified to overlay the live gripper to
-**0.0000 mm** per link. Two things make it work at all and are silent if missed:
-the importer marks these meshes instanceable and USD drops any opinion authored
-on an instance proxy, and a bound `UsdPreviewSurface` beats `displayColor`, so
-the ghost must be de-instanced *and* unbound before it can be tinted green or
-red. It is also asserted to carry no collider and no rigid body — a goal the arm
-could collide with would be worse than no goal.
+**Its target is a ghost of the SSG-48, not a cube** — a translucent copy of the
+gripper's own visual meshes, origin at the TCP to match `ee_link: tool_tcp`. The
+goal carries an *orientation*, and a cube looks the same from every side: a wrist
+roll putting the jaws across an object rather than around it is invisible until
+the arm moves. Placement is measured off the composed stage and verified to
+overlay the live gripper to **0.0000 mm** per link. Two silent traps: these
+meshes compose **instanceable** and USD drops any opinion authored on an instance
+proxy, and a bound `UsdPreviewSurface` beats `displayColor` — so the ghost is
+de-instanced *and* unbound before tinting, and asserted to carry no collider.
 
 **The action vector is the articulation's own 9-DOF target** — rail, six arm
 joints, two jaws — so a demonstration from any input path trains the same policy.
@@ -192,21 +188,19 @@ joints, two jaws — so a demonstration from any input path trains the same poli
 ## Layout
 
 `parol6/` is the **library** — scene builders, config dataclasses, the control
-law, pure math. Nothing in it builds a `SimulationApp` at import scope, so it is
-all importable from pytest and from a plain interpreter. `scripts/` holds only
-what you **run**; four of those are thin runners over a package module that is a
-library first and a command second.
+law, pure math; nothing in it builds a `SimulationApp` at import scope, so it is
+importable from pytest and a plain interpreter. `scripts/` holds only what you
+**run**, four of them thin runners over a package module that is a library first
+and a command second.
 
 | `parol6/` | what |
 |---|---|
 | `asset.py`, `robot.py`, `gripper.py` | fetch the pinned upstream, repair its URDF (six defects, listed there), graft the SSG-48, insert the rail, re-import. Writes the **gitignored** `robots/parol6/derived/` |
-| `rail.py`, `parol6/kitchen_scene.py`, `scene.py` | the rail, the counter and sink, and standing the arm in front of them; `scene.in_work_zone()` |
-| `parol6/kitchen_spill.py`, `sponge.py` | the PBD puddle and crumbs, and a sponge sized entirely by the SSG-48's measured jaw numbers |
-| `gamepad.py`, `teleop_math.py` | the control law and its pure math |
-| `autonomy.py`, `record.py` | scripted waypoints through `absolute_pose_source`, and demonstration recording |
-| `probe.py` | kinematics and sweeps, no Isaac Sim. Owns `SINGULARITY_FLOOR` |
-| `parol6/arm_ik.py` | `PinocchioArmIK` — the solver every path uses |
-| `parol6/gamepad_ik.py`, `parol6/gamepad_input.py`, `parol6/stl_normals.py` | shared utilities, none PAROL6-specific |
+| `rail.py`, `kitchen_scene.py`, `scene.py` | the rail, the counter and sink, standing the arm in front of them; `scene.in_work_zone()` |
+| `kitchen_spill.py`, `sponge.py` | the PBD puddle and crumbs, and a sponge sized by the SSG-48's measured jaw numbers |
+| `gamepad.py`, `teleop_math.py`, `autonomy.py`, `record.py` | the control law and its pure math; scripted waypoints through `absolute_pose_source`; demonstration recording |
+| `probe.py`, `arm_ik.py` | kinematics and sweeps (owns `SINGULARITY_FLOOR`), and `PinocchioArmIK` — the solver every path uses |
+| `gamepad_ik.py`, `gamepad_input.py`, `stl_normals.py` | shared utilities, none PAROL6-specific |
 
 | `scripts/` | what |
 |---|---|
