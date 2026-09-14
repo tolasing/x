@@ -125,6 +125,7 @@ services:
       args:
         - DOCKER_NAME_SUFFIX=${DOCKER_NAME_SUFFIX-}
         - CUROBO_COMMIT_ARG=${CUROBO_COMMIT}
+        - CUROBO_TORCH_VERSION_ARG=${CUROBO_TORCH_VERSION}
         - CUROBO_CUDA_ARCH_ARG=${CUROBO_CUDA_ARCH}
     image: x-curobo${DOCKER_NAME_SUFFIX-}
     container_name: x-curobo${DOCKER_NAME_SUFFIX-}

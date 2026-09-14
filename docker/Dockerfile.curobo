@@ -78,32 +78,64 @@ ENV LD_LIBRARY_PATH=${CUDA_HOME}/lib64:${LD_LIBRARY_PATH:-}
 ARG CUROBO_CUDA_ARCH_ARG="12.0+PTX"
 ENV TORCH_CUDA_ARCH_LIST=${CUROBO_CUDA_ARCH_ARG}
 
-# **Use the torch Isaac Sim already ships. Do not install a second one.**
+# **Install torch, then make Isaac Sim's prebundled copy the SAME torch.**
 #
-# This layer used to pip-install torch 2.10.0 into site-packages, on the belief
-# that 6.0.1 shipped none. The build correctly refused, because it does:
-# exts**Deprecated**/omni.isaac.ml_archive/pip_prebundle carries torch
-# 2.11.0+cu128, and measured under a live Kit session, **that is the path torch
-# loads from** -- while a bare `python.sh` does not even have it on sys.path. So
-# "which torch is installed" and "which torch runs" are different questions.
+# Two builds were needed to establish what is actually true here, and each one
+# disproved half of the other:
 #
-# Two torches on one image is the failure this profile exists to avoid: cuRobo
-# compiles its CUDA kernels against whichever copy pip sees, Kit imports the
-# other, and the mismatch surfaces as an ABI fault on the first plan.
+#   1. `find .../pip_prebundle/torch/__init__.py` FOUND one. So Isaac Sim 6.0.1
+#      does ship torch -- 2.11.0+cu128, in exts**Deprecated**/omni.isaac.ml_archive,
+#      not the exts/ path the 4.x line used. It is on disk.
+#   2. `python.sh -c "import torch"` then failed with ModuleNotFoundError. So it
+#      is NOT on python.sh's sys.path: that prebundle is only added when Kit
+#      loads the extension, and a plain interpreter never sees it.
 #
-# The earlier belief came from a search with `find -type d`, which cannot match
-# `torch` when it is a symlink, plus a glob covering only exts/ and extscache/.
-# Recorded because the shape -- concluding a thing is absent because the search
-# could not see it -- is not specific to torch.
+# Both are true at once, and together they are the problem. `pip install
+# --no-build-isolation nvidia-curobo` runs under python.sh and needs `import
+# torch` to work, so a torch must go in site-packages. But Kit keeps loading the
+# prebundle's own copy -- so without the relink below the image ends up with
+# cuRobo's kernels compiled against one torch and Isaac Sim importing another,
+# which surfaces as an ABI fault on the first plan rather than at install time.
 #
-# The shipped torch is already the CUDA 12.8 build this toolkit matches, so there
-# is nothing to correct. Installing over it would require relinking the prebundle
-# at site-packages, which is exactly what Isaac Lab's own image does and why the
-# x-isaaclab profile ends up with one torch rather than two. Not doing it has
-# fewer moving parts.
+# The relink is what Isaac Lab's own image does, and the x-isaaclab profile is
+# the measured proof it works: there, pip_prebundle/torch is a symlink into
+# site-packages, `import torch` resolves 2.10.0 from both paths, and the full
+# parol6_sim_check --scene passes on it.
 #
+# 2.10.0 rather than the shipped 2.11.0 because that is the pairing NVIDIA
+# themselves verified: /opt/IsaacLab/docker/Dockerfile.curobo pins this same
+# cuRobo commit alongside torch 2.10.0 for this same Isaac Sim. If cuRobo ever
+# builds clean against 2.11.0, dropping the install entirely is simpler -- but
+# that is a measurement nobody has made.
+#
+# torchaudio is deliberately left alone: nothing here imports it, and Isaac Lab
+# leaves it too. The assertion below counts torch installs only.
+ARG CUROBO_TORCH_VERSION_ARG
+RUN --mount=type=cache,target=${DOCKER_USER_HOME}/.cache/pip \
+    ${ISAACSIM_ROOT_PATH}/python.sh -m pip install \
+    "torch==${CUROBO_TORCH_VERSION_ARG}" torchvision \
+    --index-url https://download.pytorch.org/whl/cu128
+
+# Point every prebundled torch at the one just installed, so there is exactly one
+# on the image however it is reached. Located by search rather than hardcoded:
+# this path already moved once between Isaac Sim lines, and a hardcoded path that
+# stops existing fails silently as a no-op.
+RUN set -euo pipefail && \
+    site="${ISAACSIM_ROOT_PATH}/kit/python/lib/python3.12/site-packages" && \
+    for pkg in torch torchvision; do \
+        [[ -d "${site}/${pkg}" ]] || { echo "FAIL: ${site}/${pkg} is missing" >&2; exit 1; }; \
+        while IFS= read -r bundled; do \
+            [[ -z "${bundled}" ]] && continue; \
+            echo "relinking ${bundled} -> ${site}/${pkg}"; \
+            rm -rf "${bundled}" && ln -s "${site}/${pkg}" "${bundled}"; \
+        done < <(find "${ISAACSIM_ROOT_PATH}" -path "*/pip_prebundle/${pkg}" -maxdepth 6 -print); \
+    done && \
+    echo "OK: prebundled torch now points at site-packages"
+
 # Gated BEFORE the cuRobo compile, not after: that compile is the expensive part
-# of this image, and a wrong torch makes every minute of it wasted.
+# of this image, and a wrong torch makes every minute of it wasted. The check
+# de-duplicates by realpath, which is what tells a second install apart from a
+# symlink to the first -- identical to a path search, opposite to a linker.
 COPY docker/verify_curobo.py /tmp/verify_curobo.py
 RUN ${ISAACSIM_ROOT_PATH}/python.sh /tmp/verify_curobo.py --torch-only
 

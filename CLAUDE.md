@@ -170,10 +170,12 @@ joints, two jaws — so a demonstration from any input path trains the same poli
 - **And check the inverse: that a thing is really absent.** `Dockerfile.curobo`
   was written around "Isaac Sim 6.0.1 ships no torch", from a `find -type d`
   that cannot match a symlink and a glob covering only `exts/`. It ships torch
-  2.11.0+cu128 in `extsDeprecated/omni.isaac.ml_archive`, and measured under a
-  live Kit session **that is the path torch loads from** — while a bare
-  `python.sh` does not have it on `sys.path` at all. A search that cannot see a
-  thing is not evidence the thing is gone.
+  2.11.0+cu128 in `extsDeprecated/omni.isaac.ml_archive`; Kit loads torch from
+  that path, and a bare `python.sh` cannot import it at all. Two failed builds
+  were needed because each disproved half of the other — on disk but not on
+  `sys.path` — and the fix needs both halves: install torch into site-packages
+  *and* point the prebundle at it, so there is one torch however it is reached.
+  A search that cannot see a thing is not evidence the thing is gone.
 - **`simulation_app.close()` discards the exit code**, and buffered stdout with
   it. It does not return — Kit tears the process down from inside it — so
   anything after it is dead code. Flush and `os._exit(code)` **before** calling
