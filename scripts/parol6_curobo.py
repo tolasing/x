@@ -68,6 +68,15 @@ TARGET_PRIM_PATH = "/World/target"
 TCP_MARKER_PATH = "/World/target_measured"
 
 TARGET_SIZE_M = 0.04
+# The ghost gripper's tint. Green when the last plan succeeded, red when it did
+# not -- and red is the common case, not an edge case: the reachable set is a
+# half-annulus with a keep-out radius and an azimuth limit, so most of the counter
+# is not plannable from where the carriage happens to be.
+GOAL_COLOUR_OK = (0.15, 0.75, 0.30)
+GOAL_COLOUR_FAIL = (0.90, 0.20, 0.15)
+# Translucent enough to read as a goal rather than as a second robot, opaque
+# enough to show which way the jaws are facing.
+GHOST_OPACITY = 0.45
 # Plan when the goal has moved at least this far, and only once it has stopped.
 GOAL_MOVED_M = 2.0e-3
 GOAL_MOVED_QUAT = 2.0e-3
@@ -804,28 +813,156 @@ def measured_tcp(tool, flange) -> tuple[np.ndarray, np.ndarray]:
 # --------------------------------------------------------------------------
 
 
-def author_target(stage, position: np.ndarray, rotation: np.ndarray) -> None:
-    """A draggable goal marker, and a second one showing where the tool actually is.
+def _visual_child(stage, link_path: str) -> str:
+    """The link's VISUAL geometry prim -- the one with no collider under it.
 
-    Plain USD rather than ``isaacsim.core.api.objects.VisualCuboid``: that class
-    lives under ``extsDeprecated`` on 6.0.1, and a bare ``Xform`` + ``Cube`` is
-    what the viewport manipulator edits anyway. Neither prim carries any physics
-    API -- a goal marker that fell to the floor would be a poor goal.
+    The importer gives every link **two** child Xforms off the same mesh: one
+    visual, one collision, distinguished only by a ``_1`` suffix on whichever it
+    wrote second. Matching on that suffix would be matching on the importer's
+    write order. Matching on ``PhysicsCollisionAPI`` matches on what the prim
+    actually *is*, which is the thing that must not come along: a goal marker
+    carrying a collider would be shoved around by the arm it is meant to guide.
     """
-    from pxr import Gf, Sdf, UsdGeom
+    from pxr import Usd, UsdPhysics
 
-    for path, colour, size in (
-        (TARGET_PRIM_PATH, (0.15, 0.75, 0.30), TARGET_SIZE_M),
-        (TCP_MARKER_PATH, (0.95, 0.75, 0.10), TARGET_SIZE_M * 0.45),
-    ):
+    link = stage.GetPrimAtPath(link_path)
+    if not link or not link.IsValid():
+        raise RuntimeError(f"no prim at {link_path} to take the target's visuals from")
+    visuals = [
+        child
+        for child in link.GetChildren()
+        if not any(
+            prim.HasAPI(UsdPhysics.CollisionAPI)
+            for prim in Usd.PrimRange(child, Usd.TraverseInstanceProxies())
+        )
+    ]
+    if len(visuals) != 1:
+        raise RuntimeError(
+            f"{link_path} has {len(visuals)} collider-free children "
+            f"{[c.GetName() for c in visuals]}, expected exactly one visual"
+        )
+    return str(visuals[0].GetPath())
+
+
+def author_target(stage, position: np.ndarray, rotation: np.ndarray, cell) -> None:
+    """A draggable goal that **is** the gripper, plus a marker at the measured TCP.
+
+    The goal is a detached copy of the robot's own SSG-48 visual meshes rather
+    than a cube standing in for them, which is the sibling isaac-cobot project's
+    idea. It is worth more here than it is there, because on this arm the goal
+    carries an *orientation* the operator has to get right: a cube looks the same
+    from every side, so a wrist roll that would put the jaws across the object
+    instead of around it is invisible until the arm has already moved. A ghost
+    gripper shows it before the plan runs.
+
+    **The target's origin is the TCP**, matching ``configs/curobo/parol6.yml``'s
+    ``ee_link: tool_tcp`` -- so where the operator drops the ghost's fingertips is
+    literally the goal. The copies' placement is **measured** off the composed
+    stage (each visual's transform relative to ``tool_tcp``) rather than derived
+    from ``UPSTREAM_TCP_OFFSET_M``: the gripper's links could pick up an offset of
+    their own, and this way the ghost follows the URDF instead of a constant that
+    agrees with it today.
+
+    Everything copied is stripped of physics and de-instanced, then checked. A
+    marker that fell to the floor, or that the arm could collide with, would be a
+    poor goal -- and USD refuses to author an opinion on an instance proxy, which
+    is what the importer leaves these meshes as.
+    """
+    import omni.kit.commands
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+    from parol6.gripper import SOLID_TOOL_LINKS
+    from parol6.scene import link_path
+
+    # The draggable handles. Defined first so the copies below land inside them.
+    for path in (TARGET_PRIM_PATH, TCP_MARKER_PATH):
+        if stage.GetPrimAtPath(path):
+            stage.RemovePrim(path)
         xform = UsdGeom.Xform.Define(stage, Sdf.Path(path))
         xform.AddTranslateOp().Set(Gf.Vec3d(*(float(v) for v in position)))
         xform.AddOrientOp().Set(Gf.Quatf(*(float(v) for v in matrix_to_quat(rotation))))
-        cube = UsdGeom.Cube.Define(stage, Sdf.Path(f"{path}/geom"))
-        cube.CreateSizeAttr().Set(1.0)
-        UsdGeom.Xformable(cube).AddScaleOp().Set(Gf.Vec3f(size, size, size))
-        cube.CreateDisplayColorAttr().Set([Gf.Vec3f(*colour)])
-        cube.CreateDisplayOpacityAttr().Set([0.55])
+
+    # A small cube for the measured TCP: it says "the tool is here", which needs a
+    # point and not a shape, and a second ghost gripper would just clutter the view.
+    cube = UsdGeom.Cube.Define(stage, Sdf.Path(f"{TCP_MARKER_PATH}/geom"))
+    cube.CreateSizeAttr().Set(1.0)
+    UsdGeom.Xformable(cube).AddScaleOp().Set(Gf.Vec3f(*([TARGET_SIZE_M * 0.35] * 3)))
+    cube.CreateDisplayColorAttr().Set([Gf.Vec3f(0.95, 0.75, 0.10)])
+    cube.CreateDisplayOpacityAttr().Set([0.85])
+
+    cache = UsdGeom.XformCache()
+    tcp_inverse = cache.GetLocalToWorldTransform(
+        stage.GetPrimAtPath(link_path(cell.articulation_path, TCP_LINK_NAME))
+    ).GetInverse()
+
+    copied: list[str] = []
+    for link_name in SOLID_TOOL_LINKS:
+        source = _visual_child(stage, link_path(cell.articulation_path, link_name))
+        destination = f"{TARGET_PRIM_PATH}/{link_name}"
+        # Relative to the TCP, measured now rather than assumed. USD is
+        # row-vector, so local = world * parent_to_world^-1.
+        local = cache.GetLocalToWorldTransform(stage.GetPrimAtPath(source)) * tcp_inverse
+        # exclusive_select=False: the default steals the viewport selection, and
+        # the operator is about to want the target selected, not its innards.
+        omni.kit.commands.execute(
+            "CopyPrim", path_from=source, path_to=destination, exclusive_select=False
+        )
+        prim = stage.GetPrimAtPath(destination)
+        if not prim or not prim.IsValid():
+            # CopyPrim auto-renames rather than overwriting, so a stale prim at the
+            # destination sends the copy somewhere else entirely -- silently.
+            raise RuntimeError(f"CopyPrim did not produce {destination} from {source}")
+        xformable = UsdGeom.Xformable(prim)
+        xformable.ClearXformOpOrder()
+        xformable.AddTransformOp().Set(local)
+        copied.append(destination)
+
+    _make_ghost(stage, TARGET_PRIM_PATH, GOAL_COLOUR_OK)
+
+    # Verify the two things that would make this a liability rather than a marker.
+    for prim in Usd.PrimRange(stage.GetPrimAtPath(TARGET_PRIM_PATH), Usd.TraverseInstanceProxies()):
+        for api, label in (
+            (UsdPhysics.CollisionAPI, "a collider"),
+            (UsdPhysics.RigidBodyAPI, "a rigid body"),
+        ):
+            if prim.HasAPI(api):
+                raise RuntimeError(f"the target's {prim.GetPath()} carries {label}")
+    meshes = [
+        prim
+        for prim in Usd.PrimRange(stage.GetPrimAtPath(TARGET_PRIM_PATH))
+        if prim.IsA(UsdGeom.Mesh)
+    ]
+    if not meshes:
+        raise RuntimeError(f"{TARGET_PRIM_PATH} has no mesh: the gripper ghost is empty")
+    print(
+        f"[parol6_curobo] target is a ghost of the SSG-48: {len(meshes)} meshes "
+        f"copied from {', '.join(SOLID_TOOL_LINKS)}",
+        flush=True,
+    )
+
+
+def _make_ghost(stage, root_path: str, colour: tuple[float, float, float]) -> None:
+    """Tint a copied subtree and make it translucent, so it reads as a goal.
+
+    Two steps that both have to happen. **De-instance first** -- the importer
+    marks these meshes instanceable and USD refuses to author any opinion on an
+    instance proxy, so a ``displayColor`` set without this is silently dropped.
+    **Then drop the material binding**, because a bound ``UsdPreviewSurface``
+    wins over ``displayColor`` and the ghost would render in the gripper's own
+    grey no matter what colour is asked for.
+    """
+    from pxr import Gf, Usd, UsdGeom, UsdShade
+
+    from parol6.kitchen_scene import _deinstance_subtree
+
+    _deinstance_subtree(stage, root_path)
+    for prim in Usd.PrimRange(stage.GetPrimAtPath(root_path)):
+        if not prim.IsA(UsdGeom.Gprim):
+            continue
+        UsdShade.MaterialBindingAPI(prim).UnbindAllBindings()
+        gprim = UsdGeom.Gprim(prim)
+        gprim.CreateDisplayColorAttr().Set([Gf.Vec3f(*colour)])
+        gprim.CreateDisplayOpacityAttr().Set([GHOST_OPACITY])
 
 
 def read_target(stage) -> tuple[np.ndarray, np.ndarray]:
@@ -855,17 +992,19 @@ def set_marker(stage, path: str, position: np.ndarray, rotation: np.ndarray | No
 
 
 def set_target_colour(stage, colour: tuple[float, float, float]) -> None:
-    """Recolour the goal. Red means the last plan failed.
+    """Recolour the whole ghost. Red means the last plan failed.
 
-    Worth the few lines: the reachable set is a half-annulus with a keep-out
-    radius and an azimuth limit, so a drag landing somewhere unplannable is the
-    COMMON case here, not an edge case, and a silent failure reads to the operator
-    exactly like the arm being stuck.
+    Every mesh, not one prim: the goal is three copied gripper links now, and
+    tinting only one of them would read as a rendering glitch rather than as an
+    answer. Cheap -- it is a handful of ``displayColor`` writes on prims that were
+    de-instanced and unbound from their material when the ghost was built, which
+    is what makes the write visible at all.
     """
-    from pxr import Gf, UsdGeom
+    from pxr import Gf, Usd, UsdGeom
 
-    prim = stage.GetPrimAtPath(f"{TARGET_PRIM_PATH}/geom")
-    UsdGeom.Gprim(prim).CreateDisplayColorAttr().Set([Gf.Vec3f(*colour)])
+    for prim in Usd.PrimRange(stage.GetPrimAtPath(TARGET_PRIM_PATH)):
+        if prim.IsA(UsdGeom.Gprim):
+            UsdGeom.Gprim(prim).CreateDisplayColorAttr().Set([Gf.Vec3f(*colour)])
 
 
 def draw_spheres(stage, robot_cfg: dict, articulation_path: str) -> int:
@@ -1303,7 +1442,7 @@ def run_interactive(world, robot, tool, stage, mount, flange, planner, dof_names
             new_path, seconds, status = planner.plan(positions, current_p, current_R)
             in_zone = mount.in_work_zone(float(current_p[0]), float(current_p[1]))
             if new_path is None:
-                set_target_colour(stage, (0.90, 0.20, 0.15))
+                set_target_colour(stage, GOAL_COLOUR_FAIL)
                 local, _ = world_to_root(mount, current_p, np.eye(3))
                 print(
                     f"[parol6_curobo] no plan ({status}) in {seconds:.2f} s. goal "
@@ -1313,7 +1452,7 @@ def run_interactive(world, robot, tool, stage, mount, flange, planner, dof_names
                     flush=True,
                 )
             else:
-                set_target_colour(stage, (0.15, 0.75, 0.30))
+                set_target_colour(stage, GOAL_COLOUR_OK)
                 path, index = new_path, 0
                 if ARGS.debug_plan:
                     print(
@@ -1380,7 +1519,7 @@ def main() -> int:
         locked_rail = float(_as_numpy(robot.get_dof_positions())[0][dof_names.index(RAIL_JOINT_NAME)])
     robot_cfg = load_robot_cfg(rail_weight=ARGS.rail_weight, locked_rail=locked_rail)
 
-    author_target(stage, home_tcp, home_rotation(mount, flange))
+    author_target(stage, home_tcp, home_rotation(mount, flange), cell)
     if ARGS.draw_spheres:
         draw_spheres(stage, robot_cfg, cell.articulation_path)
 

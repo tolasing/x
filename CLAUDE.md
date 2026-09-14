@@ -138,6 +138,20 @@ plans the 7-DOF chain including the rail, because a dragged target is otherwise
 unreachable almost everywhere, and it prices the rail explicitly
 (`cspace_distance_weight`) rather than letting the units decide.
 
+**Its target is a ghost of the SSG-48, not a cube** — a detached, translucent
+copy of the gripper's own visual meshes, origin at the TCP to match the config's
+`ee_link: tool_tcp`. That is worth more than a marker because the goal carries an
+*orientation*: a cube looks the same from every side, so a wrist roll that would
+put the jaws across an object rather than around it is invisible until the arm
+moves. The copies are placed by measuring each visual's transform relative to
+`tool_tcp` on the composed stage, and verified to overlay the live gripper to
+**0.0000 mm** per link. Two things make it work at all and are silent if missed:
+the importer marks these meshes instanceable and USD drops any opinion authored
+on an instance proxy, and a bound `UsdPreviewSurface` beats `displayColor`, so
+the ghost must be de-instanced *and* unbound before it can be tinted green or
+red. It is also asserted to carry no collider and no rigid body — a goal the arm
+could collide with would be worse than no goal.
+
 **The action vector is the articulation's own 9-DOF target** — rail, six arm
 joints, two jaws — so a demonstration from any input path trains the same policy.
 
