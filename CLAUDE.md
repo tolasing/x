@@ -163,11 +163,17 @@ joints, two jaws — so a demonstration from any input path trains the same poli
   already moved once.
 - **Author everything physics-related before `World()`/`world.reset()`.** A
   physics tensor view created after PhysX initialises them is invalidated.
-- **Verify authored physics on the composed stage.** Seven times now something
+- **Verify authored physics on the composed stage.** Six times now something
   authored has silently never reached the runtime — a visual-only material
   binding, an unschematized SDF collider, a double-scaled collider, a discarded
-  contact offset, a dangling URDF material, an STL with no normals, a Dockerfile
-  deleting a path that no longer exists. Read it back.
+  contact offset, a dangling URDF material, an STL with no normals. Read it back.
+- **And check the inverse: that a thing is really absent.** `Dockerfile.curobo`
+  was written around "Isaac Sim 6.0.1 ships no torch", from a `find -type d`
+  that cannot match a symlink and a glob covering only `exts/`. It ships torch
+  2.11.0+cu128 in `extsDeprecated/omni.isaac.ml_archive`, and measured under a
+  live Kit session **that is the path torch loads from** — while a bare
+  `python.sh` does not have it on `sys.path` at all. A search that cannot see a
+  thing is not evidence the thing is gone.
 - **`simulation_app.close()` discards the exit code**, and buffered stdout with
   it. It does not return — Kit tears the process down from inside it — so
   anything after it is dead code. Flush and `os._exit(code)` **before** calling

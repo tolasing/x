@@ -53,18 +53,17 @@ echo "[devcontainer] Plain Isaac Sim/Newton image ready: x-base${IMAGE_SUFFIX}."
 # This layer installs a CUDA 12.8 toolkit (~4 GB) and then COMPILES cuRobo's
 # CUDA kernels from source, so a cold build takes a long while -- far longer
 # than the Isaac Lab one. It is cached like any other layer; only a changed
-# CUROBO_COMMIT / CUROBO_TORCH_VERSION / CUROBO_CUDA_ARCH forces the recompile.
+# CUROBO_COMMIT or CUROBO_CUDA_ARCH forces the recompile.
 build_if_needed "x-curobo${IMAGE_SUFFIX}" \
     --network host \
     -f "${REPO_ROOT}/docker/Dockerfile.curobo" \
     --build-arg DOCKER_NAME_SUFFIX="${IMAGE_SUFFIX}" \
     --build-arg CUROBO_COMMIT_ARG="${CUROBO_COMMIT}" \
-    --build-arg CUROBO_TORCH_VERSION_ARG="${CUROBO_TORCH_VERSION}" \
     --build-arg CUROBO_CUDA_ARCH_ARG="${CUROBO_CUDA_ARCH}" \
     -t "x-curobo${IMAGE_SUFFIX}" \
     "${REPO_ROOT}"
 
-echo "[devcontainer] cuRobo image ready: x-curobo${IMAGE_SUFFIX} (${CUROBO_COMMIT:0:12}, torch ${CUROBO_TORCH_VERSION}, arch ${CUROBO_CUDA_ARCH})."
+echo "[devcontainer] cuRobo image ready: x-curobo${IMAGE_SUFFIX} (${CUROBO_COMMIT:0:12}, arch ${CUROBO_CUDA_ARCH})."
 
 # X11 forwarding: generate a magic-cookie xauth file the compose file mounts
 # into the container as XAUTHORITY. Best-effort -- don't fail the whole

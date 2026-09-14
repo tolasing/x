@@ -16,13 +16,21 @@ no flag (the default)
     startup so a broken install is named at the banner rather than misdiagnosed
     three layers into a failed plan.
 
-The reason this is a build layer at all: this project has now found six separate
-cases of something authored never reaching the runtime it was authored for -- a
-visual-only material binding, ``Coffee_Mug_A01``'s unschematized SDF collider,
-the double-scaled table collider, the discarded sub-minimum contact offset, a
-dangling URDF material, and an ``omni.isaac.ml_archive`` path that stopped
-existing. A pip install that "succeeded" while compiling nothing is the same
-shape, and it is invisible until the first plan.
+``--torch-only``
+    Only the torch checks, with no requirement that cuRobo is installed. The
+    Dockerfile runs this BEFORE the cuRobo compile, which is the expensive part
+    of the image.
+
+The reason this is a build layer at all: this project keeps finding things that
+never reach the runtime they were authored for -- a visual-only material binding,
+an unschematized SDF collider, a double-scaled collider, a discarded contact
+offset, a dangling URDF material, an STL with no normals. A pip install that
+"succeeded" while compiling nothing is the same shape, and it is invisible until
+the first plan.
+
+It also catches the inverse, which cost a build here: a thing wrongly believed
+ABSENT. ``omni.isaac.ml_archive`` did not disappear in 6.0.1 -- it moved to
+``extsDeprecated/`` and still ships torch.
 """
 
 from __future__ import annotations
@@ -45,8 +53,34 @@ def _ok(message: str) -> None:
     print(f"OK:   {message}", flush=True)
 
 
+def torch_installs() -> list[str]:
+    """Every distinct torch on the image, resolved through symlinks.
+
+    ``realpath`` is what makes this meaningful. Isaac Sim ships torch inside
+    ``extsDeprecated/omni.isaac.ml_archive/pip_prebundle``, and an image that also
+    has one in ``site-packages`` may have **two installs** or **one install and a
+    symlink** -- which look identical to a path search and are completely
+    different to a linker. Isaac Lab's own image is the second kind, on purpose.
+    """
+    root = os.environ.get("ISAACSIM_ROOT_PATH", "/isaac-sim")
+    found = glob.glob(os.path.join(root, "**", "torch", "version.py"), recursive=True)
+    return sorted({os.path.realpath(path) for path in found})
+
+
 def check_torch() -> list[str]:
-    """The right torch, resolved from the right place."""
+    """One torch, built for the CUDA this image's toolkit matches.
+
+    **Two torches on one image is the failure this whole profile exists to
+    avoid**, and it is silent: cuRobo compiles its CUDA kernels against whichever
+    copy ``pip`` sees, Kit then imports the other, and the mismatch surfaces as an
+    ABI fault on the first plan rather than at install time.
+
+    It is a live risk here rather than a hypothetical. Isaac Sim 6.0.1 ships
+    ``torch 2.11.0+cu128`` in ``extsDeprecated/omni.isaac.ml_archive`` and **Kit
+    loads torch from that path**, while a bare ``python.sh`` does not even have it
+    on ``sys.path``. So "which torch is installed" and "which torch runs" are two
+    questions with two answers, and only counting the installs settles it.
+    """
     failures: list[str] = []
     try:
         import torch
@@ -63,14 +97,18 @@ def check_torch() -> list[str]:
             "at the first plan, not at import"
         )
 
-    # python.sh resolves an extension's pip_prebundle BEFORE site-packages, so a
-    # bundled torch silently wins over the installed one. Isaac Sim 6.0.1 ships
-    # none, which is exactly why this is asserted rather than assumed.
-    if "pip_prebundle" in torch.__file__:
+    installs = torch_installs()
+    for path in installs:
+        print(f"      install: {path}", flush=True)
+    if len(installs) > 1:
         failures.append(
-            f"torch resolved from a pip_prebundle ({torch.__file__}), not "
-            "site-packages -- cuRobo compiled against a different copy"
+            f"{len(installs)} distinct torch installs on this image. cuRobo would "
+            "compile against one and Isaac Sim import the other. Either drop the "
+            "extra, or point it at the one to keep with a symlink the way Isaac "
+            "Lab's own image does"
         )
+    elif installs:
+        _ok(f"exactly one torch install on the image ({len(installs)})")
     return failures
 
 
@@ -167,11 +205,21 @@ def main() -> int:
         action="store_true",
         help="skip the checks that need a live GPU (for use inside docker build)",
     )
+    parser.add_argument(
+        "--torch-only",
+        action="store_true",
+        help=(
+            "check only torch, and do not require cuRobo. Run BEFORE the cuRobo "
+            "compile: that compile is the expensive part of the image, and a wrong "
+            "torch makes every minute of it wasted"
+        ),
+    )
     args = parser.parse_args()
 
     failures = check_torch()
-    failures += check_curobo()
-    if not args.build and not failures:
+    if not args.torch_only:
+        failures += check_curobo()
+    if not args.build and not args.torch_only and not failures:
         failures += check_device()
 
     if failures:
@@ -181,7 +229,7 @@ def main() -> int:
         print(f"\nFAIL: cuRobo verification -- {len(failures)} check(s) failed", flush=True)
         return 1
 
-    scope = "build-time" if args.build else "runtime"
+    scope = "torch" if args.torch_only else ("build-time" if args.build else "runtime")
     print(f"\nPASS: cuRobo {scope} verification", flush=True)
     return 0
 

@@ -69,7 +69,7 @@ RUN set -euo pipefail && \
 
 ENV CUDA_HOME=/usr/local/cuda-12.8
 ENV PATH=${CUDA_HOME}/bin:${PATH}
-ENV LD_LIBRARY_PATH=${CUDA_HOME}/lib64:${LD_LIBRARY_PATH}
+ENV LD_LIBRARY_PATH=${CUDA_HOME}/lib64:${LD_LIBRARY_PATH:-}
 
 # 12.0 is sm_120, the dev GPU (RTX 5050 Laptop, Blackwell -- CLAUDE.md records
 # the card). +PTX keeps other architectures working via JIT. Isaac Lab's own
@@ -78,35 +78,34 @@ ENV LD_LIBRARY_PATH=${CUDA_HOME}/lib64:${LD_LIBRARY_PATH}
 ARG CUROBO_CUDA_ARCH_ARG="12.0+PTX"
 ENV TORCH_CUDA_ARCH_LIST=${CUROBO_CUDA_ARCH_ARG}
 
-# Install a CUDA-12.8-matched torch. cuRobo needs torch present before its own
-# install step below, and x-base has none at all: Isaac Sim 6.0.1 ships no torch
-# of its own, and it is only the x-isaaclab profile where isaaclab.sh installs
-# one. Pinned to the exact version Isaac Lab independently converged on for this
-# Isaac Sim, so the two profiles agree rather than drifting apart.
-ARG CUROBO_TORCH_VERSION_ARG
-RUN --mount=type=cache,target=${DOCKER_USER_HOME}/.cache/pip \
-    ${ISAACSIM_ROOT_PATH}/python.sh -m pip install \
-    "torch==${CUROBO_TORCH_VERSION_ARG}" --index-url https://download.pytorch.org/whl/cu128
-
-# Isaac Sim 4.x shipped its own torch under exts/omni.isaac.ml_archive/pip_prebundle/,
-# which python.sh's sys.path resolves BEFORE site-packages, so `import torch`
-# picked up that copy instead of the installed one. The historical version of
-# this file deleted that directory. **On 6.0.1 that extension does not exist**,
-# so the deletion is a silent no-op -- exactly the shape of failure this project
-# has now found repeatedly (a visual-only material binding, an unschematized SDF
-# collider, a double-scaled table collider, a discarded contact offset, a
-# dangling material). So it is replaced by an assertion instead: if a prebundled
-# torch ever comes back, this build fails loudly rather than importing the wrong
-# copy at runtime.
-RUN set -euo pipefail && \
-    shadow="$(find ${ISAACSIM_ROOT_PATH} -path '*/pip_prebundle/torch/__init__.py' -print -quit)" && \
-    if [[ -n "${shadow}" ]]; then \
-        echo "FAIL: a prebundled torch shadows site-packages at ${shadow}." >&2 && \
-        echo "      python.sh resolves pip_prebundle before site-packages, so cuRobo" >&2 && \
-        echo "      would compile against one torch and import another. Remove it." >&2 && \
-        exit 1; \
-    fi && \
-    echo "OK: no prebundled torch shadows site-packages"
+# **Use the torch Isaac Sim already ships. Do not install a second one.**
+#
+# This layer used to pip-install torch 2.10.0 into site-packages, on the belief
+# that 6.0.1 shipped none. The build correctly refused, because it does:
+# exts**Deprecated**/omni.isaac.ml_archive/pip_prebundle carries torch
+# 2.11.0+cu128, and measured under a live Kit session, **that is the path torch
+# loads from** -- while a bare `python.sh` does not even have it on sys.path. So
+# "which torch is installed" and "which torch runs" are different questions.
+#
+# Two torches on one image is the failure this profile exists to avoid: cuRobo
+# compiles its CUDA kernels against whichever copy pip sees, Kit imports the
+# other, and the mismatch surfaces as an ABI fault on the first plan.
+#
+# The earlier belief came from a search with `find -type d`, which cannot match
+# `torch` when it is a symlink, plus a glob covering only exts/ and extscache/.
+# Recorded because the shape -- concluding a thing is absent because the search
+# could not see it -- is not specific to torch.
+#
+# The shipped torch is already the CUDA 12.8 build this toolkit matches, so there
+# is nothing to correct. Installing over it would require relinking the prebundle
+# at site-packages, which is exactly what Isaac Lab's own image does and why the
+# x-isaaclab profile ends up with one torch rather than two. Not doing it has
+# fewer moving parts.
+#
+# Gated BEFORE the cuRobo compile, not after: that compile is the expensive part
+# of this image, and a wrong torch makes every minute of it wasted.
+COPY docker/verify_curobo.py /tmp/verify_curobo.py
+RUN ${ISAACSIM_ROOT_PATH}/python.sh /tmp/verify_curobo.py --torch-only
 
 # Install cuRobo from source, pinned to the commit recorded in .env.curobo.
 ARG CUROBO_COMMIT_ARG
@@ -122,7 +121,6 @@ RUN --mount=type=cache,target=${DOCKER_USER_HOME}/.cache/pip \
 # is that the right torch is resolved, that cuRobo imported, and that its CUDA
 # kernels actually got compiled -- an empty curobolib is a cuRobo that will fail
 # on the first plan, not on import.
-COPY docker/verify_curobo.py /tmp/verify_curobo.py
 RUN ${ISAACSIM_ROOT_PATH}/python.sh /tmp/verify_curobo.py --build && rm -f /tmp/verify_curobo.py
 
 WORKDIR ${DOCKER_X_PATH}
