@@ -1,0 +1,30 @@
+{
+  "name": "x (cuRobo)",
+  "dockerComposeFile": [
+    "docker-compose.devcontainer.yaml"
+  ],
+  "initializeCommand": "bash ${localWorkspaceFolder}/.devcontainer/curobo/build-images.sh",
+  "service": "x",
+  "workspaceFolder": "/workspace/x",
+  "mounts": [
+    "source=${localWorkspaceFolder},target=/workspace/x,type=bind,consistency=cached"
+  ],
+  "postCreateCommand": "git config --global --add safe.directory /workspace/x",
+  "overrideCommand": false,
+  "shutdownAction": "stopCompose",
+  "remoteEnv": {
+    "ISAACSIM_PATH": "/isaac-sim",
+    "CUDA_HOME": "/usr/local/cuda-12.8",
+    "OMNI_KIT_ALLOW_ROOT": "1"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "ms-python.vscode-pylance",
+        "charliermarsh.ruff",
+        "anthropic.claude-code"
+      ]
+    }
+  }
+}

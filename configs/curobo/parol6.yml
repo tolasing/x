@@ -1,0 +1,207 @@
+# cuRobo robot config for the rail-mounted PAROL6 with the SSG-48 gripper.
+#
+# Schema follows cuRobo's own bundled franka.yml at the commit pinned in
+# ../../docker/.env.curobo -- read that file rather than guessing at keys; two
+# of the notes below were paid for once already on this project's CR5 config.
+#
+#   1. There is NO `joint_limits` key. cuRobo reads joint position limits
+#      straight from the URDF, with no override field, and an invalid key is a
+#      TypeError on load rather than a warning. The limits that apply here are
+#      therefore ../../robots/parol6/derived/urdf/parol6_fixed.urdf's, which
+#      parol6_robot.py derives from upstream's published set -- the same single
+#      source PinocchioArmIK and the Isaac Sim importer read. CLAUDE.md records
+#      the rail's own travel being raised in a config and silently ignored
+#      because the URDF was not re-derived; there is deliberately no second copy
+#      of any limit here.
+#
+#   2. `urdf_path`, `asset_root_path` and `collision_spheres` below are
+#      REPO-ROOT-RELATIVE for readability, and cuRobo will NOT resolve them that
+#      way. Its own loader joins the first two against
+#      `curobo.util_file.get_assets_path()` and the third against
+#      `get_robot_configs_path()` -- both inside cuRobo's install -- unless the
+#      caller rewrites them to absolute paths first. `parol6_curobo.load_robot_cfg()`
+#      does exactly that; anything else loading this file must too, or cuRobo
+#      looks inside its own package and reports a missing file that is right here.
+#
+# The derived URDF is a GITIGNORED BUILD ARTIFACT. Run
+# `parol6_robot.build_parol6_urdf()` (or any entrypoint that calls it) before
+# loading this config on a fresh checkout.
+
+robot_cfg:
+  kinematics:
+    urdf_path: "robots/parol6/derived/urdf/parol6_fixed.urdf"
+    # The derived URDF references its STL meshes by ABSOLUTE host path already
+    # (parol6_robot._rewrite_mesh_uris rewrites upstream's package:// URIs,
+    # because two different upstream directories answer the same prefix with
+    # different content under the same file names). So nothing actually resolves
+    # through this root; it is set for schema completeness.
+    asset_root_path: "robots/parol6"
+
+    # rail_base is the URDF root and the frame fix_base=True pins -- the same
+    # frame Parol6CellInfo.root_position names in world, and the frame every
+    # crossing between solver and world coordinates goes through. NOT base_link:
+    # that rides the carriage.
+    base_link: "rail_base"
+
+    # **The TCP, not the flange, and that distinction has already cost this
+    # project 105 mm once.** parol6_robot.TOOL_LINK_NAME is "L6", the bare
+    # flange, and PinocchioArmIK solves to it with the tool offset applied
+    # separately. Here the goal is a cube the operator drags, and what they mean
+    # by dropping it somewhere is "put the fingertips there" -- which is what
+    # --tool-point already defaults to on the teleop path. tool_tcp is a real
+    # fixed link 0.105 m out along L6's -Z (parol6_gripper.UPSTREAM_TCP_OFFSET_M,
+    # read out of the xacro and asserted against it), so naming it here makes the
+    # cube's position literally the goal and removes a conversion that would
+    # otherwise have to be right in two places.
+    ee_link: "tool_tcp"
+
+    # Every link carrying collision geometry. rail_base is inertial-only and
+    # tool_tcp is an empty frame link, so neither can appear -- listing a link
+    # with no geometry is how a sphere file ends up with an entry nothing fills.
+    collision_link_names:
+      - "base_link"
+      - "L1"
+      - "L2"
+      - "L3"
+      - "L4"
+      - "L5"
+      - "L6"
+      - "tool_body"
+      - "tool_left_jaw"
+      - "tool_right_jaw"
+    # Generated, not hand-written: `parol6_curobo.py --fit-spheres` fits these to
+    # the actual STL geometry and verifies the fit encloses it. See that file's
+    # header for the fit parameters and the measured worst-case overshoot.
+    collision_spheres: "parol6_spheres.yml"
+    collision_sphere_buffer: 0.005
+    use_global_cumul: true
+
+    mesh_link_names:
+      - "base_link"
+      - "L1"
+      - "L2"
+      - "L3"
+      - "L4"
+      - "L5"
+      - "L6"
+      - "tool_body"
+      - "tool_left_jaw"
+      - "tool_right_jaw"
+
+    # **The jaws are real prismatic DOFs and must not be planned.** They are in
+    # cspace.joint_names below because that list is the robot's full
+    # configuration space -- matching Parol6UrdfConfig.dof_names exactly, in
+    # order -- and lock_joints is what removes them from the optimised set. The
+    # same shape franka.yml uses for its two finger joints.
+    #
+    # Locked at 0.0, which is OPEN: parol6_gripper records that the jaw meshes
+    # are authored at the vendor's full 48 mm stroke and closing moves each jaw
+    # inward (JAW_OPEN_M = 0.0, JAW_CLOSED_M = 0.024). Open is also the widest
+    # footprint, so planning against it is the conservative choice -- a path
+    # cleared with the jaws open is still clear with them closed.
+    lock_joints: {"tool_left_jaw_joint": 0.0, "tool_right_jaw_joint": 0.0}
+
+    # Adjacent links, which touch by construction. Kept as tight as the geometry
+    # allows: over-ignoring lets the arm plan through itself, which is far worse
+    # than a plan that fails. Several of these pairs share a coincident frame --
+    # joint1 and joint6 both have an all-zero origin -- so they are not optional.
+    self_collision_ignore:
+      base_link: ["L1", "L2"]
+      L1: ["L2", "L3"]
+      L2: ["L3", "L4"]
+      L3: ["L4", "L5"]
+      L4: ["L5", "L6", "tool_body"]
+      L5: ["L6", "tool_body", "tool_left_jaw", "tool_right_jaw"]
+      L6: ["tool_body", "tool_left_jaw", "tool_right_jaw"]
+      tool_body: ["tool_left_jaw", "tool_right_jaw"]
+      tool_left_jaw: ["tool_right_jaw"]
+
+    self_collision_buffer:
+      base_link: 0.0
+      L1: 0.0
+      L2: 0.0
+      L3: 0.0
+      L4: 0.0
+      L5: 0.0
+      L6: 0.0
+      tool_body: 0.0
+      tool_left_jaw: 0.0
+      tool_right_jaw: 0.0
+
+    cspace:
+      # **The articulation's own DOF order**, which parol6_robot builds as
+      # (rail, arm, jaws) because the rail is upstream of joint1. Matching it
+      # exactly is what lets a planned joint vector be written to the
+      # articulation without a reordering step that could silently transpose two
+      # joints -- though parol6_curobo.py still resolves every index BY NAME,
+      # per this repo's first convention.
+      joint_names:
+        - "rail_joint"
+        - "joint1"
+        - "joint2"
+        - "joint3"
+        - "joint4"
+        - "joint5"
+        - "joint6"
+        - "tool_left_jaw_joint"
+        - "tool_right_jaw_joint"
+
+      # **Measured, not chosen.** This is the arm's own shipped home pose,
+      # produced by the same solve parol6_teleop.main() runs: the top-down grasp
+      # at HOME_RADIUS_M = 0.18 in the mount frame, 0.15 m above the counter, at
+      # --home-yaw -90 deg, solved with PinocchioArmIK and kept best-conditioned
+      # (min_sv 0.1191). Cross-checked by forward kinematics: the TCP lands
+      # 0.0150 mm from the commanded point.
+      #
+      # Regenerate with `parol6_curobo.py --print-retract` after any change to
+      # the URDF, the mount or the home defaults. The CR5 config this project
+      # shipped before used an all-zeros retract explicitly labelled a
+      # placeholder; a retract pose that is not a real pose biases every seed.
+      #
+      # Rail at 0.0 = rail centre, jaws at 0.0 = open (and locked, above).
+      retract_config: [0.0, -0.000039, -0.121460, 0.552646, -0.000022, 1.139658, 1.570721, 0.0, 0.0]
+
+      null_space_weight: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+
+      # **The rail's weight is the one number here that needs judgement, and it
+      # is deliberately not 1.0.**
+      #
+      # CLAUDE.md, "Redundancy plus a prismatic joint: the minimum-norm step
+      # picks the rail": a cost over a joint vector mixing metres and radians is
+      # dimensionally meaningless, and it decides which joint does the work. A
+      # prismatic column is metres-of-tool per metre-of-joint, magnitude 1; this
+      # short arm's revolute columns are 0.1..0.35. So the carriage is 3-10x
+      # "cheaper" than any arm joint, and a solver reaches for it to satisfy
+      # anything with a component along the rail. Measured on --axis-check with
+      # the rail in the IK chain: a swing delivered 96% of itself by sliding the
+      # whole robot, and a command with NO translation in it at all -- a pure
+      # wrist roll -- travelled the carriage 81 mm.
+      #
+      # That finding was about a per-tick damped-least-squares step, and cuRobo
+      # is a trajectory optimiser with this weight exposed rather than implied.
+      # But the column-magnitude ratio is a property of the ROBOT, not of the
+      # solver, so the same pull exists here. 5.0 is the middle of the measured
+      # 3-10x range: it prices a metre of carriage like a metre of tool motion
+      # made by the arm, rather than like a radian.
+      #
+      # **This is a starting point, not a measurement.** `--plan-check` reports
+      # carriage excursion per goal, and `--rail-weight` overrides this for an
+      # A/B. Set it from what that reports; do not tune it to make a table look
+      # tidy.
+      cspace_distance_weight: [5.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+
+      # **ASSUMED.** Nobody publishes acceleration or jerk limits for this arm --
+      # not upstream's URDF, not the vendor docs, not the BOM. cuRobo reads
+      # velocity and effort from the URDF (where they ARE derived: 3.0 rad/s is
+      # upstream's own figure, and the efforts trace to each BOM motor's
+      # datasheet through its published reduction), but these two have no source
+      # to read. Named here the way parol6_robot names ASSUMED_MOTOR_ASSIGNMENT
+      # and ASSUMED_USABLE_TORQUE_FRACTION.
+      #
+      # Set well under franka.yml's 15.0 / 500.0, which is a 7-DOF industrial arm
+      # on servo drives; this is a 5.5 kg 3D-printed arm on open-loop steppers,
+      # where CLAUDE.md already warns that nothing in the URDF models backlash,
+      # belt compliance or print-layer flex. Conservative costs planning time,
+      # not correctness.
+      max_acceleration: 5.0
+      max_jerk: 250.0

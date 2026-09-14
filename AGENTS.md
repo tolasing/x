@@ -445,6 +445,61 @@ conventional half-of-holding sizing (1.37 / 6.11 / 5.25 / 0.86 / 0.86 / 0.61 N m
 
 Changing it re-derives the URDF and invalidates the cached USD import.
 
+### cuRobo motion planning, and a target dragged in the GUI
+
+**Requires the `x-curobo` Docker profile specifically** — the way `--gamepad`
+requires `x-isaaclab`. cuRobo is a source build against a CUDA 12.8 toolchain the
+plain `x-base` image does not carry, so nothing below runs anywhere else. Build
+it with `.devcontainer/curobo/build-images.sh`, or
+`docker compose --profile curobo build`.
+
+`scripts/parol6_curobo.py` is the first motion **planner** on this branch. Every
+other path here runs `PinocchioArmIK`, a per-tick damped-least-squares solve with
+no notion of obstacles; cuRobo plans a collision-aware trajectory around the
+counter, the sink and the rail hardware. Drag `/World/target` in the viewport,
+let go, and the arm plans and executes a path to it.
+
+```bash
+cd /workspace/x
+# no Isaac Sim, no cuRobo -- solve the shipped home pose and print retract_config
+/isaac-sim/python.sh scripts/parol6_curobo.py --print-retract
+# cuRobo but no Isaac Sim -- fit the collision spheres and verify they enclose the meshes
+/isaac-sim/python.sh scripts/parol6_curobo.py --fit-spheres
+# canonical check: asserts and exits non-zero
+/isaac-sim/python.sh scripts/parol6_curobo.py --plan-check --headless --no-render
+/isaac-sim/python.sh scripts/parol6_curobo.py --plan-check --pin-rail --headless --no-render
+# GUI: look at the fitted spheres, then drive
+/isaac-sim/python.sh scripts/parol6_curobo.py --draw-spheres
+/isaac-sim/python.sh scripts/parol6_curobo.py
+```
+
+**`configs/curobo/parol6_spheres.yml` is generated and gitignored**, like the
+derived URDF it is fitted to. Spheres that no longer match the geometry are a
+collision check that passes through it without a word, so they are regenerated
+rather than committed. Run `--fit-spheres` once after building the image; every
+other mode refuses to start without the file and says exactly that.
+
+**The rail is in the planned chain** — seven joints, `rail_joint` plus
+`joint1..joint6`, against a 6-DOF task. That is deliberate and it is the opposite
+of the teleop path's default: without it a dragged target is only reachable inside
+the 0.10–0.31 m half-annulus about the shoulder, and with it the arm services the
+counter's whole 3.02 m. CLAUDE.md's "Redundancy plus a prismatic joint" warning is
+answered rather than ignored — the rail is **priced** (`cspace_distance_weight`
+5.0, the middle of the measured 3–10× column-magnitude ratio) instead of being
+free, `--plan-check` reports carriage excursion on every goal, and `--rail-weight`
+/ `--pin-rail` are the A/Bs.
+
+**Size the GPU budget before running with a viewport.** The defaults are well
+under both reference implementations' (`--trajopt-seeds 4` against 12,
+`--collision-cache-obb 30` / `--collision-cache-mesh 20` against Isaac Lab's
+150/150) because this is an 8 GB card and CLAUDE.md records a GPU OOM in this same
+cell that killed Kit from inside the renderer, uncatchable from Python. Run
+`--headless --no-render` first.
+
+This path is independent of everything else on the branch in both directions:
+nothing imports it, it imports no Isaac Lab, and it does not touch
+`parol6_teleop.py`. The gamepad and VR numbers cannot move because it exists.
+
 ### PAROL6 gamepad teleoperation
 
 `scripts/parol6_teleop.py` drives the flange from a gamepad over the same control

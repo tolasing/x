@@ -105,6 +105,39 @@ services:
     stdin_open: true
     tty: true
 
+  # Adds NVlabs cuRobo (pinned commit) on top of x-base. Wanted for
+  # collision-aware motion planning: scripts/parol6_curobo.py drives the PAROL6
+  # to a target cube dragged in the viewport, which the per-tick PinocchioArmIK
+  # of the gamepad/VR paths cannot do -- it has no notion of obstacles.
+  #
+  # Deliberately FROM x-base and not x-isaaclab: nothing that entrypoint imports
+  # touches Isaac Lab, so there is no reason to inherit the pin-pink breakage
+  # Dockerfile.isaaclab documents. This profile therefore has no Se3Gamepad and
+  # cannot run --gamepad; that path stays on x-isaaclab.
+  x-curobo:
+    profiles: [ "curobo" ]
+    env_file:
+      - .env.base
+      - .env.curobo
+    build:
+      context: ../
+      dockerfile: docker/Dockerfile.curobo
+      args:
+        - DOCKER_NAME_SUFFIX=${DOCKER_NAME_SUFFIX-}
+        - CUROBO_COMMIT_ARG=${CUROBO_COMMIT}
+        - CUROBO_TORCH_VERSION_ARG=${CUROBO_TORCH_VERSION}
+        - CUROBO_CUDA_ARCH_ARG=${CUROBO_CUDA_ARCH}
+    image: x-curobo${DOCKER_NAME_SUFFIX-}
+    container_name: x-curobo${DOCKER_NAME_SUFFIX-}
+    environment: *default-x-environment
+    volumes: *default-x-volumes
+    network_mode: host
+    privileged: true
+    deploy: *default-x-deploy
+    entrypoint: bash
+    stdin_open: true
+    tty: true
+
 volumes:
   isaac-cache-kit:
   isaac-cache-ov:

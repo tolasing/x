@@ -44,9 +44,12 @@ RUN git clone --depth 1 --branch ${ISAACLAB_REF_ARG} \
 RUN ln -sfn ${ISAACSIM_ROOT_PATH} ${ISAACLAB_PATH}/_isaac_sim
 
 # Installs Isaac Lab's own packages plus the selected learning framework into
-# Isaac Sim's Python. Isaac Lab pulls its own CUDA-matched torch here; unlike
-# Dockerfile.curobo there is no pre-existing torch in x-base to conflict with,
-# so no bundled copy has to be removed first.
+# Isaac Sim's Python. Isaac Lab pulls its own CUDA-matched torch here (measured
+# in the built image: 2.10.0+cu128), because x-base has none: Isaac Sim 6.0.1
+# ships no torch of its own. That was NOT true on the 4.x line, where
+# exts/omni.isaac.ml_archive/pip_prebundle/torch shadowed site-packages and had
+# to be deleted first -- see Dockerfile.curobo, which now asserts the absence
+# rather than performing a deletion that would silently do nothing.
 ARG ISAACLAB_INSTALL_TARGET_ARG
 RUN --mount=type=cache,target=${DOCKER_USER_HOME}/.cache/pip \
     cd ${ISAACLAB_PATH} && \

@@ -65,3 +65,11 @@ assets/kitchen/*
 # rule the derived URDFs and fetched vendor bundles follow.
 datasets/
 runs/
+
+# cuRobo collision spheres, fitted to the derived URDF's own STL meshes by
+# `parol6_curobo.py --fit-spheres`. A build artifact of a build artifact -- the
+# URDF it is fitted to is itself gitignored -- and one that MUST NOT go stale:
+# spheres that no longer match the geometry are a collision check that passes
+# through it without a word. Regenerate after any change to the meshes, the
+# links, or the fit parameters. configs/curobo/parol6.yml itself is tracked.
+configs/curobo/parol6_spheres.yml

@@ -1,0 +1,128 @@
+# Adds NVlabs cuRobo (pinned commit) on top of x-base.
+# build-essential/cmake/git are already present in x-base.
+#
+# FROM x-base, not x-isaaclab, and that is a real choice: scripts/parol6_curobo.py
+# imports only parol6_robot, parol6_scene, parol6_rail, kitchen_scene, arm_ik,
+# parol6_gripper and bench_floor, none of which reference isaaclab at all (Isaac
+# Lab is imported, function-locally, only by parol6_gamepad.py, arctos_gamepad.py
+# and rebot_vr_teleop.py). Building on x-isaaclab would inherit the pin-pink
+# breakage documented in Dockerfile.isaaclab for no gain.
+#
+# cuRobo compiles CUDA kernels at install time (--no-build-isolation below),
+# which needs nvcc in the image. The Isaac Sim base image is a *runtime* image
+# and carries no CUDA toolkit, so this profile installs one.
+#
+# The cuRobo pin is not ours: /opt/IsaacLab/docker/Dockerfile.curobo in the
+# x-isaaclab image pins the same commit for this same Isaac Sim version. That
+# is stronger evidence than choosing a tag ourselves -- see .env.curobo.
+
+ARG DOCKER_NAME_SUFFIX=""
+FROM x-base${DOCKER_NAME_SUFFIX} AS curobo
+
+# Declared rather than inherited. x-base sets this and a derived image does pick
+# it up from the base image config -- but the `[[ ]]` tests below are bash-only,
+# and this repo does not rely on unstated defaults for things that fail silently.
+# Under /bin/sh those tests are a syntax error at build time, which is at least
+# loud; the point is that nothing here depends on knowing that.
+SHELL ["/bin/bash", "-c"]
+
+USER root
+
+# Detect Ubuntu version and install CUDA 12.8 via NVIDIA's network repo
+# (cuda-keyring). 12.8 rather than the newest available: it is what
+# torch 2.10.0+cu128 is built against, and cuRobo's extensions are compiled
+# against that torch.
+#
+# ninja-build is for a separate, later need: if a prebuilt cuRobo kernel (e.g.
+# kinematics_fused_cu) has a torch ABI mismatch at *runtime*, cuRobo falls back
+# to JIT-compiling it via torch's cpp_extension.load(), which requires ninja on
+# PATH -- confirmed missing and required live. Isaac Lab's own Dockerfile.curobo
+# does not install it; this one does.
+RUN set -euo pipefail && \
+    . /etc/os-release && \
+    case "$ID" in \
+      ubuntu) \
+        case "$VERSION_ID" in \
+          "20.04") cuda_repo="ubuntu2004";; \
+          "22.04") cuda_repo="ubuntu2204";; \
+          "24.04") cuda_repo="ubuntu2404";; \
+          *) echo "Unsupported Ubuntu $VERSION_ID"; exit 1;; \
+        esac ;; \
+      *) echo "Unsupported base OS: $ID"; exit 1 ;; \
+    esac && \
+    apt-get update && apt-get install -y --no-install-recommends wget gnupg ca-certificates && \
+    wget -q https://developer.download.nvidia.com/compute/cuda/repos/${cuda_repo}/x86_64/cuda-keyring_1.1-1_all.deb && \
+    dpkg -i cuda-keyring_1.1-1_all.deb && \
+    rm -f cuda-keyring_1.1-1_all.deb && \
+    wget -q https://developer.download.nvidia.com/compute/cuda/repos/${cuda_repo}/x86_64/cuda-${cuda_repo}.pin && \
+    mv cuda-${cuda_repo}.pin /etc/apt/preferences.d/cuda-repository-pin-600 && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+        cuda-toolkit-12-8 \
+        libcudnn9-cuda-12 \
+        libcusparselt0 \
+        libnccl2 \
+        libnccl-dev \
+        libnvjitlink-12-8 \
+        ninja-build && \
+    apt-get -y autoremove && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+ENV CUDA_HOME=/usr/local/cuda-12.8
+ENV PATH=${CUDA_HOME}/bin:${PATH}
+ENV LD_LIBRARY_PATH=${CUDA_HOME}/lib64:${LD_LIBRARY_PATH}
+
+# 12.0 is sm_120, the dev GPU (RTX 5050 Laptop, Blackwell -- CLAUDE.md records
+# the card). +PTX keeps other architectures working via JIT. Isaac Lab's own
+# Dockerfile.curobo ships a generic 8.0+PTX, which would JIT every kernel
+# launch here. Adjust if deploying to different hardware.
+ARG CUROBO_CUDA_ARCH_ARG="12.0+PTX"
+ENV TORCH_CUDA_ARCH_LIST=${CUROBO_CUDA_ARCH_ARG}
+
+# Install a CUDA-12.8-matched torch. cuRobo needs torch present before its own
+# install step below, and x-base has none at all: Isaac Sim 6.0.1 ships no torch
+# of its own, and it is only the x-isaaclab profile where isaaclab.sh installs
+# one. Pinned to the exact version Isaac Lab independently converged on for this
+# Isaac Sim, so the two profiles agree rather than drifting apart.
+ARG CUROBO_TORCH_VERSION_ARG
+RUN --mount=type=cache,target=${DOCKER_USER_HOME}/.cache/pip \
+    ${ISAACSIM_ROOT_PATH}/python.sh -m pip install \
+    "torch==${CUROBO_TORCH_VERSION_ARG}" --index-url https://download.pytorch.org/whl/cu128
+
+# Isaac Sim 4.x shipped its own torch under exts/omni.isaac.ml_archive/pip_prebundle/,
+# which python.sh's sys.path resolves BEFORE site-packages, so `import torch`
+# picked up that copy instead of the installed one. The historical version of
+# this file deleted that directory. **On 6.0.1 that extension does not exist**,
+# so the deletion is a silent no-op -- exactly the shape of failure this project
+# has now found repeatedly (a visual-only material binding, an unschematized SDF
+# collider, a double-scaled table collider, a discarded contact offset, a
+# dangling material). So it is replaced by an assertion instead: if a prebundled
+# torch ever comes back, this build fails loudly rather than importing the wrong
+# copy at runtime.
+RUN set -euo pipefail && \
+    shadow="$(find ${ISAACSIM_ROOT_PATH} -path '*/pip_prebundle/torch/__init__.py' -print -quit)" && \
+    if [[ -n "${shadow}" ]]; then \
+        echo "FAIL: a prebundled torch shadows site-packages at ${shadow}." >&2 && \
+        echo "      python.sh resolves pip_prebundle before site-packages, so cuRobo" >&2 && \
+        echo "      would compile against one torch and import another. Remove it." >&2 && \
+        exit 1; \
+    fi && \
+    echo "OK: no prebundled torch shadows site-packages"
+
+# Install cuRobo from source, pinned to the commit recorded in .env.curobo.
+ARG CUROBO_COMMIT_ARG
+RUN --mount=type=cache,target=${DOCKER_USER_HOME}/.cache/pip \
+    ${ISAACSIM_ROOT_PATH}/python.sh -m pip install --no-build-isolation \
+    "nvidia-curobo @ git+https://github.com/NVlabs/curobo.git@${CUROBO_COMMIT_ARG}"
+
+# Fail the build rather than ship an image where cuRobo does not import, the way
+# Dockerfile.isaaclab gates on `import isaaclab`. Note what is deliberately NOT
+# checked here: torch.cuda.is_available() is False during `docker build` because
+# no GPU is attached, so the runtime CUDA check belongs in the entrypoint's
+# startup banner (scripts/parol6_curobo.py), not in this layer. What IS checkable
+# is that the right torch is resolved, that cuRobo imported, and that its CUDA
+# kernels actually got compiled -- an empty curobolib is a cuRobo that will fail
+# on the first plan, not on import.
+COPY docker/verify_curobo.py /tmp/verify_curobo.py
+RUN ${ISAACSIM_ROOT_PATH}/python.sh /tmp/verify_curobo.py --build && rm -f /tmp/verify_curobo.py
+
+WORKDIR ${DOCKER_X_PATH}
