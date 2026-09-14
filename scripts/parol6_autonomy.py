@@ -4,7 +4,7 @@
 absolute Cartesian target through ``Parol6GamepadController.absolute_pose_source``
 -- one zero-arg callable returning ``(translation, rotation)`` in the solver's root
 frame, or ``None`` to latch the arm. VR fills it from a tracked hand
-(``parol6_vr.Parol6VRSource``); this module fills it from a *list of poses*, which
+(the VR path, now removed); this module fills it from a *list of poses*, which
 is the narrowest possible autonomous driver: everything downstream -- the
 orientation floor, the IK solve, the failed-solve re-base, the jaws, the rail carry
 -- is the code a human already drives.
@@ -150,9 +150,21 @@ class Waypoint:
     # descent timed out 94.5 mm short reporting "XY/wrist never aligned" with XY at
     # 0.1 mm. The wrist was the half that was never in tolerance.
     #
-    # 0.06 rad is 3.4 degrees, above the wander and still far inside the 11.52
-    # degrees of yaw at which a 30 mm sponge jams in the 47.363 mm slot.
-    align_tolerance_rad: float = 0.06
+    # **And it was then got wrong a THIRD time at 0.06.** That is 3.44 degrees, and
+    # the wander is not one number: it is a property of the pose. Measured on the
+    # `--auto-clean` grasp, the first time that mode was ever run, the wrist held
+    # station at **3.76 degrees** -- 0.32 degrees outside the gate. So the descent
+    # gate never opened, Z stayed pinned at the hover height, and the waypoint timed
+    # out **78.4 mm short** reporting "XY/wrist never aligned" with XY at 4.2/6.3 mm.
+    # The `close` that followed then fired 36.5 mm above the sponge with the wrist
+    # 103.83 degrees off, and the run scored 0.0% on both liquid and dirt.
+    #
+    # The lesson the first two instances did not draw: **do not set this from the
+    # wander measured at one pose.** Set it from the physical limit and leave the
+    # margin on that side. 0.12 rad is 6.9 degrees -- 3.1 degrees of headroom over
+    # the worst wander seen so far, and still 4.6 degrees inside the 11.52 degrees
+    # of yaw at which a 30 mm sponge jams in the 47.363 mm slot.
+    align_tolerance_rad: float = 0.12
     # Metres per second along the segment. When set, the target is INTERPOLATED from
     # where the segment started rather than jumped to the goal -- which is what makes
     # ``kind == "contact"`` mean anything: a wipe has to hold its press plane along
@@ -460,7 +472,7 @@ class HandoverSource:
 class AutonomyGamepad:
     """The controller's 8-wide gamepad interface, driven by the plan.
 
-    Structurally ``parol6_vr.Parol6VRGamepad``: the six motion channels stay zero
+    The same shape the VR path's own stub had: the six motion channels stay zero
     because the target comes from the pose source, and only the two channels a pose
     cannot carry are filled. Here the rail channel stays zero as well -- the plan
     moves the carriage by *positioning waypoints along the counter* and letting the

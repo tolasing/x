@@ -1,10 +1,9 @@
-"""Converged full-pose IK against the derived gantry URDF, via Pinocchio.
+"""Converged full-pose IK against a derived URDF, via Pinocchio.
 
-Split out of ``rebot_vr_teleop.py`` so it can be used without a
-``SimulationApp``: the solver needs only ``numpy`` and ``pinocchio``, and the
-reachability sweep in ``wipe_reach.py`` runs on plain Python. That follows the
-same rule ``vr_teleop_math.py`` and ``gamepad_ik.py`` already keep -- pure math
-lives in its own module and is unit-tested with no Isaac Sim in the process.
+Usable without a ``SimulationApp``: the solver needs only ``numpy`` and
+``pinocchio``, so ``parol6_probe.py`` runs its sweeps on plain Python. That
+follows the same rule ``parol6_teleop_math.py`` and ``gamepad_ik.py`` keep --
+pure math lives in its own module, importable with no Isaac Sim in the process.
 
 ``pinocchio`` is imported inside ``__init__`` rather than at module scope, for
 the same reason ``overhang_rail`` keeps its ``pxr`` imports function-local: the

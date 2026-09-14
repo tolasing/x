@@ -1010,7 +1010,7 @@ if __name__ == "__main__":
     # the check's own verdict was being discarded. A run printing
     # "FAIL: ... 1 check(s) failed" still exited 0, which means this script could
     # not gate anything that reads an exit status -- and ``arctos_sim_check.py``,
-    # which AGENTS.md lists as canonical, had the same bug.
+    # which CLAUDE.md lists as canonical, had the same bug.
     #
     # ``CLAUDE.md`` records the neighbouring trap, that ``simulation_app.close()``
     # turns a *raised exception* into exit 0. It is broader than that: it does the

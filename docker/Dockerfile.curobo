@@ -2,11 +2,11 @@
 # build-essential/cmake/git are already present in x-base.
 #
 # FROM x-base, not x-isaaclab, and that is a real choice: scripts/parol6_curobo.py
-# imports only parol6_robot, parol6_scene, parol6_rail, kitchen_scene, arm_ik,
-# parol6_gripper and bench_floor, none of which reference isaaclab at all (Isaac
-# Lab is imported, function-locally, only by parol6_gamepad.py, arctos_gamepad.py
-# and rebot_vr_teleop.py). Building on x-isaaclab would inherit the pin-pink
-# breakage documented in Dockerfile.isaaclab for no gain.
+# imports only parol6_robot, parol6_scene, parol6_rail, kitchen_scene, arm_ik
+# and parol6_gripper, none of which reference isaaclab at all -- Isaac Lab is
+# imported, function-locally, by parol6_gamepad.py alone. Building on
+# x-isaaclab would inherit the pin-pink breakage documented in
+# Dockerfile.isaaclab for no gain.
 #
 # cuRobo compiles CUDA kernels at install time (--no-build-isolation below),
 # which needs nvcc in the image. The Isaac Sim base image is a *runtime* image

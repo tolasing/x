@@ -12,24 +12,8 @@ venv/
 kit_cache/
 .nvidia-omniverse/
 
-# Vendored third-party asset packs (too large for git) -- see each
-# directory own SOURCE.md for provenance + how to re-fetch.
-assets/bench/*
-!assets/bench/SOURCE.md
-
-# Official reBot B601 Isaac Sim asset, fetched on first launch. Keep the
-# provenance/refetch instructions tracked, but not the upstream asset bundle.
-robots/rebot_b601/*
-!robots/rebot_b601/SOURCE.md
-
-# Arctos description + derived URDF/USD, fetched and re-derived on first use.
-# Same reasoning as the B601 above: 18 MB of upstream STL, and everything under
-# derived/ is a build artifact of scripts/arctos_robot.py.
-robots/arctos/*
-!robots/arctos/SOURCE.md
-
 # PAROL6 description + derived URDF/USD, fetched and re-derived on first use.
-# Same reasoning as the two above: ~9 MB of upstream STL, and everything under
+# Too large for git: ~9 MB of upstream STL, and everything under
 # derived/ is a build artifact of scripts/parol6_robot.py.
 robots/parol6/*
 !robots/parol6/SOURCE.md

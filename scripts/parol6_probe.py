@@ -1,10 +1,13 @@
 """Stage-B kinematic feasibility for the PAROL6, in pure Python.
 
-No ``SimulationApp``: like ``bench_reach.py`` and ``arctos_probe.py``, this needs
-only numpy and pinocchio, so it runs before Isaac Sim is worth starting and gates
-whether it is. Shaped deliberately like ``arctos_probe.py`` -- same bands, same
-columns, same table widths -- so the two arms read side by side against the B601's
-own numbers in ``CLAUDE.md``.
+No ``SimulationApp``: this needs only numpy and pinocchio, so it runs before
+Isaac Sim is worth starting and gates whether it is.
+
+**The B601 and Arctos modules this file's comments compare against are not on
+this branch** -- ``bench_reach.py``, ``arctos_probe.py`` and the rest live on
+``cabling`` and ``arctos``. The comparisons are kept because the numbers are
+measured and they are what make this arm's own envelope legible; read them as
+provenance, not as files to open.
 
 It answers three questions, in order of how much they decide:
 
@@ -17,7 +20,7 @@ It answers three questions, in order of how much they decide:
 
 3. **How big is the workspace, and how well conditioned?** Reach envelope from
    the same sample, then a real IK spot-check at bench-plausible heights, scored
-   against ``bench_reach.SINGULARITY_FLOOR``.
+   against ``SINGULARITY_FLOOR``.
 
 **Unlike the Arctos, the joint limits here are upstream's published ones**, not
 guesses -- see ``parol6_robot``'s docstring for the one caveat (upstream publishes
@@ -63,8 +66,6 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from arm_ik import PinocchioArmIK  # noqa: E402
-from bench_reach import SINGULARITY_FLOOR  # noqa: E402
-from bench_scene import TABLE_DEPTH, TABLE_LENGTH  # noqa: E402
 from parol6_robot import (  # noqa: E402
     ARM_JOINT_NAMES,
     TOOL_LINK_NAME,
@@ -73,6 +74,28 @@ from parol6_robot import (  # noqa: E402
 )
 
 WORLD_DOWN = np.array([0.0, 0.0, -1.0])
+
+# Below what min_sv a grasp pose is not worth certifying. Lives here because this
+# is the module that sweeps and reports conditioning; it used to live in the
+# B601's bench_reach, which this branch no longer carries.
+#
+# It bounds a STATIC grasp cell, and is deliberately not a gate on driving: a
+# transient dip while slewing is a different claim, and fading stick authority
+# near a singularity makes an arm feel dead exactly where the operator needs
+# authority to steer out. parol6_teleop reports min_sv against this and never
+# acts on it.
+SINGULARITY_FLOOR = 2e-3
+
+# The rectangle ``--footprint`` grids when it sweeps coverage by mount position.
+#
+# **These are the B601's packing table, not this arm's counter**, and they are
+# kept at their measured values on purpose: the mount-position table recorded for
+# this arm was measured on this grid, so changing them would silently invalidate
+# it. The shipped cell stands the arm in front of a kitchen counter
+# (``kitchen_scene.COUNTER_*``); re-aiming the sweep at that surface is a
+# deliberate re-measurement, not a side effect of tidying up.
+FOOTPRINT_SWEEP_LENGTH_M = 2.4736
+FOOTPRINT_SWEEP_DEPTH_M = 0.7620
 
 # The bands CLAUDE.md uses for the B601's and the Arctos's down-axis tables,
 # reproduced exactly so all three are directly comparable. Heights are relative to
@@ -534,9 +557,9 @@ def footprint_sweep(
     lower, upper = ik.controlled_limits
     rng = np.random.default_rng(seed)
 
-    half_x, half_y = TABLE_DEPTH / 2.0, TABLE_LENGTH / 2.0
-    nx = int(round(TABLE_DEPTH / cell))
-    ny = int(round(TABLE_LENGTH / cell))
+    half_x, half_y = FOOTPRINT_SWEEP_DEPTH_M / 2.0, FOOTPRINT_SWEEP_LENGTH_M / 2.0
+    nx = int(round(FOOTPRINT_SWEEP_DEPTH_M / cell))
+    ny = int(round(FOOTPRINT_SWEEP_LENGTH_M / cell))
 
     solved = 0
     total = 0
@@ -661,7 +684,8 @@ def main() -> int:
             f"=== work-surface coverage by mount position ({args.footprint_approach} approach) ==="
         )
         print(
-            f"table {TABLE_DEPTH:.4f} x {TABLE_LENGTH:.4f} m, grasp {args.grasp_height:.3f} m "
+            f"sweep grid {FOOTPRINT_SWEEP_DEPTH_M:.4f} x {FOOTPRINT_SWEEP_LENGTH_M:.4f} m, "
+            f"grasp {args.grasp_height:.3f} m "
             f"above the surface the arm is bolted to"
         )
         print(

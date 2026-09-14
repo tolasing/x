@@ -545,112 +545,6 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--vr",
-        action="store_true",
-        help=(
-            "drive the arm from a Meta Quest over OpenXR instead of a gamepad. The "
-            "right grip is the motion clutch, the right trigger the jaws, and the LEFT "
-            "thumbstick X the rail (the triggers are taken on this path). A tracked "
-            "hand is an absolute pose, so unlike the stick paths the target is NOT "
-            "leashed -- the operator can see the gap and move their hand back, which "
-            "is the feedback a stick cannot give"
-        ),
-    )
-    parser.add_argument(
-        "--cloudxr",
-        action="store_true",
-        help="source the CloudXR env file before starting, for a Quest over CloudXR",
-    )
-    parser.add_argument(
-        "--cloudxr-env",
-        type=Path,
-        default=None,
-        metavar="PATH",
-        help="explicit CloudXR env file (default: ~/.cloudxr/run/cloudxr.env)",
-    )
-    parser.add_argument(
-        "--vr-scripted-test",
-        action="store_true",
-        help=(
-            "replay a synthetic controller-pose sequence through the real VR source "
-            "and controller, with no headset and no display. The only way this path "
-            "can be checked here at all -- there is no Quest attached to this machine "
-            "-- and it exercises the clutch, the mount-rotation conversion, the jaws "
-            "and the rail exactly as the live path does. Exits non-zero on failure"
-        ),
-    )
-    # Resolved against XR_EYE_POSITION/XR_LOOK_AT in _validate_args, the way the
-    # B601 resolves its own per-scene defaults: the constants are declared beside
-    # _configure_xr_view, a long way below this parser.
-    parser.add_argument(
-        "--vr-emulate",
-        action="store_true",
-        help=(
-            "drive the arm through the REAL TeleopManager with emulated controller "
-            "input -- no headset, no CloudXR, no display. Uses the extension's own "
-            "debug-tracking mode, so the clutch, trigger and thumbstick travel the "
-            "same observer path a Quest uses. This is the only check that covers the "
-            "TeleopManager -> snapshot plumbing; --vr-scripted-test bypasses it and "
-            "feeds the snapshot directly. Asserts and exits non-zero"
-        ),
-    )
-    parser.add_argument(
-        "--xr-eye-position",
-        nargs=3,
-        type=float,
-        default=None,
-        metavar=("X", "Y", "Z"),
-        help=(
-            "where the operator's eyes end up after the live headset calibration. "
-            "Defaults to XR_EYE_POSITION, roughly where a person would stand at this "
-            "counter. The first thing to nudge if the view is wrong for where you are "
-            "physically standing"
-        ),
-    )
-    parser.add_argument(
-        "--xr-look-at",
-        nargs=3,
-        type=float,
-        default=None,
-        metavar=("X", "Y", "Z"),
-        help="world point the yaw-only calibrated XR view faces. Defaults to XR_LOOK_AT",
-    )
-    parser.add_argument(
-        "--xr-render-quality",
-        choices=("performance", "balanced", "quality", "off"),
-        default="balanced",
-        metavar="PRESET",
-        help=(
-            "XR render preset. **Not the B601's 'quality'.** Paired with a 0.9 scale "
-            "that asked for a 4096x3584 swapchain per eye and killed this cell with "
-            "ERROR_OUT_OF_DEVICE_MEMORY on the 8 GB dev card -- the bench scene "
-            "survived it, the kitchen counter plus a GPU PBD spill plus CloudXR's own "
-            "~2 GB does not. 'off' uses the stage's own render settings"
-        ),
-    )
-    parser.add_argument(
-        "--xr-resolution-scale",
-        type=float,
-        default=0.5,
-        metavar="SCALE",
-        help=(
-            "per-eye resolution multiplier (default: 0.5). Pixel cost is quadratic, so "
-            "0.5 against the B601's 0.9 is 31%% of the swapchain. Raise it until the "
-            "stream looks right or the run OOMs -- the omni.rtx error names the exact "
-            "resolution it failed to allocate, which is the number to size against"
-        ),
-    )
-    parser.add_argument(
-        "--calibration-timeout",
-        type=float,
-        default=30.0,
-        metavar="SEC",
-        help=(
-            "wait this long for a valid headset pose, and then for a valid right "
-            "controller pose, before giving up with the tracking diagnostics"
-        ),
-    )
-    parser.add_argument(
         "--record",
         type=Path,
         default=None,
@@ -719,51 +613,6 @@ def _parse_args() -> argparse.Namespace:
 ARGS = _parse_args()
 
 
-def _source_cloudxr_env() -> None:
-    """Apply the env file ``python -m isaacteleop.cloudxr`` generates.
-
-    **Before ``SimulationApp``, not after.** Isaac Sim reads ``XR_RUNTIME_JSON``
-    while the OpenXR extension starts, so an env applied later is simply not seen --
-    the same ordering the B601's path documents.
-    """
-    from vr_teleop_math import parse_export_env
-
-    env_path = ARGS.cloudxr_env or Path("~/.cloudxr").expanduser() / "run" / "cloudxr.env"
-    if env_path.is_file():
-        for key, value in parse_export_env(env_path.read_text()).items():
-            os.environ[key] = value
-        print(f"[parol6_teleop] CloudXR env applied from {env_path}", flush=True)
-    elif os.environ.get("XR_RUNTIME_JSON") and os.environ.get("NV_CXR_RUNTIME_DIR"):
-        # launch_parol6_vr.sh exports these directly, so there is nothing to source.
-        print("[parol6_teleop] CloudXR environment already present in the process", flush=True)
-    else:
-        raise SystemExit(
-            f"--cloudxr needs {env_path}, which does not exist. Start CloudXR first "
-            "(scripts/launch_parol6_vr.sh does it for you), then rerun"
-        )
-
-    # **Validate the runtime, not just the file.** Ported from the B601's path: a
-    # stale env from a previous session points XR_RUNTIME_JSON at a runtime that is
-    # no longer there, and Isaac Sim then fails deep inside the OpenXR extension
-    # with nothing that names CloudXR. Checking here says which of the two is wrong.
-    runtime_json = os.environ.get("XR_RUNTIME_JSON", "")
-    runtime_dir = os.environ.get("NV_CXR_RUNTIME_DIR", "")
-    if not runtime_json or not Path(runtime_json).is_file():
-        raise SystemExit(
-            f"CloudXR set XR_RUNTIME_JSON to {runtime_json or '<unset>'}, which is not a "
-            "file. The env is stale -- restart CloudXR and rerun"
-        )
-    socket = Path(runtime_dir) / "ipc_cloudxr" if runtime_dir else None
-    if socket is None or not socket.exists():
-        raise SystemExit(
-            f"CloudXR's runtime socket is not at {socket or '<unset>'}. The server is "
-            "not up yet -- wait for it to print its runtime, or restart it"
-        )
-
-
-if ARGS.cloudxr:
-    _source_cloudxr_env()
-
 # simulation_app.close() can tear the process down hard enough to drop buffered
 # stdout, which silently swallowed every PASS line on the first PAROL6 run and
 # left a completed run looking like an early return with exit code 0.
@@ -771,38 +620,21 @@ sys.stdout.reconfigure(line_buffering=True)
 
 from isaacsim import SimulationApp  # noqa: E402
 
-# **The experience decides whether XR exists at all**, and this was the whole fault.
-# The full experience only *registers* `omni.kit.xr.core` and never starts it -- the
-# Kit log says `[ext: omni.kit.xr.core-109.0.0] registered` with no matching
-# `startup` -- so `_start_stereo_xr()` cannot even import XRCore and the run dies
-# with `ModuleNotFoundError: No module named 'omni.kit.xr'`. That reads like a broken
-# install and is really the wrong .kit file. `12a653c` ported `_start_stereo_xr` from
-# the B601 and left this line, the one directly above it in the reference, behind.
-#
-# `--vr-scripted-test` joins the XR experience rather than staying on the desktop
-# one, exactly as the B601 keeps both of its headless checks there "so nothing
-# already verified changes". It returns before the `if ARGS.vr:` block and never
-# calls `_start_stereo_xr()`, so it needs no headset and no CloudXR -- which makes it
-# the only automated proof that this cell composes under the XR experience at all.
+# The desktop experience. The XR one this file used to select alongside it went
+# with the VR path; `isaacsim.exp.full.kit` is what every surviving mode already
+# ran on, so nothing here changes behaviour.
 DESKTOP_EXPERIENCE = "/isaac-sim/apps/isaacsim.exp.full.kit"
-XR_EXPERIENCE = "/isaac-sim/apps/isaacsim.exp.base.xr.vr.kit"
-_WANT_XR = ARGS.vr or ARGS.vr_scripted_test or ARGS.vr_emulate
 
 simulation_app = SimulationApp(
     {
         "headless": ARGS.headless,
-        # XR stereo submission is owned by the VR experience. Keep the renderer on
-        # its ordinary Vulkan path -- the B601's note is that MinimalRendering suits
-        # a desktop loop but can leave the XR compositor unbound.
         "renderer": "RaytracedLighting",
-        # Under XR these are per-eye pixels going through the CloudXR encoder, not a
-        # desktop window, so they are the reference's smaller pair.
-        "width": 960 if _WANT_XR else 1280,
-        "height": 540 if _WANT_XR else 720,
+        "width": 1280,
+        "height": 720,
         "multi_gpu": False,
         "limit_cpu_threads": 8,
     },
-    experience=XR_EXPERIENCE if _WANT_XR else DESKTOP_EXPERIENCE,
+    experience=DESKTOP_EXPERIENCE,
 )
 
 import numpy as np  # noqa: E402
@@ -813,6 +645,7 @@ from parol6_gamepad import (  # noqa: E402
     ScriptedGamepadStub,
 )
 from parol6_probe import (  # noqa: E402
+    SINGULARITY_FLOOR,
     best_conditioned_grasp,
     flange_frame,
     level_rotation,
@@ -856,6 +689,7 @@ from parol6_scene import (  # noqa: E402
 from parol6_teleop_math import (  # noqa: E402
     LEVEL_FLOOR_M,
     TOPDOWN_FLOOR_M,
+    rodrigues_exp,
     rodrigues_log,
     tcp_from_tool,
     tcp_offset_vector,
@@ -883,14 +717,6 @@ from parol6_gripper import MEASURED_JAW_PAD_SPAN_M, MEASURED_TIP_GAP_M  # noqa: 
 from parol6_sponge import SpongeConfig, build_sponge, verify_sponge  # noqa: E402
 from parol6_rail import DEFAULT_TRAVEL as RAIL_TRAVEL_M  # noqa: E402
 from parol6_record import DemoRecorder, action_vector, observation  # noqa: E402
-from vr_teleop_math import compute_xr_anchor  # noqa: E402
-from parol6_vr import (  # noqa: E402
-    Parol6HeadSnapshot,
-    Parol6VRGamepad,
-    Parol6VRSnapshot,
-    Parol6VRSource,
-)
-from bench_reach import SINGULARITY_FLOOR  # noqa: E402
 
 # Isaac sets this to True whenever the physics device is CUDA, which is exactly when a
 # PBD puddle can run at all. Cleared in main() under --spill; see the comment there.
@@ -988,44 +814,7 @@ def _validate_args(mount: Parol6MountConfig) -> None:
     # it cost to make them reproducible in the first place -- a loose 1 kg body the
     # arm can collide with is exactly the kind of thing that would move them without
     # ever being suspected. Asked for explicitly, it is refused rather than ignored.
-    if ARGS.vr_scripted_test or ARGS.vr_emulate:
-        ARGS.vr = True
-    if ARGS.vr_emulate and ARGS.vr_scripted_test:
-        raise SystemExit("--vr-emulate and --vr-scripted-test are two different checks; run one")
-    if ARGS.vr_emulate and ARGS.cloudxr:
-        raise SystemExit("--vr-emulate needs no CloudXR: it emulates the controller, not the runtime")
-    if ARGS.vr and (ARGS.scripted_test or ARGS.axis_check):
-        raise SystemExit(
-            "--vr cannot be combined with --scripted-test or --axis-check: both replay a "
-            "STICK schedule through the gamepad channels, which --vr does not use. "
-            "--vr-scripted-test is the equivalent for this path"
-        )
-    if ARGS.cloudxr and not ARGS.vr:
-        raise SystemExit("--cloudxr only means anything with --vr")
-    if ARGS.vr and ARGS.no_render and not (ARGS.vr_scripted_test or ARGS.vr_emulate):
-        raise SystemExit(
-            "--vr cannot be combined with --no-render: live XR has to render frames "
-            "for the headset. --vr-scripted-test is the headless path"
-        )
-    ARGS.xr_eye_position = tuple(
-        float(v) for v in (ARGS.xr_eye_position or XR_EYE_POSITION)
-    )
-    ARGS.xr_look_at = tuple(float(v) for v in (ARGS.xr_look_at or XR_LOOK_AT))
-    if not np.isfinite(ARGS.xr_eye_position).all() or not np.isfinite(ARGS.xr_look_at).all():
-        raise SystemExit("--xr-eye-position and --xr-look-at must be finite")
-    if ARGS.xr_eye_position == ARGS.xr_look_at:
-        raise SystemExit(
-            "--xr-eye-position and --xr-look-at cannot be the same point: the anchor "
-            "yaw is taken from the vector between them and would be undefined"
-        )
-    if ARGS.calibration_timeout <= 0.0:
-        raise SystemExit("--calibration-timeout must be positive")
-    if not 0.0 < ARGS.xr_resolution_scale <= 1.0:
-        raise SystemExit("--xr-resolution-scale must be in (0, 1]")
-    # --vr-scripted-test asserts on measured numbers too, so it joins the set that
-    # keeps the work zone empty. A loose 1 kg cube the arm can collide with is exactly
-    # the kind of thing that moves those numbers without ever being suspected.
-    scripted = ARGS.scripted_test or ARGS.axis_check or ARGS.vr_scripted_test or ARGS.vr_emulate
+    scripted = ARGS.scripted_test or ARGS.axis_check
     if ARGS.co_drive:
         # Same reason as --auto-clean: there is nothing to hand a sweep plan
         # about without a spill and a sponge in the scene.
@@ -1622,10 +1411,18 @@ class _CoDrive:
         like a held trigger and stops the same way.
         """
         if self._rail_goal is None:
+            self.controller.rail_goal_active = False
             return
+        # Tells the controller's idle branch to leave `rail_target_position` alone
+        # while this walks it. Without it the branch re-bases the target onto the
+        # measured carriage every tick and the ~4 mm this advances is undone before
+        # the next one, so the carriage creeps at ~1 mm/s and a commanded slide never
+        # arrives -- which left two thirds of the counter unreachable by any plan.
+        self.controller.rail_goal_active = True
         remaining = self._rail_goal - self.controller.rail_target_position
         if abs(remaining) <= 0.002:
             self.controller.rail_target_position = float(self._rail_goal)
+            self.controller.rail_goal_active = False
             print(
                 f"[parol6_teleop] co-drive: carriage at {self.controller.last_rail_position:+.4f}"
                 f" (asked {self._rail_goal:+.4f})",
@@ -1728,6 +1525,144 @@ class _CoDrive:
             self.handover.release("released by command; operator has the arm")
             print("[parol6_teleop] co-drive: released to the operator", flush=True)
             return
+        if action == "jaws":
+            # **A handed-in plan cannot drive the jaws without this.** The controller
+            # takes its toggle from the gamepad's channel 6 and rewrites it EVERY
+            # tick, so `Waypoint.grip_closed` -- which `grasp_at` sets -- reaches
+            # nothing on the co-drive path and the operator's pad silently owns the
+            # gripper. `--auto-clean` escapes it only because it swaps the whole
+            # gamepad for `AutonomyGamepad`. Measured: a co-drive grasp ran hover,
+            # descend, close and lift with the jaws open the entire time.
+            #
+            # `{"closed": null}` hands them back to the pad.
+            if "closed" not in command:
+                raise ValueError('jaws needs "closed": true, false or null')
+            wanted = command["closed"]
+            self.controller.jaw_override = None if wanted is None else bool(wanted)
+            print(
+                "[parol6_teleop] co-drive: jaws "
+                + (
+                    "released to the pad"
+                    if self.controller.jaw_override is None
+                    else ("commanded CLOSED" if self.controller.jaw_override else "commanded OPEN")
+                ),
+                flush=True,
+            )
+            return
+        if action == "pose":
+            # The tool's own axes IN WORLD, which nothing else prints. `--auto-clean`
+            # computes the spread axis once at plan-build time and `--debug-input`
+            # prints only `heading`; neither lets an operator set an orientation by
+            # hand and have it read back exactly. Reported, never acted on.
+            mount_rotation = np.asarray(self.mount.rotation_matrix, dtype=np.float64)
+            translation, rotation = self.controller.measured_tool_pose()
+            world_rotation = mount_rotation @ rotation
+            flange = self.controller.flange
+            for name in ("approach", "normal", "spread"):
+                axis = world_rotation @ np.asarray(getattr(flange, name), dtype=np.float64)
+                print(
+                    f"[parol6_teleop] axis {name:8s} world "
+                    f"({axis[0]:+.4f}, {axis[1]:+.4f}, {axis[2]:+.4f})",
+                    flush=True,
+                )
+            tcp = self.controller.to_world(translation)
+            print(
+                f"[parol6_teleop] pose: tcp ({tcp[0]:+.4f}, {tcp[1]:+.4f}, {tcp[2]:+.4f}) "
+                f"carriage {self.controller.last_rail_position:+.4f}",
+                flush=True,
+            )
+            print(
+                "[parol6_teleop] solver rotation rows: "
+                + "; ".join(
+                    "(" + ", ".join(f"{v:+.6f}" for v in row) + ")" for row in rotation
+                ),
+                flush=True,
+            )
+            return
+        if action == "crumbs":
+            # Per-crumb world positions, which nothing else prints. `_SpillWatch`
+            # already measures them every tick (`_dirt()`), but aggregates them into
+            # "leftover=NNmm wide" -- fine for a human watching, useless for aiming a
+            # stroke at one cluster. Reported, never acted on.
+            if self.spill_watch is None:
+                raise RuntimeError("no spill in the scene; relaunch with --spill")
+            crumbs = self.spill_watch._dirt()
+            floor = float(self.mount.surface_z) - 0.02
+            for index, (cx, cy, cz) in enumerate(crumbs):
+                where = "counter" if cz >= floor else "GONE"
+                print(
+                    f"[parol6_teleop] crumb {index:2d}: "
+                    f"({cx:+.4f}, {cy:+.4f}, {cz:+.4f}) {where}",
+                    flush=True,
+                )
+            liquid = [
+                p for p in read_particle_positions(self.spill_watch.stage)
+                if float(p[2]) >= floor
+            ]
+            if liquid:
+                lx = [float(p[0]) for p in liquid]
+                ly = [float(p[1]) for p in liquid]
+                print(
+                    f"[parol6_teleop] liquid on the counter: {len(liquid)} particles, "
+                    f"x {min(lx):+.4f}..{max(lx):+.4f} y {min(ly):+.4f}..{max(ly):+.4f}",
+                    flush=True,
+                )
+            print(
+                f"[parol6_teleop] crumbs: {len(crumbs)} total, carriage "
+                f"{self.controller.last_rail_position:+.4f}",
+                flush=True,
+            )
+            return
+        if action == "rotate":
+            # Turn the gripper about its OWN approach axis, holding the tool point
+            # where it is. About the tool rather than about world Z because that is
+            # what "rotate the gripper" means at any wrist pitch; top-down, where
+            # the approach axis IS world down, the two coincide and this is exactly
+            # the `roll` that `topdown_rotation` fans.
+            #
+            # **The gate is `hold_z_until_aligned`, and it is load-bearing.**
+            # `WaypointSource` decides arrival on position alone, so a rotate-in-
+            # place waypoint would arrive on its first tick and hand the arm back
+            # with the wrist still turning -- which latches it part way round.
+            # Staging holds the segment open until `align_tolerance_rad` is met,
+            # which is the one existing mechanism that waits on the wrist.
+            if self.handover.busy:
+                raise RuntimeError('a plan is already running; send {"action": "stop"} first')
+            degrees = float(command.get("deg", 90.0))
+            measured_position, measured_rotation = self.controller.measured_tool_pose()
+            axis = np.asarray(self.controller.flange.approach, dtype=np.float64)
+            rotation = measured_rotation @ rodrigues_exp(axis * math.radians(degrees))
+            here = tuple(float(v) for v in self.controller.to_world(measured_position))
+            plan = [
+                Waypoint(
+                    here, "transit", label=f"rotate {degrees:+.1f} deg",
+                    hold_z_until_aligned=True,
+                    dwell_ticks=int(command.get("dwell_ticks", 30)),
+                )
+            ]
+            self.check_reach(plan)
+            self.handover.hand_over(
+                WaypointSource(
+                    plan,
+                    mount_rotation=self.mount.rotation_matrix,
+                    root_position=self.mount.root_position,
+                    solver_rotation=rotation,
+                    measured_pose=self.controller.measured_tool_pose,
+                    physics_dt=float(physics_dt),
+                    # Generous because the rotation leash makes this a rate-limited
+                    # turn, not a slew: the target is held 0.12 rad ahead of the
+                    # measured wrist the whole way round.
+                    timeout_ticks=int(command.get("timeout_ticks", 900)),
+                ),
+                f"rotate {degrees:+.1f} deg about the approach axis",
+            )
+            print(
+                f"[parol6_teleop] co-drive: rotating the gripper {degrees:+.1f} deg "
+                f"about its approach axis, holding "
+                f"({here[0]:+.4f}, {here[1]:+.4f}, {here[2]:+.4f})",
+                flush=True,
+            )
+            return
         if action == "grasp":
             if "hover" in command and "grasp" in command:
                 # Poses given outright, in world metres, TCP frame. Preferred over
@@ -1786,7 +1721,10 @@ class _CoDrive:
             print("[parol6_teleop] co-drive: grasping the sponge", flush=True)
             return
         if action not in ("sweep", "waypoints", "rail"):
-            raise ValueError(f"unknown action {action!r}; want sweep, grasp, waypoints, rail or stop")
+            raise ValueError(
+                f"unknown action {action!r}; want sweep, grasp, rotate, jaws, crumbs, pose, "
+                f"waypoints, rail or stop"
+            )
         if self.handover.busy:
             raise RuntimeError('a plan is already running; send {"action": "stop"} first')
 
@@ -1927,7 +1865,7 @@ def _run_auto_clean(
     frame's 16.7, so the motion per stroke would vary with machine load, and here
     that would land in the *score*.
 
-    **Reports, never asserts.** ``AGENTS.md`` already refuses ``--spill`` under the
+    **Reports, never asserts.** ``CLAUDE.md`` already refuses ``--spill`` under the
     scripted paths because GPU PBD is not reproducible run to run; a fixed threshold
     here would flake for the same reason.
     """
@@ -2053,24 +1991,7 @@ def _run_gamepad_session(
             return
         should_render = render and physics_step % ARGS.render_every == 0
         world.step(render=should_render)
-        # **On --vr this is not optional, and its absence is why the arm was dead.**
-        # `TeleopManager._on_update` -- the ONLY thing that ever calls the head or
-        # controller observers -- is registered against
-        # `omni.kit.app.GLOBAL_EVENT_UPDATE`, and `world.step()` does not dispatch
-        # that event at any render cadence. At the default --render-every 1,
-        # `should_render` is True on every tick, so the old `if not should_render`
-        # guard meant `simulation_app.update()` was never reached and the observers
-        # never fired for the whole session: a perfect stereo picture attached to an
-        # arm that cannot be driven.
-        #
-        # Measured by A/B on --vr-emulate, same schedule, one line the difference:
-        #
-        #   world.step() + simulation_app.update()  -> 650 callbacks, arm tracks
-        #   world.step() alone                      -> 0 callbacks in every phase
-        #
-        # Scoped to ARGS.vr so the gamepad and keyboard paths keep their recorded
-        # numbers -- they read input through carb, not through this event.
-        if not should_render or ARGS.vr:
+        if not should_render:
             simulation_app.update()
         if co_drive is not None:
             co_drive.poll(float(world.get_physics_dt()))
@@ -2082,78 +2003,6 @@ def _run_gamepad_session(
                 print(spill_watch.line(), flush=True)
 
 
-class _SyntheticVRController:
-    """A stand-in for one OpenXR controller snapshot, for ``--vr-scripted-test``.
-
-    Shaped to what ``select_valid_grip_pose`` and ``Parol6VRSnapshot.update`` read
-    off the real object -- ``grip_pose.pose.position/.orientation`` and ``inputs`` --
-    so the synthetic path exercises the SAME snapshot code as the headset, not a
-    parallel one. There is no Quest attached to this machine, so a stub that skipped
-    the snapshot would be testing nothing worth testing.
-    """
-
-    class _Vec:
-        def __init__(self, x, y, z, w=None):
-            self.x, self.y, self.z = float(x), float(y), float(z)
-            if w is not None:
-                self.w = float(w)
-
-    class _Pose:
-        def __init__(self, position, orientation):
-            self.position, self.orientation, self.is_valid = position, orientation, True
-
-    class _PoseWrapper:
-        def __init__(self, pose):
-            self.pose, self.is_valid = pose, True
-
-    class _Inputs:
-        def __init__(self, trigger, squeeze, thumbstick_x):
-            self.trigger_value = float(trigger)
-            self.squeeze_value = float(squeeze)
-            self.thumbstick_x = float(thumbstick_x)
-            self.secondary_click = False
-
-    def __init__(self, position, orientation_xyzw, *, trigger=0.0, squeeze=0.0, stick=0.0):
-        pose = self._Pose(
-            self._Vec(*position), self._Vec(*orientation_xyzw)
-        )
-        self.grip_pose = self._PoseWrapper(pose)
-        self.aim_pose = self._PoseWrapper(pose)
-        self.inputs = self._Inputs(trigger, squeeze, stick)
-
-
-def _vr_schedule() -> list[tuple[str, int, dict]]:
-    """A synthetic hand path, in raw OpenXR axes.
-
-    OpenXR is Y-up and -Z-forward; ``openxr_pose_to_base`` converts it. The moves
-    below are therefore written as the operator experiences them and the assertions
-    are made in world axes after the whole chain -- conversion, mount rotation,
-    calibration, IK and PhysX -- which is the only way the 180 degree mount yaw gets
-    tested rather than assumed.
-    """
-    return [
-        ("idle_unclutched", 40, dict(d=(0.0, 0.0, 0.0), squeeze=0.0)),
-        ("clutch_engage", 20, dict(d=(0.0, 0.0, 0.0), squeeze=1.0)),
-        # Hand moves right in OpenXR +X. After the conversion and the mount's 180
-        # degree yaw this must come out as world -X... which is toward the counter.
-        ("hand_+X", 60, dict(d=(0.10, 0.0, 0.0), squeeze=1.0)),
-        ("hold", 40, dict(d=(0.10, 0.0, 0.0), squeeze=1.0)),
-        # Hand up. A yaw cannot touch Z, so this must stay world +Z either way --
-        # which is exactly why it is the control for the two axes that do flip.
-        ("hand_up", 60, dict(d=(0.10, 0.08, 0.0), squeeze=1.0)),
-        ("grip_close", 40, dict(d=(0.10, 0.08, 0.0), squeeze=1.0, trigger=1.0)),
-        ("grip_open", 40, dict(d=(0.10, 0.08, 0.0), squeeze=1.0, trigger=0.0)),
-        # Release: the arm must LATCH, not drift, and the hand may then be moved
-        # freely without the arm following. That is the clutch's whole purpose.
-        ("clutch_release", 40, dict(d=(0.10, 0.08, 0.0), squeeze=0.0)),
-        ("moved_while_out", 60, dict(d=(-0.15, -0.05, 0.0), squeeze=0.0)),
-        ("still_out", 40, dict(d=(-0.15, -0.05, 0.0), squeeze=0.0)),
-        # Re-engage from the new hand position: the arm must NOT jump, because
-        # engaging re-calibrates onto wherever the tool actually is.
-        ("re_engage", 60, dict(d=(-0.15, -0.05, 0.0), squeeze=1.0)),
-        ("rail_+", 60, dict(d=(-0.15, -0.05, 0.0), squeeze=1.0, stick=1.0)),
-        ("rail_still", 90, dict(d=(-0.15, -0.05, 0.0), squeeze=1.0)),
-    ]
 
 
 def _scripted_schedule(controller) -> list[tuple[str, int, np.ndarray]]:
@@ -2258,630 +2107,6 @@ def _axis_label(vector) -> str:
     return f"{names[best]} ({scores[best]:.2f} pure)"
 
 
-# Where the operator's eyes end up, and what they face. **Derived from the mount,
-# not chosen.** The shoulder sits at world (0.375, 0.000, 0.927) and the arm is yawed
-# 180 deg, so it faces world -X; its work band is world x 0.17..0.34, y -0.25..+0.25
-# on a counter top at z 0.927. Facing -X with +Z up puts the arm's own LEFT at world
-# -Y and its REAR at world +X, so a left-rear three-quarter view is
-#
-#     eye = shoulder + (+0.40 rear, -0.35 left, +0.35 up)
-#
-# 0.64 m from the shoulder on the diagonal. The first version of these numbers stood
-# the operator 0.78 m straight back and 0.62 m up, dead centre in Y, and read as
-# "far, top left" from the headset -- too far to work in and, because the seed below
-# used to set position only, at whatever heading the operator happened to be facing.
-# These are the *defaults* for --xr-eye-position and --xr-look-at; _validate_args
-# resolves the flags against them, so the view is tunable without a rebuild.
-XR_EYE_POSITION = (0.70, -0.55, 1.30)
-XR_LOOK_AT = (0.20, 0.0, 1.00)
-
-# **The seeded anchor is a FLOOR origin, not an eye.** CloudXR reports a
-# stage/floor-relative head pose, so the operator's own standing height stacks on
-# top of whatever the anchor is set to: seeding the anchor at eye height 1.28 put
-# them ~1.5 m higher again, reported from the headset as "right above the bot".
-# The calibrated path never has this problem -- compute_xr_anchor() subtracts the
-# measured head position -- so this constant only exists for the seed, which by
-# definition runs before any head pose is available. Subtracting it keeps
-# --xr-eye-position meaning the same thing on both paths.
-ASSUMED_STANDING_EYE_M = 1.55
-
-
-def _start_stereo_xr() -> None:
-    """Select and start Kit's stereo VR display. **Must run before TeleopManager.**
-
-    This is the step whose absence produces "the GUI opens on the laptop, not in
-    VR, although the headset is connected". ``TeleopManager`` owns tracking and the
-    controller callbacks; it does **not** start the XR display. Connect only the
-    manager and Kit keeps rendering the ordinary desktop viewport while CloudXR
-    receives an empty stream -- the headset is genuinely connected, and there is
-    simply nothing being drawn for it.
-
-    Ported from ``rebot_vr_teleop._start_stereo_xr``, including the two ordering
-    quirks it records: the profile has to be selected **before** the global enable,
-    and XR 109 can reset an early per-profile request, so ``enabled`` is toggled off
-    and on with a Kit update in between.
-    """
-    import carb
-    import omni.kit.app
-
-    try:
-        from omni.kit.xr.core import XRCore, XRSettings
-    except (ImportError, RuntimeError) as exc:
-        raise RuntimeError(
-            f"Isaac Sim XR Core is unavailable under {XR_EXPERIENCE}. The desktop "
-            "experience does not load omni.kit.xr at all, so this usually means the "
-            "wrong .kit file was selected rather than a broken install"
-        ) from exc
-
-    extension_manager = omni.kit.app.get_app().get_extension_manager()
-    required = ("omni.kit.xr.core", "omni.kit.xr.system.openxr")
-    missing = [n for n in required if not extension_manager.is_extension_enabled(n)]
-    if missing:
-        raise RuntimeError(f"Stereo XR extensions are not enabled: {missing}")
-
-    xr_core = XRCore.get_singleton()
-    if xr_core is None:
-        raise RuntimeError("XR Core did not initialize; refusing to run tracking-only")
-    xr_settings = XRSettings.get_singleton()
-
-    deadline = time.monotonic() + 15.0
-    profiles: set[str] = set()
-    systems: set[str] = set()
-    while simulation_app.is_running() and time.monotonic() < deadline:
-        profiles = {str(n) for n in xr_core.get_profile_name_list()}
-        systems = {str(n) for n in xr_core.get_system_names()}
-        if "vr" in profiles and "OpenXR" in systems:
-            break
-        simulation_app.update()
-    if "vr" not in profiles or "OpenXR" not in systems:
-        raise RuntimeError(
-            "Stereo XR did not register the required profile/system: "
-            f"profiles={sorted(profiles)} systems={sorted(systems)}. Is CloudXR "
-            "running, and was its environment sourced before Isaac Sim started?"
-        )
-
-    xr_settings.set_setting("persistent/activeProfile", "vr")
-    xr_settings.set_setting(("profile/persistent/system/display", "vr"), "OpenXR")
-    # **These two are a VRAM budget, not a taste setting**, and they are the one
-    # place the B601's numbers must not be copied. Its "quality" + 0.9 asked for a
-    # 4096x3584 RGBA8 swapchain *per eye*; the bench scene fits that on the 8 GB dev
-    # card and this cell does not, because CloudXR's own runtime already holds ~2 GB
-    # and --spill puts a PBD fluid on the same GPU. Measured: two identical runs
-    # reached "Running XR" and "OpenXR: Connected", then died 72 s in inside
-    # CreateRtxHydraEngineWithFlags with
-    #
-    #   [omni.rtx] Out of GPU memory allocating resource 'XR Shareable Swapchain
-    #   Texture - display: hmdRight aov: LdrColor resolution: 4096 x 3584 ...'
-    #   VkResult: ERROR_OUT_OF_DEVICE_MEMORY
-    #
-    # and a crash report tagged gpuOutOfMemory='oom'. Note the failure is a *crash*,
-    # not an exception -- Kit dies in the renderer, so nothing here can catch it and
-    # the only defence is not asking for the allocation in the first place.
-    xr_settings.set_setting(
-        ("profile/persistent/renderQuality", "vr"), ARGS.xr_render_quality
-    )
-    xr_settings.set_setting(("profile/persistent/device/requestQuadviewMode", "vr"), False)
-    xr_settings.set_setting(
-        ("profile/persistent/render/resolutionMultiplier", "vr"),
-        float(ARGS.xr_resolution_scale),
-    )
-    xr_settings.set_setting("enabled", False)
-    simulation_app.update()
-    xr_settings.set_setting("enabled", True)
-
-    print(
-        "[parol6_teleop] starting stereo XR display (waiting for headset frames); "
-        f"renderQuality={ARGS.xr_render_quality} resolutionMultiplier="
-        f"{float(ARGS.xr_resolution_scale):.2f}"
-        + (
-            " -- note --spill puts a PBD fluid on the same GPU as the stereo "
-            "swapchains and CloudXR's runtime"
-            if ARGS.spill
-            else ""
-        ),
-        flush=True,
-    )
-
-    def _waiting() -> bool:
-        message = str(carb.settings.get_settings().get("/xr/status/message") or "")
-        return message.strip().lower() in {"waiting for connection", "no xr system"}
-
-    display_deadline = time.monotonic() + 15.0
-    while simulation_app.is_running() and time.monotonic() < display_deadline:
-        if (
-            xr_core.get_current_profile_name() == "vr"
-            and xr_core.is_xr_enabled()
-            and xr_core.is_xr_display_enabled()
-            and not _waiting()
-        ):
-            break
-        simulation_app.update()
-
-    profile = xr_core.get_current_profile_name()
-    enabled = xr_core.is_xr_enabled()
-    display = xr_core.is_xr_display_enabled()
-    message = str(carb.settings.get_settings().get("/xr/status/message") or "")
-    print(
-        f"[parol6_teleop] XR state: profile={profile!r} enabled={enabled} "
-        f"display={display} status={message or 'none'}",
-        flush=True,
-    )
-    if profile != "vr" or not enabled or not display or _waiting():
-        raise RuntimeError(
-            "Stereo XR display is not ready: "
-            f"profile={profile!r} enabled={enabled} display={display} "
-            f"status={message or 'none'} "
-            f"error={carb.settings.get_settings().get('/xr/status/error') or 'none'}"
-        )
-
-
-def _configure_xr_view(manager, head_snapshot, world, *, render: bool) -> None:
-    """Put the operator's eyes at a stable viewpoint on the cell.
-
-    Without this the XR anchor sits at the world origin, which for this cell is
-    inside the counter. Calibrated from the live headset pose so that wherever the
-    operator is physically standing becomes ``--xr-eye-position`` looking at
-    ``--xr-look-at``.
-
-    **Seed first, calibrate second, and never die with the operator inside a
-    cabinet.** The B601 waits for a head pose before touching the anchor at all,
-    which is safe *on its stage* -- a bare table in open space, where
-    ``TeleopManager``'s default anchor at the world origin still shows you the room.
-    It is not safe here. Measured off a live session:
-
-        [Teleop][Anchor] Created at '/World/XRAnchor', pos=(0.0, 0.0, 0.0), mode=fixed
-        [parol6_teleop] OpenXR: Connected
-        (no "XR view calibrated" line ever printed)
-
-    The origin of this cell is floor level directly under the counter body, so from
-    the instant the stereo display comes up until a head pose arrives the operator
-    is inside solid geometry looking at black -- and if the head observer never
-    fires, the old code spent the whole calibration timeout there and then raised,
-    which reads as "it connects and stays blank". Seeding the anchor at the
-    requested eye costs nothing, is strictly better than the origin however the
-    runtime reports head pose, and turns a fatal timeout into a usable session on a
-    slightly-off view. Same code as the B601, different scene, opposite outcome.
-    """
-    if manager.xr_anchor is None:
-        raise RuntimeError("TeleopManager connected without creating an XR anchor")
-    # **Seed the heading as well as the position.** Setting only the position leaves
-    # the anchor's rotation at identity, so the operator's world heading is whatever
-    # direction they happen to be physically facing -- which is why the seeded view
-    # was reported as being off to the "left" even though eye and look_at are both on
-    # y=0. A yaw-only rotation about Z, taken straight from the eye->look_at bearing,
-    # is defined without needing a head pose at all. The full calibration below still
-    # supersedes it the moment one arrives; this is the floor, not the answer.
-    # set_anchor_rot takes XYZW -- the B601 reads its yaw back as
-    # 2*atan2(q[2], q[3]), which is z and w.
-    bearing = np.arctan2(
-        ARGS.xr_look_at[1] - ARGS.xr_eye_position[1],
-        ARGS.xr_look_at[0] - ARGS.xr_eye_position[0],
-    )
-    manager.xr_anchor.set_anchor_rot(
-        (0.0, 0.0, float(np.sin(bearing / 2.0)), float(np.cos(bearing / 2.0)))
-    )
-    seed = (
-        float(ARGS.xr_eye_position[0]),
-        float(ARGS.xr_eye_position[1]),
-        float(ARGS.xr_eye_position[2]) - ASSUMED_STANDING_EYE_M,
-    )
-    manager.set_xr_anchor_pos(seed)
-    print(
-        f"[parol6_teleop] XR anchor seeded at {tuple(round(v, 3) for v in seed)} "
-        f"(eye {ARGS.xr_eye_position} less the assumed {ASSUMED_STANDING_EYE_M} m "
-        "standing height, because the runtime's head pose is floor-relative) facing "
-        f"{ARGS.xr_look_at} (bearing {np.degrees(bearing):+.1f} deg) so the operator is "
-        "never at the world origin, which in this cell is inside the counter; refining "
-        "from the live headset pose next",
-        flush=True,
-    )
-
-    deadline = time.monotonic() + ARGS.calibration_timeout
-    while simulation_app.is_running():
-        if (
-            head_snapshot.raw_position is not None
-            and head_snapshot.raw_orientation_xyzw is not None
-        ):
-            position, orientation = compute_xr_anchor(
-                head_snapshot.raw_position,
-                head_snapshot.raw_orientation_xyzw,
-                ARGS.xr_eye_position,
-                ARGS.xr_look_at,
-            )
-            if manager.xr_anchor is None:
-                raise RuntimeError("TeleopManager connected without creating an XR anchor")
-            # Rotation first, then translation: the combined transform is what puts
-            # the current raw head pose exactly at the requested eye.
-            manager.xr_anchor.set_anchor_rot(tuple(float(v) for v in orientation))
-            manager.set_xr_anchor_pos(tuple(float(v) for v in position))
-            yaw_deg = np.degrees(2.0 * np.arctan2(orientation[2], orientation[3]))
-            print(
-                f"[parol6_teleop] XR view calibrated: eye={ARGS.xr_eye_position} "
-                f"look_at={ARGS.xr_look_at} anchor={tuple(np.round(position, 4))} "
-                f"yaw={yaw_deg:+.1f}deg",
-                flush=True,
-            )
-            return
-        _pump_teleop_observers(world, render=render)
-        if time.monotonic() >= deadline:
-            # Not fatal any more -- the seeded anchor above is already a usable
-            # viewpoint, and killing a connected headset over a missing head pose
-            # throws away a working session for a view that is merely uncalibrated.
-            print(
-                "[parol6_teleop] WARNING: no valid headset pose after "
-                f"{ARGS.calibration_timeout:.0f}s, so the XR view keeps the seeded "
-                f"anchor at {ARGS.xr_eye_position} and is NOT calibrated to where you "
-                "are standing. Diagnostics: "
-                f"callbacks={head_snapshot.callback_count} "
-                f"state={head_snapshot.last_tracking_state}",
-                flush=True,
-            )
-            return
-
-
-def _wait_for_right_controller(snapshot, world, *, render: bool) -> None:
-    """Block until the right controller reports a valid grip pose.
-
-    Ported from ``rebot_vr_teleop``'s equivalent, which this path had dropped. Two
-    reasons it is not merely cosmetic:
-
-    * it keeps stepping with ``world.step(render=render)`` rather than idling, so XR
-      frames go on being submitted while the operator picks the controller up -- a
-      stalled stream at exactly this moment reads as a dead session;
-    * a headset that streams a picture but never delivers a *grip* pose otherwise
-      surfaces as "the arm does not respond to the clutch", with nothing said about
-      tracking. ``select_valid_grip_pose`` deliberately never substitutes the aim
-      pose, so this is a real and silent state.
-    """
-    deadline = time.monotonic() + ARGS.calibration_timeout
-    while simulation_app.is_running():
-        if snapshot.position is not None and snapshot.orientation is not None:
-            print(
-                "[parol6_teleop] right controller ready; hold right grip to engage "
-                "and rebase the tool target",
-                flush=True,
-            )
-            return
-        _pump_teleop_observers(world, render=render)
-        if time.monotonic() >= deadline:
-            # **Warn, never raise.** Killing a connected headset because the operator
-            # has not picked the controller up yet throws away a working stereo
-            # session, and that is exactly what it did: a live run reached
-            # "Running XR" and "OpenXR: Connected", then died here on
-            # "Timed out waiting for a valid right controller grip pose". The
-            # display and the tracking are separate concerns and only one of them
-            # is broken.
-            print(
-                "[parol6_teleop] WARNING: no valid right controller grip pose after "
-                f"{ARGS.calibration_timeout:.0f}s -- the picture is live but the arm "
-                "will not respond until one arrives. Diagnostics: "
-                f"callbacks={snapshot.callback_count} source={snapshot.pose_source} "
-                f"state={snapshot.last_tracking_state}",
-                flush=True,
-            )
-            return
-
-
-def _run_vr_emulated_test(world, controller, source, snapshot, tool, mount) -> int:
-    """Drive the arm through the REAL ``TeleopManager`` with emulated input.
-
-    **This is the check that covers the plumbing ``--vr-scripted-test`` skips.**
-    That test calls ``snapshot.update()`` directly, so it proves the conversion, the
-    solver and PhysX and says nothing about how a pose gets from the headset into the
-    snapshot. The live failure was entirely in that gap: the stereo display ran
-    perfectly while both observers reported ``callbacks=0``.
-
-    ``TeleopManager.set_debug_tracking(True)`` is the extension's own emulation mode.
-    It subscribes the same ``_on_update`` observer to
-    ``omni.kit.app.GLOBAL_EVENT_UPDATE`` and routes through ``_on_update_debug``,
-    which calls ``_notify_controller_inputs_observers`` exactly as the live path
-    does -- so the thing under test here is the real one.
-
-    Two seams are real and are handled rather than papered over:
-
-    * ``_DebugControllerSnapshot`` carries **only** ``inputs``; debug mode sources
-      pose from marker prims and never attaches a ``grip_pose``, so
-      ``select_valid_grip_pose`` would return None and nothing would move. The
-      observer below therefore takes the *inputs* from the manager (the path under
-      test) and supplies the *pose* from the schedule.
-    * The extension exposes setters for the trigger, thumbstick and clicks but
-      **none for squeeze**, which is this project's motion clutch. It is set on the
-      dataclass field directly, which is what a harness may do and shipped code
-      may not.
-    """
-    from isaacsim.replicator.teleop import CoordinateSystem, TeleopManager
-
-    identity_xyzw = (0.0, 0.0, 0.0, 1.0)
-    origin = np.array([0.0, 1.2, -0.4], dtype=np.float64)
-    state = {"delta": np.zeros(3, dtype=np.float64)}
-
-    manager = TeleopManager()
-    manager.set_coordinate_system(CoordinateSystem.ISAAC_SIM)
-
-    def observer(left_ctrl, right_ctrl) -> None:
-        left_inputs = getattr(left_ctrl, "inputs", None)
-        right_inputs = getattr(right_ctrl, "inputs", None)
-        snapshot.update(
-            _SyntheticVRController(
-                origin,
-                identity_xyzw,
-                stick=float(getattr(left_inputs, "thumbstick_x", 0.0)),
-            ),
-            _SyntheticVRController(
-                origin + state["delta"],
-                identity_xyzw,
-                trigger=float(getattr(right_inputs, "trigger_value", 0.0)),
-                squeeze=float(getattr(right_inputs, "squeeze_value", 0.0)),
-            ),
-        )
-
-    manager.add_controller_inputs_observer(observer)
-    manager.set_debug_tracking(True)
-    if not manager.debug_tracking_enabled:
-        raise RuntimeError("TeleopManager refused debug tracking; cannot emulate the controller")
-    print(
-        "[parol6_teleop] emulating the Quest through TeleopManager debug tracking: "
-        "inputs travel the real observer path, pose comes from the schedule",
-        flush=True,
-    )
-
-    physics_dt = float(world.get_physics_dt())
-    failures: list[str] = []
-    results: dict[str, dict] = {}
-
-    for label, ticks, spec in _vr_schedule():
-        start = _as_numpy(tool.get_world_poses()[0])[0].copy()
-        start_rail = controller.last_rail_position
-        before_callbacks = snapshot.callback_count
-        state["delta"] = np.asarray(spec["d"], dtype=np.float64)
-        manager.set_debug_thumbstick("left", x=float(spec.get("stick", 0.0)))
-        manager.set_debug_trigger("right", float(spec.get("trigger", 0.0)))
-        # No public setter exists for squeeze; see the docstring.
-        manager._debug_right_snapshot.inputs.squeeze_value = float(spec.get("squeeze", 0.0))
-        for _ in range(ticks):
-            controller.step(physics_dt)
-            _pump_teleop_observers(world, render=False)
-        end = _as_numpy(tool.get_world_poses()[0])[0]
-        results[label] = {
-            "moved": end - start,
-            "rail": controller.last_rail_position - start_rail,
-            "callbacks": snapshot.callback_count - before_callbacks,
-            "clutch": source.clutch_active,
-        }
-        print(
-            f"[parol6_teleop] emu phase={label:<16} moved=[{results[label]['moved'][0]:+.4f} "
-            f"{results[label]['moved'][1]:+.4f} {results[label]['moved'][2]:+.4f}] "
-            f"rail={results[label]['rail']:+.4f} callbacks={results[label]['callbacks']:<4} "
-            f"clutch={int(source.clutch_active)} ik_err={controller.last_ik_error:.2e}",
-            flush=True,
-        )
-
-    manager.set_debug_tracking(False)
-    manager.remove_controller_inputs_observer(observer)
-
-    def check(condition, message):
-        if not condition:
-            failures.append(f"FAIL: {message}")
-
-    # 1. **The assertion this whole mode exists for.** The live symptom was
-    # callbacks=0 with the display running; anything above zero means the
-    # TeleopManager -> observer -> snapshot path is intact.
-    total = snapshot.callback_count
-    check(
-        total > 0,
-        "TeleopManager never invoked the controller observer (callbacks=0). The arm "
-        "cannot be driven no matter how good the picture is -- this is the live fault",
-    )
-    check(
-        all(r["callbacks"] > 0 for r in results.values()),
-        "the observer stopped firing partway through: "
-        + ", ".join(f"{k}={v['callbacks']}" for k, v in results.items() if v["callbacks"] == 0),
-    )
-    # 2. The clutch still gates motion through this path.
-    check(
-        float(np.linalg.norm(results["idle_unclutched"]["moved"])) < 0.002,
-        f"the arm moved {np.linalg.norm(results['idle_unclutched']['moved']) * 1000:.1f} mm "
-        "with the clutch OUT",
-    )
-    # 3. The mount rotation, end to end: OpenXR +X must reach world -Y.
-    hand = results["hand_+X"]["moved"]
-    check(
-        hand[1] < -0.01,
-        f"a hand movement along OpenXR +X moved the tool {hand[1]:+.4f} m in world Y; "
-        "it must be NEGATIVE",
-    )
-    # 4. And the control: a yaw about Z cannot change the vertical axis.
-    check(
-        results["hand_up"]["moved"][2] > 0.01,
-        f"raising the hand moved the tool {results['hand_up']['moved'][2]:+.4f} m in world Z",
-    )
-    # 5. The left thumbstick reaches the rail through the manager's own inputs.
-    check(
-        abs(results["rail_+"]["rail"]) > 0.05,
-        f"the emulated left thumbstick moved the carriage {results['rail_+']['rail']:+.4f} m; "
-        "the rail channel is not reaching the controller",
-    )
-
-    for line in failures:
-        print(line, flush=True)
-    if failures:
-        print(f"FAIL: parol6 vr-emulate -- {len(failures)} check(s) failed", flush=True)
-        return 1
-    print(
-        f"PASS: parol6 vr-emulate -- TeleopManager delivered {total} controller "
-        "callbacks through its real observer path; the clutch gates motion, the 180 "
-        "degree mount rotation is applied, and the thumbstick drives the rail",
-        flush=True,
-    )
-    return 0
-
-
-def _pump_teleop_observers(world, *, render: bool) -> None:
-    """Advance the sim AND dispatch Kit's global update event.
-
-    **This is what makes the head and controller observers fire at all.**
-    ``TeleopManager._on_update`` is registered with
-    ``carb.eventdispatcher ... observe_event(omni.kit.app.GLOBAL_EVENT_UPDATE)``
-    and is the only thing that ever calls ``_notify_head_observers`` or
-    ``_notify_controller_inputs_observers``. Stepping physics alone does not
-    dispatch that event -- ``rebot_vr_teleop`` records the same fact for its
-    reduced-render cadence -- so a wait loop built only on ``world.step()`` can
-    spin its whole timeout while the observers are never invoked once. Measured
-    on a live headset: ``callbacks=0`` for both head and controller after 30 s,
-    with the stereo display running perfectly the whole time.
-    """
-    world.step(render=render)
-    simulation_app.update()
-
-
-def _run_vr_scripted_test(world, controller, source, snapshot, tool, mount) -> int:
-    """Replay a synthetic hand path through the real VR source and controller.
-
-    Asserts and exits non-zero. There is no headset on this machine, so this is the
-    only check this path has -- and it deliberately runs the *real* snapshot, source,
-    conversion, controller and PhysX rather than a parallel stub, because the thing
-    most likely to be wrong is the frame handling and a stub would reproduce whatever
-    mistake the implementation made.
-    """
-    origin = np.array([0.0, 1.2, -0.4], dtype=np.float64)
-    identity_xyzw = (0.0, 0.0, 0.0, 1.0)
-    physics_dt = float(world.get_physics_dt())
-    failures: list[str] = []
-    results: dict[str, dict] = {}
-
-    for label, ticks, spec in _vr_schedule():
-        start = _as_numpy(tool.get_world_poses()[0])[0].copy()
-        start_rail = controller.last_rail_position
-        delta = np.asarray(spec["d"], dtype=np.float64)
-        for _ in range(ticks):
-            snapshot.update(
-                _SyntheticVRController(
-                    origin, identity_xyzw, stick=spec.get("stick", 0.0)
-                ),
-                _SyntheticVRController(
-                    origin + delta,
-                    identity_xyzw,
-                    trigger=spec.get("trigger", 0.0),
-                    squeeze=spec.get("squeeze", 0.0),
-                ),
-            )
-            controller.step(physics_dt)
-            world.step(render=False)
-        end = _as_numpy(tool.get_world_poses()[0])[0]
-        moved = end - start
-        results[label] = {
-            "moved": moved,
-            "rail": controller.last_rail_position - start_rail,
-            "clutch": source.clutch_active,
-            "jaw": controller.last_sent_jaw,
-        }
-        print(
-            f"[parol6_teleop] vr phase={label:<16} moved=[{moved[0]:+.4f} {moved[1]:+.4f} "
-            f"{moved[2]:+.4f}] rail={results[label]['rail']:+.4f} "
-            f"clutch={int(source.clutch_active)} ik_err={controller.last_ik_error:.2e} "
-            f"min_sv={controller.min_singular_value:.3e} sat={controller.last_saturated_joints}",
-            flush=True,
-        )
-
-    def check(condition, message):
-        if not condition:
-            failures.append(f"FAIL: {message}")
-
-    # 1. The clutch. Out means nothing moves, however the hand waves about.
-    check(
-        float(np.linalg.norm(results["idle_unclutched"]["moved"])) < 0.002,
-        f"the arm moved {np.linalg.norm(results['idle_unclutched']['moved']) * 1000:.1f} mm "
-        "with the clutch OUT; the grip button is the only thing that may enable motion",
-    )
-    check(
-        float(np.linalg.norm(results["moved_while_out"]["moved"])) < 0.005,
-        f"the arm followed the hand {np.linalg.norm(results['moved_while_out']['moved']) * 1000:.1f} mm "
-        "while the clutch was released; repositioning the hand must not move the arm",
-    )
-    check(
-        float(np.linalg.norm(results["still_out"]["moved"])) < 0.002,
-        "the arm did not settle with the clutch out",
-    )
-
-    # 2. **The mount rotation.** This is the assertion this whole path turns on.
-    # The hand goes +X in OpenXR; the arm is yawed 180 degrees, so the tool must go
-    # world -X. Without controller_pose_to_root it goes +X and everything still
-    # "works" -- just backwards, which is the failure the B601's own docstring
-    # predicts for a rotated mount.
-    # Traced end to end: OpenXR +X -> base -Y (openxr_pose_to_base) -> solver +Y
-    # (the 180 degree mount rotation) -> world -Y (back out through the same mount).
-    # **Without controller_pose_to_root the middle step is skipped and it arrives at
-    # world +Y instead**, so the sign of this one number is the whole test.
-    hand = results["hand_+X"]["moved"]
-    check(
-        hand[1] < -0.01,
-        f"a hand movement along OpenXR +X moved the tool {hand[1]:+.4f} m in world Y. "
-        "It must be NEGATIVE. OpenXR +X converts to base -Y, and the mount's 180 degree "
-        "yaw is what turns that into world -Y; a POSITIVE number means "
-        "controller_pose_to_root was skipped and the operator's left/right and "
-        "forward/back are both inverted",
-    )
-    # 3. ...and the control: a yaw cannot touch Z, so up must stay up.
-    up = results["hand_up"]["moved"]
-    check(
-        up[2] > 0.01,
-        f"raising the hand moved the tool {up[2]:+.4f} m in world Z; a yaw about Z "
-        "cannot change the vertical axis, so this one must NOT flip",
-    )
-
-    # 4. The jaws, through the trigger.
-    check(results["grip_close"]["jaw"] is not None, "the jaws were never driven")
-    if results["grip_close"]["jaw"] is not None:
-        check(
-            results["grip_close"]["jaw"] > results["grip_open"]["jaw"],
-            f"the trigger did not close the jaws (closed={results['grip_close']['jaw']:.4f}, "
-            f"open={results['grip_open']['jaw']:.4f}); this jaw travels 0 open to 0.024 "
-            "closed, the opposite sense to the B601's",
-        )
-
-    # 5. Re-engaging must not jump: the calibration is retaken on the measured pose.
-    jump = float(np.linalg.norm(results["re_engage"]["moved"]))
-    check(
-        jump < 0.08,
-        f"re-engaging the clutch jumped the tool {jump * 1000:.0f} mm. The hand moved "
-        "while it was out, so engaging must re-calibrate onto where the arm IS rather "
-        "than resuming the old offset",
-    )
-
-    # 6. The rail, on the left stick.
-    check(
-        results["rail_+"]["rail"] > 0.02,
-        f"the left thumbstick moved the carriage {results['rail_+']['rail']:+.4f} m",
-    )
-    # The tool has to RIDE the carriage. It is the absolute path's own failure mode:
-    # the target is recomputed from the calibration every tick, so without the
-    # accumulated rail offset the arm is left behind and fights the slide.
-    ride = results["rail_+"]["moved"][1] / max(1e-9, results["rail_+"]["rail"])
-    check(
-        ride > 0.7,
-        f"the carriage moved {results['rail_+']['rail']:+.4f} m but the tool only "
-        f"{results['rail_+']['moved'][1]:+.4f} m along it ({ride:.2f} of it). The hand's "
-        "target must ride the rail, or the arm is solving against a target the carriage "
-        "keeps moving out from under it",
-    )
-    check(
-        abs(results["rail_still"]["rail"]) < 0.02,
-        f"the carriage kept travelling {results['rail_still']['rail']:+.4f} m after the "
-        "stick was centred; it coasts, but not this far",
-    )
-
-    for failure in failures:
-        print(failure, flush=True)
-    if failures:
-        print(f"FAIL: parol6 vr -- {len(failures)} check(s) failed", flush=True)
-        return 1
-    print(
-        "PASS: parol6 vr -- clutch gates motion, the 180 degree mount rotation is "
-        "applied (hand OpenXR +X -> tool world -Y while up stays up), the trigger "
-        "works the jaws, re-engaging does not jump, and the tool rides the rail",
-        flush=True,
-    )
-    return 0
 
 
 def _run_axis_check(world, controller, robot, tool, dof_names, q_home, render) -> int:
@@ -3363,7 +2588,7 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
     normal_sv = min(phase_min_svs[:stall_index])
     stall_sv = min(phase_min_svs[stall_index:])
     # Reported, not gated -- the same position the controller takes, and for the
-    # same reason. SINGULARITY_FLOOR is bench_reach's threshold for certifying a
+    # same reason. SINGULARITY_FLOOR is parol6_probe's threshold for certifying a
     # *static* grasp cell; a transient dip while slewing is a different claim.
     #
     # **This arm measures much better conditioned than the Arctos, and the reason
@@ -3866,7 +3091,6 @@ def main() -> int:
             else None
         ),
     )
-    vr_snapshot = vr_source = None
     auto_source = None
     co_drive = None
     if ARGS.co_drive:
@@ -4029,21 +3253,61 @@ def main() -> int:
         except Exception as _err:
             print(f"[parol6_teleop] jaw separation probe unavailable: {_err}", flush=True)
 
-        # The gripper's spread axis IN WORLD, against the sponge's own axes. The
-        # sponge is authored axis-aligned -- length along X, the 0.036 m pinch width
-        # along Y -- so the jaws have to spread along world Y or they straddle the
-        # 0.090 m face and land on top of it. Measured rather than assumed, which is
-        # this project's standing rule about gripper axes.
-        _spread_world = np.asarray(mount.rotation_matrix, dtype=np.float64) @ (
-            controller.target_rotation @ np.asarray(flange.spread, dtype=np.float64)
-        )
+        # **The jaws close along `flange.normal`, NOT along `flange.spread`.** This
+        # check asserted `spread` for the whole life of the file and it is the reason
+        # no autonomous grasp ever succeeded.
+        #
+        # `flange_frame()` builds `spread` as a *deterministic reference
+        # perpendicular* -- whichever of world X/Y is least parallel to the approach
+        # axis -- and its own comment says "without jaws this pins the roll of a grasp
+        # pose and nothing else; a grafted gripper replaces it with a real one". The
+        # SSG-48 was grafted and nothing replaced it, so `spread` has no relationship
+        # to the hardware. The real closing axis is upstream's `jaw_axis`, authored
+        # tool-local (0, 1, 0) and asserted at build time, which lands on `normal`.
+        #
+        # Measured, driving the arm by hand: with the CLOSING axis on world Y the
+        # grasp lifts the sponge (+57 mm against a commanded 60). With `spread` on
+        # world Y -- what this check used to demand -- the closing axis is on world X,
+        # so the jaws try to shut across the sponge's 90 mm length through a 47.363 mm
+        # opening, strike its sides and push it over. That tipping was measured and
+        # blamed on the sponge's 2.5 aspect ratio; the aspect ratio was innocent.
+        _mount_rotation = np.asarray(mount.rotation_matrix, dtype=np.float64)
+
+        def _closing_axis_world() -> np.ndarray:
+            return _mount_rotation @ (
+                controller.target_rotation @ np.asarray(flange.normal, dtype=np.float64)
+            )
+
+        _closing = _closing_axis_world()
+        if abs(_closing[1]) < abs(_closing[0]):
+            # Self-correcting rather than merely loud: the homed roll is not
+            # reproducible run to run (two identical launches measured 28.3 deg
+            # apart), so a fixed --home-yaw cannot be relied on to land this right.
+            # Quarter turn about the tool's own approach axis, which moves the
+            # closing axis and leaves the top-down approach untouched.
+            controller.target_rotation = controller.target_rotation @ rodrigues_exp(
+                np.asarray(flange.approach, dtype=np.float64) * (math.pi / 2.0)
+            )
+            _closing = _closing_axis_world()
+            print(
+                "[parol6_teleop] auto-clean: jaw closing axis was across the sponge's "
+                f"{sponge_config.length * 1000:.0f} mm length; rotated the grasp wrist "
+                "90 deg about its approach axis to put it across the "
+                f"{sponge_config.width * 1000:.0f} mm width",
+                flush=True,
+            )
         print(
-            f"[parol6_teleop] auto-clean gripper spread axis in world: "
-            f"({_spread_world[0]:+.3f}, {_spread_world[1]:+.3f}, {_spread_world[2]:+.3f}); "
+            f"[parol6_teleop] auto-clean jaw CLOSING axis in world: "
+            f"({_closing[0]:+.3f}, {_closing[1]:+.3f}, {_closing[2]:+.3f}); "
             f"the sponge is {sponge_config.length * 1000:.0f} mm along X and "
             f"{sponge_config.width * 1000:.0f} mm along Y, so |Y| must dominate",
             flush=True,
         )
+        if abs(_closing[1]) < abs(_closing[0]):
+            raise RuntimeError(
+                "the jaws would close across the sponge's length, which cannot grip: "
+                f"closing axis ({_closing[0]:+.3f}, {_closing[1]:+.3f}, {_closing[2]:+.3f})"
+            )
         print(
             f"[parol6_teleop] auto-clean: {len(plan)} waypoints -- "
             + ("EMPTY JAWS (grasp skipped), " if ARGS.auto_skip_grasp else "grasp the sponge, then ")
@@ -4053,78 +3317,14 @@ def main() -> int:
             f"counter), NOT the sponge's centre.",
             flush=True,
         )
-    if ARGS.vr:
-        vr_snapshot = Parol6VRSnapshot()
-        vr_source = Parol6VRSource(
-            snapshot=vr_snapshot,
-            # **The mount's world orientation, and the reason this path needs its own
-            # module.** On the B601 bench this is exactly (1,0,0,0) and CLAUDE.md
-            # asserts the conversion inert; here it is a 180 degree yaw, so the
-            # conversion flips the operator's X and Y. Measured: hand +X -> solver -X.
-            mount_quat_wxyz=mount.mount_quat_wxyz,
-            measured_pose=controller.measured_tool_pose,
-        )
-        controller.absolute_pose_source = vr_source
-        # The six motion channels stay zero on this path -- the pose source owns the
-        # target -- so this only carries the trigger and the left stick.
-        controller.gamepad = Parol6VRGamepad(vr_snapshot, rail_speed=ARGS.rail_speed)
-        print(
-            "[parol6_teleop] VR: right grip = motion clutch, right trigger = SSG-48 "
-            "jaws, LEFT thumbstick X = rail. The target is NOT leashed here (a tracked "
-            "hand is absolute and the operator can move it back); the lead is reported "
-            "only.",
-            flush=True,
-        )
-    else:
-        print(controller.mapping_banner(), flush=True)
+    print(controller.mapping_banner(), flush=True)
 
     try:
-        if ARGS.vr_scripted_test:
-            return _run_vr_scripted_test(world, controller, vr_source, vr_snapshot, tool, mount)
-        if ARGS.vr_emulate:
-            return _run_vr_emulated_test(world, controller, vr_source, vr_snapshot, tool, mount)
-        if ARGS.vr:
-            from isaacsim.replicator.teleop import (
-                CoordinateSystem,
-                TeleopCommand,
-                TeleopManager,
-            )
-
-            # **Order matters and this is the whole fix.** The display has to be
-            # started BEFORE the manager connects. TeleopManager owns tracking and
-            # the controller callbacks and does not start the XR display itself, so
-            # connecting only the manager leaves Kit rendering the ordinary desktop
-            # viewport while the headset -- genuinely connected -- receives nothing.
-            _start_stereo_xr()
-
-            manager = TeleopManager()
-            manager.set_coordinate_system(CoordinateSystem.ISAAC_SIM)
-            manager.add_controller_inputs_observer(vr_snapshot.update)
-            head_snapshot = Parol6HeadSnapshot()
-            manager.add_head_observer(head_snapshot.update)
-            connected, message = manager.execute_command(TeleopCommand.CONNECT)
-            if not connected:
-                raise RuntimeError(
-                    "OpenXR connection failed. Start CloudXR first, connect the Quest "
-                    "client, and pass --cloudxr so the runtime env is applied before "
-                    "Isaac Sim starts."
-                )
-            print(f"[parol6_teleop] OpenXR: {message}", flush=True)
-            # Without this the anchor sits at the world origin, which in this cell
-            # is inside the counter.
-            _configure_xr_view(manager, head_snapshot, world, render=render)
-            _wait_for_right_controller(vr_snapshot, world, render=render)
         if ARGS.axis_check:
             return _run_axis_check(world, controller, robot, tool, dof_names, q_home, render)
         if ARGS.scripted_test:
             return _run_scripted_test(world, controller, robot, tool, mount, dof_names)
-        if not ARGS.headless and not ARGS.vr:
-            # **Not on the XR path.** Once the stereo display is up the operator's
-            # eyes come from the XR anchor, and re-aiming Kit's persp camera under
-            # it is at best pointless. The B601 reaches its own desktop-camera call
-            # only from the keyboard and gamepad sessions, both of which return
-            # before _start_stereo_xr(); this branch sits after it, so it needs the
-            # guard the reference gets from its control flow.
+        if not ARGS.headless:
             from isaacsim.core.utils.viewports import set_camera_view
 
             # The eye stays out in the room; the target follows the yaw onto the
@@ -4151,9 +3351,7 @@ def main() -> int:
                     "dof_names": dof_names,
                     "chain_joints": list(CHAIN_JOINT_NAMES),
                     "jaw_joints": list(JAW_JOINT_NAMES),
-                    "input": (
-                        "scripted" if ARGS.demo_replay else ("vr" if ARGS.vr else "gamepad")
-                    ),
+                    "input": "scripted" if ARGS.demo_replay else "gamepad",
                     "synthetic": bool(ARGS.demo_replay),
                     "spill_patches": len(spill_configs),
                     "mount": list(mount.mount_position),

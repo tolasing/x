@@ -1,7 +1,7 @@
 [project]
 name = "x"
 version = "0.1.0"
-description = "Isaac Sim factory cell with a Dobot CR5 cobot, driven via cuRobo."
+description = "Isaac Sim work cell: a PAROL6 arm on a driven rail at a kitchen counter."
 requires-python = ">=3.11"
 dependencies = ["pyyaml"]
 

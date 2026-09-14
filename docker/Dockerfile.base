@@ -7,8 +7,9 @@ ENV ISAACSIM_VERSION=${ISAACSIM_VERSION_ARG}
 # Set default RUN shell to bash
 SHELL ["/bin/bash", "-c"]
 
-LABEL description="Plain Isaac Sim image for x. The active path is the reBot B601 \
-kitchen scene with Newton physics and gamepad Cartesian IK."
+LABEL description="Plain Isaac Sim image for x. Enough for the PAROL6 kitchen \
+cell, its URDF derivation and its headless checks; --gamepad needs x-isaaclab \
+and parol6_curobo.py needs x-curobo."
 
 # Arguments
 ARG ISAACSIM_ROOT_PATH_ARG
