@@ -60,20 +60,20 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from kitchen_scene import is_over_the_sink
-from parol6_gripper import (
+from parol6.kitchen_scene import is_over_the_sink
+from parol6.gripper import (
     MEASURED_JAW_PAD_SPAN_M,
     MEASURED_TIP_GAP_M,
     MEASURED_USABLE_GRIP_DEPTH_M,
     SAFE_GRIP_DEPTH_M,
     UPSTREAM_TCP_OFFSET_M,
 )
-from parol6_scene import (
+from parol6.scene import (
     WORK_ZONE_AZIMUTH_RAD,
     WORK_ZONE_KEEP_OUT_M,
     WORK_ZONE_RADIUS_M,
 )
-from parol6_teleop_math import TOPDOWN_FLOOR_M
+from parol6.teleop_math import TOPDOWN_FLOOR_M
 
 SPONGE_PATH = "/World/Sponge"
 SPONGE_PHYSICS_MATERIAL_PATH = "/World/PhysicsMaterials/Sponge"

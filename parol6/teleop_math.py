@@ -2,8 +2,8 @@
 
 ``numpy`` only -- no ``pinocchio``, no ``pxr``, no Isaac Sim -- so every decision
 the control law makes can be unit-tested on a plain interpreter. That is the rule
-``gamepad_ik.py``, ``vr_teleop_math.py``, ``arctos_teleop_math.py`` and
-``parol6_scene.py`` already keep, and it matters for the same reason:
+``parol6/gamepad_ik.py``, ``vr_teleop_math.py``, ``arctos_teleop_math.py`` and
+``parol6/scene.py`` already keep, and it matters for the same reason:
 ``parol6_teleop.py`` constructs a ``SimulationApp`` at module scope and is
 therefore unimportable by pytest.
 
@@ -49,7 +49,7 @@ import math
 
 import numpy as np
 
-from parol6_gripper import JAW_CLOSED_M, JAW_OPEN_M
+from parol6.gripper import JAW_CLOSED_M, JAW_OPEN_M
 
 # Measured on the **composed scene** by parol6_sim_check.py --clearance-sweep:
 # command the tool to a ladder of heights over the work surface at a work-zone

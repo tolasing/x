@@ -27,7 +27,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["scripts"]
+known-first-party = ["parol6", "scripts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

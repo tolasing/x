@@ -16,7 +16,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from gamepad_ik import GamepadCommand
+from parol6.gamepad_ik import GamepadCommand
 
 
 class GamepadInput:

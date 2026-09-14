@@ -42,10 +42,10 @@ from __future__ import annotations
 
 import numpy as np
 
-from parol6_gripper import JAW_CLOSED_M, JAW_JOINT_NAMES, JAW_OPEN_M
-from parol6_robot import ARM_JOINT_NAMES, RAIL_JOINT_NAME
-from parol6_robot import RAIL_AXIS_LOCAL as _RAIL_AXIS_LOCAL
-from parol6_teleop_math import (
+from parol6.gripper import JAW_CLOSED_M, JAW_JOINT_NAMES, JAW_OPEN_M
+from parol6.robot import ARM_JOINT_NAMES, RAIL_JOINT_NAME
+from parol6.robot import RAIL_AXIS_LOCAL as _RAIL_AXIS_LOCAL
+from parol6.teleop_math import (
     advance_polar_target,
     apply_command_frame,
     clamp_above_floor,
@@ -120,7 +120,7 @@ class RailGamepad:
     no shoulder at all, and the vector is hard-capped at seven. So the slide is
     read separately, off the **triggers**, through this repo's own ``carb.input``
     adapter -- the same pair, turned into the same signed axis, that
-    ``gamepad_ik.py`` already drives the B601's rail with.
+    ``parol6/gamepad_ik.py`` already drives the B601's rail with.
 
     ``GamepadInput._poll()`` reads live device state rather than trusting buffered
     callbacks, which its docstring records as necessary because some GLFW backends
@@ -136,8 +136,8 @@ class RailGamepad:
         # Isaac Sim: GamepadInput needs carb, and apply_deadzone is the B601's --
         # seven generic lines with no arm in them, shared rather than copied, the
         # same call stl_normals makes.
-        from gamepad_ik import apply_deadzone
-        from gamepad_input import GamepadInput
+        from parol6.gamepad_ik import apply_deadzone
+        from parol6.gamepad_input import GamepadInput
 
         self._apply_deadzone = apply_deadzone
         self._se3 = se3
@@ -431,6 +431,19 @@ class Parol6GamepadController:
         # target, so the slide simply stays in it.
         self._absolute_rail_offset = np.zeros(3, dtype=np.float64)
         self.last_gripper_toggle = False
+        # **Set while an external goal is walking the carriage**, so the idle branch
+        # in step() does not re-base `rail_target_position` onto the measured
+        # position and wipe it. CLAUDE.md's reason for that re-base is "only here,
+        # never while driving" -- a commanded slide IS driving, it just is not a held
+        # trigger. Without this a handed-in {"rail": y} advances ~4 mm per tick and is
+        # undone every tick, which reads as a carriage creeping at ~1 mm/s for no
+        # reason, and left two thirds of the counter unreachable by any plan.
+        self.rail_goal_active = False
+        # None -> the pad owns the jaws (the default). True/False -> an external plan
+        # owns them. Needed because `last_gripper_toggle` is rewritten from the
+        # gamepad's channel 6 on EVERY tick, so a one-shot write to it cannot last --
+        # which is why a handed-in grasp plan's `grip_closed` did nothing at all.
+        self.jaw_override: bool | None = None
         # Written on change only, so a held button is not a per-tick tensor write.
         self.last_sent_jaw: float | None = None
         self.min_singular_value = 0.0
@@ -735,7 +748,8 @@ class Parol6GamepadController:
             # shoulder the arm has since moved away from. Only here, never while
             # driving -- during a swing this number has to stay put or the ratchet
             # comes straight back.
-            self.rail_target_position = self.last_rail_position
+            if not self.rail_goal_active:
+                self.rail_target_position = self.last_rail_position
             # Released clutch re-calibrates onto the measured pose, which already has
             # the carriage in it, so the accumulated offset has done its job and must
             # not be applied twice.
@@ -859,8 +873,11 @@ class Parol6GamepadController:
         """
         if not self.jaw_dof_indices:
             return
+        toggle = (
+            self.last_gripper_toggle if self.jaw_override is None else self.jaw_override
+        )
         value, _ = jaw_targets(
-            self.last_gripper_toggle,
+            toggle,
             open_position=self.jaw_open,
             closed_position=self.jaw_closed,
         )

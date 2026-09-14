@@ -1,8 +1,8 @@
 """Converged full-pose IK against a derived URDF, via Pinocchio.
 
 Usable without a ``SimulationApp``: the solver needs only ``numpy`` and
-``pinocchio``, so ``parol6_probe.py`` runs its sweeps on plain Python. That
-follows the same rule ``parol6_teleop_math.py`` and ``gamepad_ik.py`` keep --
+``pinocchio``, so ``parol6/probe.py`` runs its sweeps on plain Python. That
+follows the same rule ``parol6/teleop_math.py`` and ``parol6/gamepad_ik.py`` keep --
 pure math lives in its own module, importable with no Isaac Sim in the process.
 
 ``pinocchio`` is imported inside ``__init__`` rather than at module scope, for

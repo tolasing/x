@@ -37,7 +37,7 @@ import sys
 import traceback
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
 def _parse_args() -> argparse.Namespace:
@@ -189,8 +189,8 @@ import numpy as np  # noqa: E402
 # a PBD puddle can run at all. See where it is cleared, below.
 _SUPPRESS_READBACK = "/physics/suppressReadback"
 
-from kitchen_scene import SINK_OPENING_X, SINK_OPENING_Y, build_kitchen  # noqa: E402
-from kitchen_spill import (  # noqa: E402
+from parol6.kitchen_scene import SINK_OPENING_X, SINK_OPENING_Y, build_kitchen  # noqa: E402
+from parol6.kitchen_spill import (  # noqa: E402
     DIRT_ROOT,
     DirtConfig,
     SpillConfig,
@@ -205,9 +205,9 @@ from kitchen_spill import (  # noqa: E402
     verify_particles_are_live,
     verify_spill_settled,
 )
-from parol6_rail import build_parol6_rail  # noqa: E402
-from parol6_scene import Parol6MountConfig  # noqa: E402
-from parol6_sponge import SpongeConfig, build_sponge, verify_sponge  # noqa: E402
+from parol6.rail import build_parol6_rail  # noqa: E402
+from parol6.scene import Parol6MountConfig  # noqa: E402
+from parol6.sponge import SpongeConfig, build_sponge, verify_sponge  # noqa: E402
 
 # How far above the counter the sponge travels between strokes. Enough to clear the
 # crumbs it has just pushed rather than dragging them back on the return leg.

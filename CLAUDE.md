@@ -177,17 +177,31 @@ joints, two jaws — so a demonstration from any input path trains the same poli
 
 ## Layout
 
-| file(s) | what |
+`parol6/` is the **library** — scene builders, config dataclasses, the control
+law, pure math. Nothing in it builds a `SimulationApp` at import scope, so it is
+all importable from pytest and from a plain interpreter. `scripts/` holds only
+what you **run**; four of those are thin runners over a package module that is a
+library first and a command second.
+
+| `parol6/` | what |
 |---|---|
-| `parol6_asset.py` → `parol6_robot.py` | fetch the pinned upstream, repair its URDF (six defects, listed there), graft the SSG-48, insert the rail, re-import. Writes the **gitignored** `robots/parol6/derived/` |
-| `parol6_probe.py` | kinematics and sweeps, no Isaac Sim. Owns `SINGULARITY_FLOOR` |
-| `parol6_rail.py`, `kitchen_scene.py`, `parol6_scene.py` | the rail, the counter and sink, and standing the arm in front of them |
-| `parol6_gripper.py`, `parol6_sponge.py` | the SSG-48, and a sponge sized entirely by its measured jaw numbers |
-| `kitchen_spill.py`, `kitchen_spill_check.py` | the PBD puddle and crumbs, and the proof they wipe with **no arm in the scene** |
-| `parol6_teleop.py` | the entrypoint. `parol6_gamepad.py` + `parol6_teleop_math.py` are the control law and its pure math; `parol6_autonomy.py` drives waypoints through the same `absolute_pose_source` |
-| `parol6_curobo.py`, `configs/curobo/` | cuRobo planning to a dragged target |
-| `parol6_sim_check.py`, `parol6_payload.py`, `parol6_record.py`, `parol6_train_bc.py` | the composed-scene check, the torque model, the demonstration/BC pipeline |
-| `arm_ik.py`, `gamepad_ik.py`, `gamepad_input.py`, `stl_normals.py` | shared utilities, importable without Isaac Sim |
+| `asset.py`, `robot.py`, `gripper.py` | fetch the pinned upstream, repair its URDF (six defects, listed there), graft the SSG-48, insert the rail, re-import. Writes the **gitignored** `robots/parol6/derived/` |
+| `rail.py`, `parol6/kitchen_scene.py`, `scene.py` | the rail, the counter and sink, and standing the arm in front of them; `scene.in_work_zone()` |
+| `parol6/kitchen_spill.py`, `sponge.py` | the PBD puddle and crumbs, and a sponge sized entirely by the SSG-48's measured jaw numbers |
+| `gamepad.py`, `teleop_math.py` | the control law and its pure math |
+| `autonomy.py`, `record.py` | scripted waypoints through `absolute_pose_source`, and demonstration recording |
+| `probe.py` | kinematics and sweeps, no Isaac Sim. Owns `SINGULARITY_FLOOR` |
+| `parol6/arm_ik.py` | `PinocchioArmIK` — the solver every path uses |
+| `parol6/gamepad_ik.py`, `parol6/gamepad_input.py`, `parol6/stl_normals.py` | shared utilities, none PAROL6-specific |
+
+| `scripts/` | what |
+|---|---|
+| `parol6_teleop.py` | the session: gamepad, `--spill`, `--auto-clean`, `--co-drive`, `--record`, `--scripted-test`, `--axis-check` |
+| `parol6_curobo.py` | cuRobo planning to a target dragged in the viewport |
+| `parol6_sim_check.py` | the composed-scene check |
+| `kitchen_spill_check.py` | the spill, proved with **no arm in the scene** |
+| `parol6_payload.py`, `parol6_train_bc.py` | the torque model and the BC pipeline |
+| `parol6_asset.py`, `parol6_robot.py`, `parol6_gripper.py`, `parol6_probe.py` | thin runners over the package module of the same name |
 
 ## Known unfinished
 

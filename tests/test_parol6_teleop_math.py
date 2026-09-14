@@ -16,10 +16,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import parol6_teleop_math as tm  # noqa: E402
-from parol6_probe import FlangeFrame, level_rotation, topdown_rotation  # noqa: E402
+import parol6.teleop_math as tm  # noqa: E402
+from parol6.probe import FlangeFrame, level_rotation, topdown_rotation  # noqa: E402
 
 
 @pytest.fixture(scope="module")

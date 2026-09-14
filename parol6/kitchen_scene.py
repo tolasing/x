@@ -240,7 +240,50 @@ def _anchor_fixture_to_world(stage: object, prim_path: str, joint_path: str) -> 
     if not rigid_body:
         rigid_body = UsdPhysics.RigidBodyAPI.Apply(prim)
     rigid_body.CreateKinematicEnabledAttr().Set(True)
-    print(f"[kitchen_scene] pinned {prim_path} as a kinematic body", flush=True)
+    disabled = _disable_fixture_joints(stage, prim_path)
+    print(
+        f"[kitchen_scene] pinned {prim_path} as a kinematic body"
+        + (f", disabling {disabled} of its own joints" if disabled else ""),
+        flush=True,
+    )
+
+
+def _disable_fixture_joints(stage: object, body_path: str) -> int:
+    """Turn off the joints inside a pinned fixture. Returns how many.
+
+    **PhysX cannot put a kinematic body in an articulation**, and the counter bundle
+    ships eight prismatic *drawer* joints between its body and its shelves. Pinning
+    the body therefore produced eight
+
+        Articulations with kinematic bodies are not supported, please exclude
+        joint (.../joint_shelf_0N_joint_00) from articulation
+
+    which is a real regression from the kinematic fix and not cosmetic: PhysX drops
+    those joints, so the drawers become loose bodies rather than staying shut.
+
+    Disabling them is the right answer rather than a workaround. This is a wiping
+    cell; nothing opens a drawer, an articulated counter is one more thing that can
+    wobble under the arm, and the bundle's own joint set is already partly broken --
+    ``joint_shelf_07`` points at a prim that does not exist and PhysX refuses it
+    before any of this.
+    """
+    from pxr import Usd, UsdPhysics
+
+    # The joints are siblings of Geometry under the asset root, not children of the
+    # body, so walk up to the asset and search from there.
+    root_path = body_path.rsplit("/Geometry/", 1)[0]
+    root = stage.GetPrimAtPath(root_path)
+    if not root or not root.IsValid():
+        return 0
+    count = 0
+    for prim in Usd.PrimRange(root, Usd.TraverseInstanceProxies()):
+        joint = UsdPhysics.Joint(prim)
+        if not joint:
+            continue
+        joint.CreateJointEnabledAttr().Set(False)
+        prim.SetActive(False)
+        count += 1
+    return count
 
 
 def _fix_produce_physics(stage: object) -> None:

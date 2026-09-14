@@ -18,10 +18,10 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "scripts"))
+sys.path.insert(0, str(REPO_ROOT))
 
-from parol6_rail import COUNTER_BACK_X, COUNTER_FRONT_X, Parol6RailConfig  # noqa: E402
-from parol6_scene import (  # noqa: E402
+from parol6.rail import COUNTER_BACK_X, COUNTER_FRONT_X, Parol6RailConfig  # noqa: E402
+from parol6.scene import (  # noqa: E402
     COUNTER_DEPTH,
     DEFAULT_MOUNT_X,
     DEFAULT_MOUNT_Y,

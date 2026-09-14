@@ -16,18 +16,18 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "scripts"))
+sys.path.insert(0, str(REPO_ROOT))
 
-from parol6_asset import (  # noqa: E402
+from parol6.asset import (  # noqa: E402
     EXPECTED_MESH_NAMES,
     MESH_URI_PREFIX,
     SOURCE_MESH_DIR,
     SOURCE_TOOL_MESH_DIR,
     SOURCE_URDF,
 )
-from parol6_gripper import TOOL_JOINT_NAMES, TOOL_LINK_NAMES  # noqa: E402
-from parol6_rail import DEFAULT_TRAVEL as DEFAULT_RAIL_TRAVEL  # noqa: E402
-from parol6_robot import (  # noqa: E402
+from parol6.gripper import TOOL_JOINT_NAMES, TOOL_LINK_NAMES  # noqa: E402
+from parol6.rail import DEFAULT_TRAVEL as DEFAULT_RAIL_TRAVEL  # noqa: E402
+from parol6.robot import (  # noqa: E402
     ARM_JOINT_NAMES,
     BASE_LINK_NAME,
     EXPECTED_JOINT_COUNT,

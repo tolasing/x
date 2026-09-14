@@ -54,6 +54,8 @@ import traceback
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
 CUROBO_CONFIG = REPO_ROOT / "configs" / "curobo" / "parol6.yml"
 
 # The draggable goal. Same path the sibling isaac-cobot project uses and the same
@@ -257,13 +259,13 @@ if _NEEDS_STAGE:
 
 import numpy as np  # noqa: E402
 
-from parol6_gripper import JAW_JOINT_NAMES  # noqa: E402
-from parol6_probe import (  # noqa: E402
+from parol6.gripper import JAW_JOINT_NAMES  # noqa: E402
+from parol6.probe import (  # noqa: E402
     best_conditioned_grasp,
     flange_frame,
     topdown_rotation,
 )
-from parol6_robot import (  # noqa: E402
+from parol6.robot import (  # noqa: E402
     ARM_JOINT_NAMES,
     RAIL_AXIS_LOCAL,
     RAIL_JOINT_NAME,
@@ -273,7 +275,7 @@ from parol6_robot import (  # noqa: E402
     build_parol6_urdf,
     build_parol6_usd,
 )
-from parol6_scene import (  # noqa: E402
+from parol6.scene import (  # noqa: E402
     PAROL6_ROOT,
     WORK_ZONE_AZIMUTH_RAD,
     WORK_ZONE_KEEP_OUT_M,
@@ -282,7 +284,7 @@ from parol6_scene import (  # noqa: E402
     build_parol6_cell,
     verify_mount_frame,
 )
-from parol6_teleop_math import tcp_from_tool, tcp_offset_vector, tool_from_tcp  # noqa: E402
+from parol6.teleop_math import tcp_from_tool, tcp_offset_vector, tool_from_tcp  # noqa: E402
 
 # Kept identical to parol6_teleop's homing so the two agree on where "home" is.
 HOME_RADIUS_M = 0.18
@@ -461,7 +463,7 @@ def solve_home(urdf_path: Path, mount: Parol6MountConfig):
     rail is pinned at 0 because a redundant home solve would put the carriage at
     an arbitrary point of a 2.74 m rail and a different one every run.
     """
-    from arm_ik import PinocchioArmIK
+    from parol6.arm_ik import PinocchioArmIK
 
     flange = flange_frame(urdf_path)
     mount_rotation = np.asarray(mount.rotation_matrix, dtype=np.float64)
@@ -704,8 +706,8 @@ def build_scene():
     from isaacsim.core.simulation_manager import SimulationManager
     from pxr import Gf, Sdf, UsdGeom, UsdLux, UsdPhysics
 
-    from kitchen_scene import build_kitchen
-    from parol6_rail import build_parol6_rail
+    from parol6.kitchen_scene import build_kitchen
+    from parol6.rail import build_parol6_rail
 
     config = Parol6UrdfConfig()
     mount = Parol6MountConfig()
@@ -878,7 +880,7 @@ def draw_spheres(stage, robot_cfg: dict, articulation_path: str) -> int:
     from pxr import Gf, Sdf, UsdGeom
 
     from curobo.util_file import load_yaml
-    from parol6_scene import link_path
+    from parol6.scene import link_path
 
     kinematics = robot_cfg["kinematics"]
     spheres = load_yaml(kinematics["collision_spheres"])["collision_spheres"]
@@ -972,8 +974,8 @@ class Parol6Planner:
         """
         from curobo.util.usd_helper import UsdHelper
 
-        from kitchen_scene import KITCHEN_ROOT
-        from parol6_rail import PAROL6_RAIL_ROOT
+        from parol6.kitchen_scene import KITCHEN_ROOT
+        from parol6.rail import PAROL6_RAIL_ROOT
 
         helper = UsdHelper()
         helper.load_stage(stage)

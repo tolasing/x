@@ -4,9 +4,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gamepad_ik import (  # noqa: E402
+from parol6.gamepad_ik import (  # noqa: E402
     GamepadCommand,
     apply_deadzone,
     damped_least_squares_step,

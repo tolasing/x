@@ -18,19 +18,19 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import parol6_teleop_math as tm  # noqa: E402
-from parol6_asset import SOURCE_URDF  # noqa: E402
-from parol6_gamepad import Parol6GamepadController, ScriptedGamepadStub  # noqa: E402
-from parol6_probe import flange_frame  # noqa: E402
-from parol6_gripper import (  # noqa: E402
+import parol6.teleop_math as tm  # noqa: E402
+from parol6.asset import SOURCE_URDF  # noqa: E402
+from parol6.gamepad import Parol6GamepadController, ScriptedGamepadStub  # noqa: E402
+from parol6.probe import flange_frame  # noqa: E402
+from parol6.gripper import (  # noqa: E402
     JAW_CLOSED_M,
     JAW_JOINT_NAMES,
     JAW_OPEN_M,
     UPSTREAM_TCP_OFFSET_M,
 )
-from parol6_robot import (  # noqa: E402
+from parol6.robot import (  # noqa: E402
     ARM_JOINT_NAMES,
     RAIL_JOINT_NAME,
     TOOL_LINK_NAME,
@@ -124,7 +124,7 @@ def make_solver(urdf_path, *, rail="driven"):
     "driven" is the shipped default: the operator owns the carriage and the solver
     controls the six arm joints about it.
     """
-    from arm_ik import PinocchioArmIK
+    from parol6.arm_ik import PinocchioArmIK
 
     names = CHAIN_JOINT_NAMES if rail == "solved" else list(ARM_JOINT_NAMES)
     return PinocchioArmIK(str(urdf_path), list(names), ee_frame=TOOL_LINK_NAME)
@@ -475,7 +475,7 @@ def test_the_flat_floor_option_uses_the_constant_clearance(urdf_path, gripper):
 
 
 def test_the_default_floor_rises_when_the_wrist_is_level(urdf_path, gripper):
-    from parol6_probe import level_rotation, topdown_rotation
+    from parol6.probe import level_rotation, topdown_rotation
 
     _, controller = make_controller(urdf_path, gripper)
     topdown = controller.floor_z_solver(topdown_rotation(0.0, gripper))

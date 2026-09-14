@@ -91,16 +91,16 @@ from dataclasses import dataclass, field
 # The work surface is the kitchen counter now, not the packing table. The
 # counter's own footprint is what the mount and work-zone checks below are
 # against; COUNTER_* are read straight out of the scene file.
-from kitchen_scene import COUNTER_TOP_Z, SINK_BASIN_Z, is_over_the_sink
-from parol6_rail import (
+from parol6.kitchen_scene import COUNTER_TOP_Z, SINK_BASIN_Z, is_over_the_sink
+from parol6.rail import (
     COUNTER_BACK_X,
     COUNTER_FRONT_X,
     COUNTER_HALF_LENGTH_Y,
     MOUNT_YAW_DEG,
     Parol6RailConfig,
 )
-from parol6_robot import BASE_LINK_NAME, RAIL_JOINT_NAME, RAIL_LINK_NAME, TOOL_LINK_NAME
-from parol6_gripper import (
+from parol6.robot import BASE_LINK_NAME, RAIL_JOINT_NAME, RAIL_LINK_NAME, TOOL_LINK_NAME
+from parol6.gripper import (
     MEASURED_JAW_PAD_SPAN_M,
     MEASURED_TIP_GAP_M,
     TOOL_LINK_NAMES,
@@ -110,7 +110,7 @@ PAROL6_ROOT = "/World/Parol6"
 
 COUNTER_DEPTH = COUNTER_FRONT_X - COUNTER_BACK_X
 
-# Measured by sampling 400k configurations of the derived URDF (parol6_probe.py),
+# Measured by sampling 400k configurations of the derived URDF (parol6/probe.py),
 # relative to base_link. The radial figure is to the **bare flange**; the vendor's
 # 0.400 m is quoted with the standard gripper fitted, and there is no gripper here.
 MAX_RADIAL_REACH_M = 0.3565
@@ -124,7 +124,7 @@ JOINT1_LIMIT_RAD = 1.7
 # z=+0.10: +-80 deg solve, +-100 deg do not.
 WORK_ZONE_AZIMUTH_RAD = math.radians(80.0)
 
-# Measured working zone at the shipped mount, from parol6_probe.py --footprint:
+# Measured working zone at the shipped mount, from parol6/probe.py --footprint:
 # a 0.06 m grid of the table solved at a 0.10 m grasp height. Top-down and level
 # agree cell for cell at this height.
 WORK_ZONE_X = (-0.11, 0.19)

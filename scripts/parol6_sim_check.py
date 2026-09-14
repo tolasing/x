@@ -31,12 +31,12 @@ import sys
 import traceback
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 # Imported before SimulationApp on purpose: --tool's choices come from the config,
 # and parol6_robot's whole import chain (parol6_asset, parol6_gripper, stl_normals)
 # is pure Python with no Isaac Sim in it.
-from parol6_robot import TOOL_CHOICES  # noqa: E402
+from parol6.robot import TOOL_CHOICES  # noqa: E402
 
 
 def _parse_args() -> argparse.Namespace:
@@ -166,15 +166,15 @@ import xml.etree.ElementTree as ElementTree  # noqa: E402
 
 import numpy as np  # noqa: E402
 
-from parol6_probe import (  # noqa: E402
+from parol6.probe import (  # noqa: E402
     GRASP_ROLLS,
     best_conditioned_grasp,
     flange_frame,
     level_rotation,
     topdown_rotation,
 )
-from parol6_teleop_math import tcp_from_tool, tcp_offset_vector, tool_from_tcp  # noqa: E402
-from parol6_gripper import (  # noqa: E402
+from parol6.teleop_math import tcp_from_tool, tcp_offset_vector, tool_from_tcp  # noqa: E402
+from parol6.gripper import (  # noqa: E402
     JAW_CLOSED_M,
     JAW_JOINT_NAMES,
     JAW_OPEN_M,
@@ -182,7 +182,7 @@ from parol6_gripper import (  # noqa: E402
     TOOL_LEFT_JAW_LINK,
     TOOL_RIGHT_JAW_LINK,
 )
-from parol6_robot import (  # noqa: E402
+from parol6.robot import (  # noqa: E402
     ARM_JOINT_NAMES,
     RAIL_JOINT_NAME,
     TOOL_LINK_NAME,
@@ -190,7 +190,7 @@ from parol6_robot import (  # noqa: E402
     build_parol6_urdf,
     build_parol6_usd,
 )
-from parol6_scene import (  # noqa: E402
+from parol6.scene import (  # noqa: E402
     PAROL6_ROOT,
     link_path,
     WORK_ZONE_GRASP_HEIGHT_M,
@@ -439,7 +439,7 @@ def _check_rail(
         failures.append(
             f"FAIL: rail travel did not reach PhysX -- authored "
             f"+-{config.rail_travel:.4f} m, PhysX reports {lower:+.4f}..{upper:+.4f}. "
-            "The derived URDF is stale; re-run parol6_robot.py"
+            "The derived URDF is stale; re-run parol6/robot.py"
         )
         return
 
@@ -633,8 +633,8 @@ def main() -> int:
     cell = None
     if ARGS.scene:
         # Everything physics-related lands before World()/world.reset().
-        from kitchen_scene import build_kitchen
-        from parol6_rail import build_parol6_rail
+        from parol6.kitchen_scene import build_kitchen
+        from parol6.rail import build_parol6_rail
 
         build_kitchen(stage)
         # The rail the arm stands on, in front of the counter. Static hardware
@@ -825,7 +825,7 @@ def main() -> int:
     if cell is not None:
         from isaacsim.core.experimental.prims import RigidPrim
 
-        from arm_ik import PinocchioArmIK
+        from parol6.arm_ik import PinocchioArmIK
 
         solver = PinocchioArmIK(str(urdf_path), list(ARM_JOINT_NAMES), ee_frame=TOOL_LINK_NAME)
         tool = RigidPrim(cell.tool_link_path, reset_xform_op_properties=False)

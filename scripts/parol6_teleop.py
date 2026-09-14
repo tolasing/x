@@ -25,8 +25,8 @@ here than on either other arm.
 
 **Why the control law lives elsewhere.** This module constructs a
 ``SimulationApp`` at import scope, so pytest cannot import it -- the same shape as
-``rebot_vr_teleop.py``. The controller is therefore in ``parol6_gamepad.py`` and
-its math in ``parol6_teleop_math.py``, both free of Isaac imports at module scope,
+``rebot_vr_teleop.py``. The controller is therefore in ``parol6/gamepad.py`` and
+its math in ``parol6/teleop_math.py``, both free of Isaac imports at module scope,
 which is what lets ``tests/test_parol6_gamepad.py`` drive ``step()`` end to end on
 a plain interpreter. Keep it that way: anything moved into this file stops being
 testable.
@@ -44,7 +44,7 @@ import traceback
 from dataclasses import replace
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
 def _parse_args() -> argparse.Namespace:
@@ -639,20 +639,20 @@ simulation_app = SimulationApp(
 
 import numpy as np  # noqa: E402
 
-from parol6_gamepad import (  # noqa: E402
+from parol6.gamepad import (  # noqa: E402
     RAIL_AXIS_LOCAL,
     Parol6GamepadController,
     ScriptedGamepadStub,
 )
-from parol6_probe import (  # noqa: E402
+from parol6.probe import (  # noqa: E402
     SINGULARITY_FLOOR,
     best_conditioned_grasp,
     flange_frame,
     level_rotation,
     topdown_rotation,
 )
-from parol6_gripper import JAW_JOINT_NAMES  # noqa: E402
-from parol6_robot import (  # noqa: E402
+from parol6.gripper import JAW_JOINT_NAMES  # noqa: E402
+from parol6.robot import (  # noqa: E402
     ARM_JOINT_NAMES,
     RAIL_JOINT_NAME,
     TOOL_LINK_NAME,
@@ -660,7 +660,7 @@ from parol6_robot import (  # noqa: E402
     build_parol6_urdf,
     build_parol6_usd,
 )
-from parol6_autonomy import (  # noqa: E402
+from parol6.autonomy import (  # noqa: E402
     DEFAULT_HOVER_HEIGHT_M,
     DEFAULT_WIPE_SPEED_M_S,
     AutonomyGamepad,
@@ -674,7 +674,7 @@ from parol6_autonomy import (  # noqa: E402
     tcp_z_for_wipe,
     wipe_waypoints,
 )
-from parol6_scene import (  # noqa: E402
+from parol6.scene import (  # noqa: E402
     WORK_ZONE_AZIMUTH_RAD,
     WORK_ZONE_KEEP_OUT_M,
     WORK_ZONE_RADIUS_M,
@@ -686,7 +686,7 @@ from parol6_scene import (  # noqa: E402
     verify_grasp_cube,
     verify_mount_frame,
 )
-from parol6_teleop_math import (  # noqa: E402
+from parol6.teleop_math import (  # noqa: E402
     LEVEL_FLOOR_M,
     TOPDOWN_FLOOR_M,
     rodrigues_exp,
@@ -696,8 +696,8 @@ from parol6_teleop_math import (  # noqa: E402
     tool_from_tcp,
     tool_yaw_heading,
 )
-from kitchen_scene import SINK_OPENING_X, SINK_OPENING_Y  # noqa: E402
-from kitchen_spill import (  # noqa: E402
+from parol6.kitchen_scene import SINK_OPENING_X, SINK_OPENING_Y  # noqa: E402
+from parol6.kitchen_spill import (  # noqa: E402
     DIRT_ROOT,
     DirtConfig,
     SpillConfig,
@@ -713,10 +713,10 @@ from kitchen_spill import (  # noqa: E402
     verify_spill_settled,
 )
 from omni.physx import get_physx_scene_query_interface  # noqa: E402
-from parol6_gripper import MEASURED_JAW_PAD_SPAN_M, MEASURED_TIP_GAP_M  # noqa: E402
-from parol6_sponge import SpongeConfig, build_sponge, verify_sponge  # noqa: E402
-from parol6_rail import DEFAULT_TRAVEL as RAIL_TRAVEL_M  # noqa: E402
-from parol6_record import DemoRecorder, action_vector, observation  # noqa: E402
+from parol6.gripper import MEASURED_JAW_PAD_SPAN_M, MEASURED_TIP_GAP_M  # noqa: E402
+from parol6.sponge import SpongeConfig, build_sponge, verify_sponge  # noqa: E402
+from parol6.rail import DEFAULT_TRAVEL as RAIL_TRAVEL_M  # noqa: E402
+from parol6.record import DemoRecorder, action_vector, observation  # noqa: E402
 
 # Isaac sets this to True whenever the physics device is CUDA, which is exactly when a
 # PBD puddle can run at all. Cleared in main() under --spill; see the comment there.
@@ -2655,9 +2655,9 @@ def main() -> int:
     import omni.usd
     from pxr import Gf, PhysxSchema, Sdf, UsdGeom, UsdLux, UsdPhysics
 
-    from arm_ik import PinocchioArmIK
-    from kitchen_scene import build_kitchen
-    from parol6_rail import build_parol6_rail
+    from parol6.arm_ik import PinocchioArmIK
+    from parol6.kitchen_scene import build_kitchen
+    from parol6.rail import build_parol6_rail
 
     mount = Parol6MountConfig()
     _validate_args(mount)

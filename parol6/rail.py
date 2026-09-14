@@ -79,7 +79,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from kitchen_scene import COUNTER_TOP_Z
+from parol6.kitchen_scene import COUNTER_TOP_Z
 
 # Counter footprint, measured with UsdGeom.BBoxCache on the composed scene file.
 # The front face is the handle line, not the cabinet body -- the handles are what

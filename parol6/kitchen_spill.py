@@ -56,7 +56,7 @@ import math
 import random
 from dataclasses import dataclass, field
 
-from kitchen_scene import (
+from parol6.kitchen_scene import (
     COUNTER_TOP_Z,
     SINK_BASIN_Z,
     SINK_OPENING_X,

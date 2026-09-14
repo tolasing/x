@@ -1,6 +1,6 @@
 """Can the PAROL6 hold 1 kg? Static joint torque against the derived effort table.
 
-No ``SimulationApp``: like ``parol6_probe.py`` this needs only numpy and pinocchio,
+No ``SimulationApp``: like ``parol6/probe.py`` this needs only numpy and pinocchio,
 which is the point -- **the answer to the payload question lives here, not in
 PhysX.** ``parol6_sim_check.py --scene --payload`` corroborates these numbers
 against the actual drives; it does not produce them.
@@ -92,11 +92,11 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from arm_ik import PinocchioArmIK  # noqa: E402
-from gamepad_ik import shift_jacobian_reference_point  # noqa: E402
-from parol6_probe import (  # noqa: E402
+from parol6.arm_ik import PinocchioArmIK  # noqa: E402
+from parol6.gamepad_ik import shift_jacobian_reference_point  # noqa: E402
+from parol6.probe import (  # noqa: E402
     GRASP_ROLLS,
     FlangeFrame,
     best_conditioned_grasp,
@@ -104,7 +104,7 @@ from parol6_probe import (  # noqa: E402
     level_rotation,
     topdown_rotation,
 )
-from parol6_robot import (  # noqa: E402
+from parol6.robot import (  # noqa: E402
     ARM_JOINT_NAMES,
     REDUCTION_RATIOS,
     TOOL_LINK_NAME,
