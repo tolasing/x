@@ -139,10 +139,8 @@ def test_gamepad_command_maps_translation_and_rotation_axes():
 
 
 def test_lm_ik_step_accepts_a_jacobian_with_more_joints_than_task_dimensions():
-    # The Tikhonov term is added to `jacobian @ jacobian.T`, which is 6x6 no
-    # matter how many joints there are. Sizing it from the joint count instead
-    # only ever worked because every caller passed a 6-column arm Jacobian, and
-    # a redundant arm (or a mis-sliced one) would have raised or solved wrongly.
+    # The Tikhonov term is sized from the task dimensions (always 6x6), not the
+    # joint count -- a redundant or mis-sliced Jacobian would break that assumption.
     jacobian = np.zeros((6, 7), dtype=np.float64)
     jacobian[:3, :3] = np.eye(3)
     jacobian[3:, 3:6] = np.eye(3)
@@ -177,10 +175,8 @@ def test_shift_jacobian_reference_point_adds_the_lever_arm_term():
 
 
 def test_shift_jacobian_reference_point_matches_the_measured_b601_offset():
-    # The real case: gripper_link's COM sits 0.114 m inboard of the link origin,
-    # so the raw PhysX Jacobian behaves as a point 0.146 m from the base instead
-    # of the true 0.260 m. Rotating about base Z at 0.06 rad, that is the
-    # difference between 0.00876 m and the measured 0.0156 m of tool motion.
+    # Real B601 case: gripper_link's COM sits 0.114 m inboard of the link origin,
+    # so the raw Jacobian undercounts the lever arm without this correction.
     jacobian = np.zeros((6, 1))
     jacobian[:3, 0] = [0.0, -0.146, 0.0]
     jacobian[3:, 0] = [0.0, 0.0, -1.0]
@@ -190,11 +186,8 @@ def test_shift_jacobian_reference_point_matches_the_measured_b601_offset():
 
 
 def test_lm_ik_does_not_credit_itself_with_motion_a_clamped_joint_never_made():
-    # Two joints driving the SAME axis, with the first frozen at its limits.
-    # The free joint must supply the whole 0.1 m. Crediting the raw solve would
-    # let the solver believe the frozen joint contributed half, stop early, and
-    # leave the free joint at 0.05 -- half the commanded motion, which is the
-    # shape of the B601's real complaint (joint2/joint3 both cap at 0).
+    # One of two joints on the same axis is frozen at its limit; crediting the
+    # raw solve would stop the free joint at half the commanded motion.
     jacobian = np.zeros((6, 2))
     jacobian[0, 0] = 1.0
     jacobian[0, 1] = 1.0

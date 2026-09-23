@@ -1,20 +1,5 @@
 """Shading normals for STL-derived meshes, shared by every arm on this project.
-
-**The STL importer authors no normals at all.** Measured on the Arctos import and
-again on the PAROL6 one: every mesh comes through with the full triangle count and
-``subdivisionScheme = none``, but ``normals`` empty. STL only ever stores a
-per-facet normal and no shared vertices; the converter welds the vertices and drops
-the facet normals on the floor. With nothing authored, Hydra falls back to smooth
-vertex-averaged normals, which smears shading across every hard edge of a machined
-part -- the arm renders soft and waxy, and it reads as a blurry mesh rather than as
-missing data.
-
-Lifted out of ``arctos_robot`` when the PAROL6 branch needed the identical fix on
-identically-produced meshes (both descriptions are SolidWorks URDF exporter output
-with STL geometry). Neither arm owns this, so neither module holds it, and this one
-is pure numpy plus a function-local ``pxr`` import. ``arctos_robot`` re-exports both
-names so existing imports keep working.
-"""
+The STL importer authors no normals at all, so Hydra falls back to smooth vertex-averaged shading that blurs every hard edge of a machined part."""
 
 from __future__ import annotations
 
@@ -23,33 +8,7 @@ from pathlib import Path
 
 def crease_normals(points, faces, crease_degrees: float = 40.0):
     """Per-face-vertex shading normals with a crease angle. Pure numpy.
-
-    ``points`` is (V, 3), ``faces`` is (F, 3) of vertex indices. Returns (F, 3, 3):
-    one normal per corner of each triangle.
-
-    Smooth where the surface is locally smooth -- a finely tessellated cylinder
-    should not show every facet -- and the face's own normal at any edge sharper
-    than ``crease_degrees``, which is what keeps a machined part's edges crisp.
-
-    **Weighted by the angle each face subtends at the vertex, not by area**, and
-    that is load-bearing rather than a refinement. Area weighting double-counts a
-    flat face that happens to be split into two triangles, which is every
-    quadrilateral in a CAD export: on a unit cube the top face contributes twice,
-    dragging the averaged normal to ``normalize((-1, -1, 2))``, only 35 degrees off
-    the face it belongs to -- inside a 40 degree crease angle, so the corner is
-    smoothed and the cube renders with rounded edges. Angle weighting gives each
-    of the three faces at that corner an equal 90 degrees and the edge stays hard.
-    A cube must come out 100% flat-shaded, and ``tests/test_arctos_robot.py``
-    asserts exactly that.
-
-    ``crease_degrees`` is measured from the corner's averaged normal to the face's
-    own, which is roughly **half** the dihedral angle between adjacent faces -- so
-    the default 40 creases at about 80 degrees between faces, and a 60 degree
-    dihedral still shades smooth.
-
-    Split out of ``author_face_normals`` with no USD in it so the geometry can be
-    checked on plain Python, the rule the rest of this repo's maths follows.
-    """
+    Weighted by the angle each face subtends at the vertex, not by area, which rounds edges that should stay hard."""
     import numpy as np
 
     vertices = np.asarray(points, dtype=np.float64)
@@ -99,32 +58,7 @@ def crease_normals(points, faces, crease_degrees: float = 40.0):
 
 def author_face_normals(usd_file_path: str, crease_degrees: float = 40.0) -> int:
     """Give the imported meshes shading normals. Returns how many meshes got them.
-
-    **The STL converter authors none at all.** Measured on the import: every mesh
-    comes through with the full triangle count and ``subdivisionScheme = none``, but
-    ``normals`` empty. STL only ever stores a per-facet normal and no shared
-    vertices; the converter welds the vertices and drops the facets' normals on the
-    floor. With nothing authored, Hydra falls back to smooth vertex-averaged
-    normals, which smears shading across every hard edge of a machined part -- the
-    arm renders soft and waxy, and it reads as a blurry mesh rather than as missing
-    data.
-
-    So compute them, with a crease angle rather than flat-shading everything: a
-    vertex normal is used where the surface is locally smooth (the finely
-    tessellated cylinders, which would otherwise show every facet), and the face's
-    own normal at an edge sharper than ``crease_degrees``. That is what a CAD
-    viewer does, and it is the most the source data supports -- STL carries no
-    smoothing groups to honour.
-
-    Authored ``faceVarying`` because that is the only interpolation that can hold
-    two different normals at one shared vertex, which is precisely what a hard edge
-    is.
-
-    Edits ``payloads/geometries.usd`` directly rather than the composed stage. The
-    file the importer returns is a 1.2 KB stub over payloads: traversing it finds
-    no meshes to fix, and writing through it would author overs into the stub
-    instead of the layer that actually holds the points.
-    """
+    Edits ``payloads/geometries.usd`` directly -- the importer's stub holds no meshes to write through."""
     import numpy as np
     from pxr import Usd, UsdGeom, Vt
 

@@ -1,59 +1,5 @@
 """The sponge the PAROL6 pushes a spill with. A rigid block, sized by the gripper.
-
-Structurally the twin of ``parol6_scene.GraspCubeConfig`` -- mount-polar placement,
-explicit mass, explicit physics material, and a settled-height read-back -- but it
-answers a different question. The cube is a payload proxy that exists to be *lifted*;
-this exists to be **held against the worktop and dragged**, and that changes which of
-the gripper's measured numbers binds.
-
-## Every dimension comes from a measurement in another file
-
-| dimension | value | what fixes it |
-|---|---|---|
-| width (the pinch axis) | 0.036 m | ``MEASURED_TIP_GAP_M`` 0.0474, less clearance a side |
-| height | 0.075 m | ``MEASURED_JAW_PAD_SPAN_M`` + ``TOPDOWN_FLOOR_M`` + margin |
-| length (the push face) | 0.090 m | the free axis; nothing constrains it but the work zone |
-
-**The height is the load-bearing choice and it took two constraints, not one.**
-
-``MEASURED_JAW_PAD_SPAN_M`` is 0.0509 m: the band from the jaw roots down to the
-fingertip plane, which is the only part of the jaw that can actually hold something.
-A sponge *shorter* than that sits entirely inside the band with its underside flush
-with the fingertips -- so the jaw tips reach the counter at the same instant the
-sponge does, and **the fingers, not the sponge, take the press load**. Wiping with the
-fingertips is not wiping.
-
-So the sponge has to stick out below the fingertip plane, and
-
-    protrusion = height - MEASURED_JAW_PAD_SPAN_M
-
-is how far. That is also exactly the **TCP height while wiping**: with the sponge's
-underside on the counter, the fingertip plane sits ``protrusion`` above it. Which
-brings in the second constraint, and it is the one that would have been missed:
-
-``parol6_teleop_math.TOPDOWN_FLOOR_M`` is **0.020 m and it bounds the TCP** -- the
-commanded fingertip plane, per ``parol6_gamepad.step()``. (It was a *flange* floor of
-0.080 when ``CLAUDE.md`` was written; that pair was re-measured with the SSG-48 fitted
-and the old numbers are recorded there as actively dangerous.) A sponge whose
-protrusion is under 0.020 m therefore cannot be pressed to the counter at all at the
-shipped default: the operator drives down, the floor clamps, and the sponge stops in
-mid-air with nothing reporting why.
-
-Hence ``height >= MEASURED_JAW_PAD_SPAN_M + TOPDOWN_FLOOR_M + FLOOR_MARGIN_M``, which
-is asserted rather than commented, and 0.075 m clears it by 4.1 mm.
-
-## What is deliberately not asserted
-
-Aspect ratio. At 0.075 tall on a 0.090 x 0.036 footprint the narrow axis is 2.1,
-worse than the 1.5 the B601's connector boot shipped at. ``CLAUDE.md`` records that an
-80 mm boot on a 30 x 20 footprint **tipped over before the arm arrived**, dragging the
-cable's end with it -- but it tipped because *the cable towed it*, and nothing tows
-this. Reported, and left to the settled-position read-back to catch, which is the
-measurement rather than the prediction.
-
-``pxr`` imports are function-local so this can be imported before a ``SimulationApp``
-exists, the rule every scene module here follows.
-"""
+Height is derived from the jaws' usable grip depth, not their pad span -- using the pad span once cost five stalled grasps."""
 
 from __future__ import annotations
 
@@ -78,41 +24,18 @@ from parol6.teleop_math import TOPDOWN_FLOOR_M
 SPONGE_PATH = "/World/Sponge"
 SPONGE_PHYSICS_MATERIAL_PATH = "/World/PhysicsMaterials/Sponge"
 
-# Clearance left on each side inside the open jaws, matching
-# parol6_scene.GRASP_CUBE_JAW_MARGIN_M: sized right up to the measured gap, the arm
-# would have to place the jaws to a fraction of a millimetre before they closed
-# around the sponge rather than onto it.
+# Clearance per side inside the open jaws, matching parol6_scene.GRASP_CUBE_JAW_MARGIN_M.
 JAW_MARGIN_M = 0.003
 MAX_SPONGE_WIDTH_M = MEASURED_TIP_GAP_M - 2.0 * JAW_MARGIN_M
 
-# How far the wiping TCP height must clear the top-down floor. Small, but not zero:
-# at exactly the floor the clamp engages on every tick and the operator feels the
-# descent stick without the sponge ever touching down.
+# Margin above the top-down floor: at exactly the floor, the clamp engages every tick and the descent sticks.
 FLOOR_MARGIN_M = 0.004
-# **Derived from the usable GRIP DEPTH, not from the jaws' pad span, and the
-# difference is the bug that cost five autonomous grasps.**
-#
-# It used to be ``MEASURED_JAW_PAD_SPAN_M + floor + margin`` = 74.90 mm. But
-# ``protrusion`` was ``height - pad_span``, so the insertion demanded was *always*
-# the pad span, 50.90 mm, whatever the height -- while the gripper body's central
-# boss allows only 38.18 mm for a block crossing the centreline. The tallest sponge
-# that could actually be inserted was 62.18 mm, and this floor rejected everything
-# under 74.90 mm. **The accepted band and the graspable band were disjoint: every
-# sponge the validation permitted was one the gripper could not take.**
-#
-# Sized off SAFE_GRIP_DEPTH_M so both ends now come from the same measurement.
+# Derived from usable grip depth, not pad span -- using the pad span once made every valid sponge ungraspable.
 MIN_SPONGE_HEIGHT_M = SAFE_GRIP_DEPTH_M + TOPDOWN_FLOOR_M + FLOOR_MARGIN_M
-# The ceiling that was missing entirely. Insertion is `height - protrusion`, which is
-# now SAFE_GRIP_DEPTH_M by construction, so what bounds height from above is how much
-# the sponge may protrude before it is a lever rather than a pad.
+# The missing ceiling: insertion is now fixed at SAFE_GRIP_DEPTH_M, so height above that is just protrusion.
 MAX_SPONGE_HEIGHT_M = MEASURED_USABLE_GRIP_DEPTH_M + TOPDOWN_FLOOR_M + 0.040
 
-# Where the sponge waits. Mount-polar, like everything else placed in this cell.
-#
-# Chosen against three things at once and none of them is arbitrary: inside the
-# working half-annulus, clear of the sink opening (whose front lip is at x = 0.2289,
-# and this lands 43 mm in front of it), and well away from the puddle's own default
-# so the arm is not asked to stand in the spill to pick its sponge up.
+# Mount-polar placement chosen to be inside the work zone, clear of the sink, and away from the puddle's default spot.
 DEFAULT_SPONGE_RADIUS_M = 0.18
 DEFAULT_SPONGE_AZIMUTH_DEG = 55.0
 
@@ -123,32 +46,15 @@ class SpongeConfig:
 
     # The push face, across the stroke. Free -- no gripper measurement bounds it.
     length: float = 0.090
-    # The pinch axis. Bounded by MEASURED_TIP_GAP_M, and set to the one width this
-    # project has a recorded success at -- parol6_scene's grasp cube is 0.030 for the
-    # same reason, with 0.040 recorded as "did not go in".
-    #
-    # **What the extra clearance buys is YAW tolerance, and that is the point.** The
-    # slot is 47.363 mm and this block is 90 mm long, so a yaw error rotates its
-    # corners into the fingers: at 0.036 there is 5.68 mm a side and it jams at 7.45
-    # degrees, at 0.030 there is 8.68 mm and 11.52 degrees. Measured, the arm stopped
-    # its descent with the fingertip plane 1.8 mm ABOVE a 75 mm sponge -- the
-    # signature of a top corner caught on a fingertip rather than of the block being
-    # too wide to enter at all.
+    # Bounded by MEASURED_TIP_GAP_M; the extra clearance over the grasp cube's 0.030 buys yaw tolerance.
     width: float = 0.030
     # See the module docstring. Two measured constraints meet here.
     height: float = 0.075
-    # Explicit, never a density -- CLAUDE.md's standing rule against
-    # CableConfig.segment_mass. Deliberately heavier than a real ~20 g sponge for the
-    # reason recorded there: a body two orders of magnitude lighter than the arm
-    # holding it is a mass ratio PhysX solves badly, and the jaws jitter on contact.
+    # Explicit, never a density. Deliberately heavier than a real ~20 g sponge, since too light a mass ratio makes PhysX jitter.
     mass: float = 0.060
     radius: float = DEFAULT_SPONGE_RADIUS_M
     azimuth_deg: float = DEFAULT_SPONGE_AZIMUTH_DEG
-    # Grippier than the grasp cube's 0.9/0.8, because unlike the cube this is dragged
-    # sideways under load rather than merely lifted. Authored rather than left unset:
-    # PhysX combines the two bodies' materials, so an unauthored one falls back to the
-    # engine default on the sponge's side of every contact -- CLAUDE.md records the
-    # same gap making the B601's fingers slide off everything.
+    # Grippier than the grasp cube's 0.9/0.8, since this is dragged sideways under load rather than merely lifted.
     static_friction: float = 1.0
     dynamic_friction: float = 0.9
     restitution: float = 0.0
@@ -203,18 +109,7 @@ class SpongeConfig:
     @property
     def protrusion(self) -> float:
         """How far the sponge's underside hangs below the jaws' fingertip plane.
-
-        The single derived number this whole design turns on. It is simultaneously
-        the TCP height for grasping (the sponge enters ``SAFE_GRIP_DEPTH_M`` with it
-        standing on the counter) and the TCP height for wiping (underside on the
-        counter). One number, both jobs.
-
-        **It is derived from the grip DEPTH, not the jaws' pad span.** The pad span
-        is how much finger there is; the grip depth is how far an object can go in
-        before it meets the body's drive boss -- 38.18 mm against the span's 50.90.
-        Using the span here demanded an insertion 12.72 mm deeper than exists, so the
-        commanded grasp pose was unreachable and five attempts stalled on it.
-        """
+        Derived from grip depth, not pad span -- the pad span demanded a deeper insertion than the gripper allows."""
         return float(self.height) - SAFE_GRIP_DEPTH_M
 
     @property
@@ -296,24 +191,7 @@ def build_sponge(
     kinematic: bool = False,
 ) -> SpongeInfo:
     """Author the sponge resting on the work surface.
-
-    Must run before ``World()``/``world.reset()``, like everything else physical on
-    this stage: a physics tensor view created after PhysX initializes them is
-    invalidated.
-
-    ``kinematic=True`` is what ``kitchen_spill_check.py`` uses to script the sponge
-    along a stroke with **no arm in the scene at all** -- the stage that answers
-    "can a sponge do this?" before anything is asked of the robot. A kinematic body
-    still collides and still pushes; it just is not pushed back.
-
-    **No contact offset is authored**, deliberately, for the reason
-    ``parol6_scene.build_grasp_cube`` records: CLAUDE.md's measured table has every
-    sub-minimum offset silently discarding the collider, while authoring none at all
-    lands correctly.
-
-    The long axis is laid along **world X**, across the shipped stroke's -Y push, so
-    the 0.090 m face sweeps broadside rather than edge-on.
-    """
+    Must run before ``World()``/``world.reset()``. ``kinematic=True`` scripts it along a stroke with no arm in the scene."""
     from pxr import Gf, Sdf, UsdGeom, UsdPhysics, UsdShade
 
     config = config or SpongeConfig()
@@ -390,13 +268,7 @@ def verify_sponge(
     tolerance_m: float = 0.005,
 ) -> str:
     """Assert the authored sponge reached PhysX, and is resting where it was put.
-
-    Pure, so the caller supplies the read-backs off the live ``RigidPrim`` and this
-    decides what they mean -- the same split as ``parol6_scene.verify_grasp_cube``,
-    and here it carries a third job those do not: a sponge that **tipped** shows up as
-    a large drop in Z with the centre roughly where it was, because a 0.075 m block
-    lying on its 0.036 m side has its centre at 0.018 m instead of 0.0375 m.
-    """
+    A tipped sponge shows as a large Z drop with the centre roughly in place, since its resting height changes on its side."""
     config = info.config
     if abs(float(measured_mass) - config.mass) > 1e-4:
         raise RuntimeError(

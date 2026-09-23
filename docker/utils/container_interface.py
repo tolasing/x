@@ -26,29 +26,7 @@ class ContainerInterface:
         statefile: StateFile | None = None,
         suffix: str | None = None,
     ):
-        """Initialize the container interface with the given parameters.
-
-        Args:
-            context_dir:
-                The context directory for Docker operations.
-            profile:
-                The profile name for the container. Defaults to "base".
-            yamls:
-                A list of yaml files to extend ``docker-compose.yaml`` settings. These are extended in the order
-                they are provided. Defaults to None, in which case no additional yaml files are added.
-            envs:
-                A list of environment variable files to extend the ``.env.base`` file. These are extended in the order
-                they are provided. Defaults to None, in which case no additional environment variable files are added.
-            statefile:
-                An instance of the :class:`Statefile` class to manage state variables. Defaults to None, in
-                which case a new configuration object is created by reading the configuration file at the path
-                ``context_dir/.container.cfg``.
-            suffix:
-                Optional docker image and container name suffix.  Defaults to None, in which case, the docker name
-                suffix is set to the empty string. A hyphen is inserted in between the profile and the suffix if
-                the suffix is a nonempty string.  For example, if "base" is passed to profile, and "custom" is
-                passed to suffix, then the produced docker image and container will be named ``x-base-custom``.
-        """
+        """Initialize the container interface with the given parameters."""
         # set the context directory
         self.context_dir = context_dir
 
@@ -61,12 +39,8 @@ class ContainerInterface:
 
         # set the profile and container name
         self.profile = profile
-        # Upstream Isaac Lab's version of this file silently rewrote the profile
-        # "isaaclab" to "base", on the grounds that it was a commonly mistyped
-        # arg rather than a real profile. That alias is removed here: this repo
-        # has an actual isaaclab profile (docker/Dockerfile.isaaclab), and with
-        # the alias in place `container.py build isaaclab` would quietly build
-        # the base image instead and report success.
+        # Upstream silently aliased profile "isaaclab" to "base" (a mistyped-arg guard);
+        # removed here since this repo has a real isaaclab profile (Dockerfile.isaaclab).
 
         # set the docker image and container name suffix
         if suffix is None or suffix == "":
@@ -112,16 +86,10 @@ class ContainerInterface:
         print(f"{'Env Files:':25} {' '.join(self.add_env_files)}")
         print("=" * 60)
 
-    """
-    Operations.
-    """
+    """Operations."""
 
     def is_container_running(self) -> bool:
-        """Check if the container is running.
-
-        Returns:
-            True if the container is running, otherwise False.
-        """
+        """Check if the container is running."""
         status = subprocess.run(
             ["docker", "container", "inspect", "-f", "{{.State.Status}}", self.container_name],
             capture_output=True,
@@ -131,11 +99,7 @@ class ContainerInterface:
         return status == "running"
 
     def does_image_exist(self) -> bool:
-        """Check if the Docker image exists.
-
-        Returns:
-            True if the image exists, otherwise False.
-        """
+        """Check if the Docker image exists."""
         result = subprocess.run(["docker", "image", "inspect", self.image_name], capture_output=True, text=True)
         return result.returncode == 0
 
@@ -200,11 +164,7 @@ class ContainerInterface:
         subprocess.run(cmd, check=False, cwd=self.context_dir, env=self.environ)
 
     def enter(self):
-        """Enter the running container by executing a bash shell.
-
-        Raises:
-            RuntimeError: If the container is not running.
-        """
+        """Enter the running container by executing a bash shell."""
         if self.is_container_running():
             print(f"[INFO] Entering the existing '{self.container_name}' container in a bash session...\n")
             cmd = (
@@ -232,15 +192,7 @@ class ContainerInterface:
             )
 
     def copy(self, output_dir: Path | None = None):
-        """Copy artifacts from the running container to the host machine.
-
-        Args:
-            output_dir: The directory to copy the artifacts to. Defaults to None, in which case
-                the context directory is used.
-
-        Raises:
-            RuntimeError: If the container is not running.
-        """
+        """Copy artifacts from the running container to the host machine."""
         if self.is_container_running():
             print(f"[INFO] Copying artifacts from the '{self.container_name}' container...\n")
             if output_dir is None:
@@ -251,11 +203,8 @@ class ContainerInterface:
             if not output_dir.is_dir():
                 output_dir.mkdir()
 
-            # define dictionary of mapping from docker container path to host machine path
-            # NOTE: this "logs / docs / data_storage" layout is an Isaac Lab framework
-            # convention this repo doesn't use. Left in place since the mechanism
-            # (docker cp per path) is still generically useful; the artifact paths
-            # below just won't exist in an x container yet.
+            # NOTE: the logs/docs/data_storage layout is an Isaac Lab convention this repo
+            # doesn't use; kept since the docker-cp mechanism itself is still generically useful.
             docker_x_path = Path(self.dot_vars["DOCKER_X_PATH"])
             artifacts = {
                 docker_x_path.joinpath("logs"): output_dir.joinpath("logs"),
@@ -279,14 +228,7 @@ class ContainerInterface:
 
     def config(self, output_yaml: Path | None = None):
         """Process the Docker compose configuration based on the passed yamls and environment files.
-
-        If the :attr:`output_yaml` is not None, the configuration is written to the file. Otherwise, it is printed to
-        the terminal.
-
-        Args:
-            output_yaml: The path to the yaml file where the configuration is written to. Defaults
-                to None, in which case the configuration is printed to the terminal.
-        """
+        Writes to ``output_yaml`` if given, otherwise prints to the terminal."""
         print("[INFO] Configuring the passed options into a yaml...\n")
 
         # resolve the output argument
@@ -299,20 +241,10 @@ class ContainerInterface:
         cmd = ["docker", "compose"] + self.add_yamls + self.add_profiles + self.add_env_files + ["config"] + output
         subprocess.run(cmd, check=False, cwd=self.context_dir, env=self.environ)
 
-    """
-    Helper functions.
-    """
+    """Helper functions."""
 
     def _resolve_image_extension(self, yamls: list[str] | None = None, envs: list[str] | None = None):
-        """Resolve the image extension by setting up YAML files, profiles, and environment files for the
-        Docker compose command.
-
-        Args:
-            yamls: A list of yaml files to extend ``docker-compose.yaml`` settings. These are extended in the order
-                they are provided.
-            envs: A list of environment variable files to extend the ``.env.base`` file. These are extended in the order
-                they are provided.
-        """
+        """Resolve the image extension by setting up YAML files, profiles, and environment files for the Docker compose command."""
         self.add_yamls = ["--file", "docker-compose.yaml"]
         self.add_profiles = ["--profile", f"{self.profile}"]
         self.add_env_files = ["--env-file", ".env.base"]
@@ -333,11 +265,7 @@ class ContainerInterface:
 
     def _parse_dot_vars(self):
         """Parse the environment variables from the .env files.
-
-        Based on the passed ".env" files, this function reads the environment variables and stores them in a dictionary.
-        The environment variables are read in order and overwritten if there are name conflicts, mimicking the behavior
-        of Docker compose.
-        """
+        Later files overwrite earlier ones on key conflicts, mimicking Docker compose."""
         self.dot_vars: dict[str, Any] = {}
 
         # check if the number of arguments is even for the env files

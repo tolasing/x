@@ -1,31 +1,5 @@
 """Fetch-on-first-use of the pinned PAROL6 robot description.
-
-The PAROL6 is an open-source 3D-printed 6-axis desktop arm from Source Robotics
-(400 mm reach, 1 kg payload near the base and 0.5 kg across the workspace, 5.5 kg,
-0.1 mm repeatability), evaluated here after the Arctos. Two things make it worth a
-second evaluation on this project: upstream publishes **joint position limits and
-gear ratios**, which the Arctos does not, and its URDF carries a real
-``velocity="3"`` rad/s rather than the 1.0 this project had to invent for the
-Arctos.
-
-Same pattern as ``arctos_asset.ensure_arctos_asset()`` and
-``bench_scene.ensure_table_asset()``: a blobless, no-checkout clone followed by a
-path-scoped checkout of the pinned revision, landing in a **gitignored**
-directory. ``git-lfs`` is not installed in this container and nothing upstream is
-LFS-tracked, so ~9 MB of STL is fetched rather than committed.
-
-**The source is the MoveIt repository, not the hardware one.** Source Robotics
-publishes the same arm twice: ``PAROL6-Desktop-robot-arm`` is GPLv3 and holds the
-BOM, STLs and build instructions, while ``PAROL6-ROS2-MOVEIT`` is **MIT** and holds
-the ROS 2 package layout with the URDF and its meshes. This project takes the MIT
-one. Only ``ros_parol/src/install/parol6/share/parol6/`` is checked out; the rest
-of the repo is MoveIt configuration, launch files and a ros2_control hardware
-interface, none of which this project uses.
-
-Unlike the Arctos there is no xacro here and no repair needed to make the file
-parse: ``parol6.urdf`` is a single valid XML document with each link and joint
-defined exactly once. What it does need is in ``parol6/robot.py``.
-"""
+The source is the MIT-licensed ``PAROL6-ROS2-MOVEIT`` repo, not the GPLv3 hardware repo that holds the BOM and STLs."""
 
 from __future__ import annotations
 
@@ -48,21 +22,15 @@ SOURCE_MESH_DIR = ASSET_CHECKOUT / DESCRIPTION_RELATIVE_DIR / "meshes"
 
 MESH_URI_PREFIX = "package://parol6/meshes/"
 
-# The end-of-arm tools live in the **source** package, not the committed colcon
-# install tree the arm resolves from, so they need their own checkout path and
-# their own mesh root. See TOOL_MESH_ROOT_TRAP below.
+# The end-of-arm tools live in the source package, not the install tree the arm
+# resolves from, so they need their own checkout path. See TOOL_MESH_ROOT_TRAP.
 TOOL_RELATIVE_DIR = Path("ros_parol/src/parol6")
 SOURCE_TOOL_XACRO_DIR = ASSET_CHECKOUT / TOOL_RELATIVE_DIR / "urdf" / "tools"
 SOURCE_TOOL_MESH_DIR = ASSET_CHECKOUT / TOOL_RELATIVE_DIR / "meshes"
 SSG48_XACRO = SOURCE_TOOL_XACRO_DIR / "ssg48_gripper.xacro"
 
-# **Both mesh roots are addressed by the identical `package://parol6/meshes/`
-# prefix, and only one of them holds each file.** The install tree carries the
-# seven arm meshes and no tool meshes; the source tree carries the tool meshes.
-# So a single rewrite of that prefix cannot serve both, and pointing the gripper
-# at the arm's root fails by *silently missing meshes* rather than by an error --
-# `parol6_gripper` therefore resolves its own absolute paths before grafting, and
-# `parol6_robot._rewrite_mesh_uris` never sees them.
+# Both mesh roots share the identical `package://parol6/meshes/` prefix but hold
+# different files, so `parol6_gripper` resolves its own absolute paths before grafting.
 TOOL_MESH_ROOT_TRAP = True
 
 # base_link plus L1..L6. Asserted after the fetch because a partial checkout is
@@ -81,9 +49,7 @@ EXPECTED_SSG48_MESH_NAMES = (
 
 def ensure_parol6_asset() -> Path:
     """Fetch the pinned upstream description package when it is not cached.
-
-    Returns the path to ``parol6.urdf``.
-    """
+    Returns the path to ``parol6.urdf``."""
     if SOURCE_URDF.is_file() and SOURCE_MESH_DIR.is_dir() and SSG48_XACRO.is_file():
         return SOURCE_URDF
 

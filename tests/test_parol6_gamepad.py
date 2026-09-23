@@ -1,13 +1,5 @@
 """The PAROL6 gamepad control law, driven end to end without Isaac Sim.
-
-``Parol6GamepadController`` keeps every Isaac import function-local and holds no
-``SimulationApp``, so ``step()`` can be run against a stub articulation on a plain
-interpreter with a *real* ``PinocchioArmIK`` behind it. That is what makes the
-properties CLAUDE.md calls non-optional -- the anti-windup leash, the anti-sag
-latch, the re-base onto an unreachable target -- testable at all; on the B601 they
-live inside an unimportable entrypoint and are only ever exercised by a full
-headless Isaac Sim run.
-"""
+Runs against a stub articulation with a real ``PinocchioArmIK`` and no ``SimulationApp`` -- testable at all."""
 
 from __future__ import annotations
 
@@ -45,11 +37,8 @@ requires_upstream = pytest.mark.skipif(
 
 pytestmark = requires_upstream
 
-# Six arm joints plus the SSG-48's two jaws. Deliberately in the order **PhysX**
-# reports on the real import -- right jaw before left, which is the reverse of the
-# URDF -- so a controller that resolved jaws by index rather than by name would fail
-# here instead of only on hardware.
-# Rail first, matching Parol6UrdfConfig.dof_names and the real import.
+# Order matches PhysX's real import (jaws reversed vs URDF, rail first), so
+# resolving by index instead of name would fail only on hardware.
 DOF_NAMES = [RAIL_JOINT_NAME, *ARM_JOINT_NAMES, JAW_JOINT_NAMES[1], JAW_JOINT_NAMES[0]]
 CHAIN_JOINT_NAMES = [RAIL_JOINT_NAME, *ARM_JOINT_NAMES]
 MOUNT = (-0.10, 0.0, 0.99405)
@@ -61,12 +50,7 @@ DT = 1.0 / 60.0
 
 class FakeArticulation:
     """Minimal stand-in for ``isaacsim.core.experimental.prims.Articulation``.
-
-    ``perfect`` echoes each commanded joint straight back as the measured state --
-    an arm with infinitely fast drives. ``frozen`` never moves, which is what a
-    stalled arm looks like to the controller and is the only way to reproduce the
-    windup case deterministically.
-    """
+    ``perfect`` echoes commands back instantly; ``frozen`` never moves, reproducing a stalled arm."""
 
     def __init__(self, lower, upper, *, mode: str = "perfect", dof_names=None) -> None:
         self.dof_names = list(DOF_NAMES if dof_names is None else dof_names)
@@ -89,11 +73,8 @@ class FakeArticulation:
         if self.mode == "perfect":
             self._positions[list(indices)] = commanded
 
-    # -- helpers the tests read ------------------------------------------
-    # Three writers now, told apart by width: the arm chain, the jaw pair, and the
-    # single rail slot the operator owns. Classifying "chain" as "not the jaws"
-    # stopped working the moment the rail became its own write, and it failed by
-    # counting rail writes as chain writes rather than by raising.
+    # helpers the tests read
+    # Told apart by width: chain, jaw pair, and the rail's own single-slot write.
     @property
     def chain_writes(self):
         return [w for w in self.writes if len(w[0]) not in (1, len(JAW_JOINT_NAMES))]
@@ -120,10 +101,7 @@ def gripper(urdf_path):
 
 def make_solver(urdf_path, *, rail="driven"):
     """``rail`` mirrors --rail-mode, plus "none" for a build with no rail at all.
-
-    "driven" is the shipped default: the operator owns the carriage and the solver
-    controls the six arm joints about it.
-    """
+    "driven" is the shipped default: operator owns the carriage, solver controls the six arm joints."""
     from parol6.arm_ik import PinocchioArmIK
 
     names = CHAIN_JOINT_NAMES if rail == "solved" else list(ARM_JOINT_NAMES)
@@ -166,9 +144,7 @@ def hold(vector, ticks):
 STILL = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
 
 
-# --------------------------------------------------------------------------
 # Construction
-# --------------------------------------------------------------------------
 
 
 def test_dofs_resolve_by_name_not_index(urdf_path, gripper):
@@ -177,10 +153,8 @@ def test_dofs_resolve_by_name_not_index(urdf_path, gripper):
     assert controller.chain_dof_indices == [
         robot.dof_names.index(n) for n in ARM_JOINT_NAMES
     ]
-    # And these are the RENAMED names. Upstream calls the joints L1..L6, the same
-    # names it gives the links, which is why parol6_robot renames them -- a
-    # resolve-by-name convention needs the names to identify one thing each. The
-    # rail is the one exception, and it is this repo's own insertion.
+    # These are the RENAMED names: upstream calls joints and links alike L1..L6,
+    # so a resolve-by-name convention needs the rename to tell them apart.
     assert all(name.startswith("joint") for name in controller.chain_dof_names)
     # The rail lands at DOF 0, ahead of every arm joint, which is exactly why no
     # call site may hardcode an index: every one of them moved when it arrived.
@@ -210,18 +184,7 @@ def test_a_missing_arm_dof_is_named_in_the_error(urdf_path, gripper):
 
 def test_the_operator_owns_the_rail_by_default(urdf_path, gripper):
     """The shipped mode: the rail is a DOF, and the SOLVER does not control it.
-
-    Putting it in the chain makes the arm redundant, which sounds strictly better
-    and measured worse to drive. The minimum-norm IK step minimises ``||dq||`` over
-    a vector mixing metres and radians; a prismatic column is magnitude 1 against
-    this short arm's 0.1..0.35, so the carriage is the cheapest way to satisfy
-    anything with a world-Y component. Live, a swing delivered 96% of itself by
-    sliding the base and a pure wrist roll travelled the carriage 81 mm.
-
-    The action vector is the articulation's own either way -- rail plus six joints
-    plus jaws -- so this changes who decides the rail's value, not what a policy
-    trained on these demonstrations predicts.
-    """
+    Putting it in the chain measured worse: min-norm IK favors the rail, magnitude 1 against the arm's 0.1-0.35."""
     _, controller = make_controller(urdf_path, gripper)
     assert controller.chain_dof_names == list(ARM_JOINT_NAMES)
     assert not controller.rail_in_chain
@@ -233,11 +196,7 @@ def test_the_operator_owns_the_rail_by_default(urdf_path, gripper):
 
 def test_the_solved_mode_puts_the_rail_in_the_chain(urdf_path, gripper):
     """``--rail-mode solved``, kept for A/B. Seven joints, rail first.
-
-    The chain is taken from the SOLVER, never restated, so a controller cannot end
-    up writing the solver's answer into a different set of DOFs -- the two lists
-    would be the right length only by luck.
-    """
+    The chain is taken from the solver, never restated, so it cannot drift from what's actually solved."""
     _, controller = make_controller(urdf_path, gripper, rail="solved")
     assert controller.chain_dof_names == CHAIN_JOINT_NAMES
     assert controller.rail_in_chain and controller.rail_chain_index == 0
@@ -252,18 +211,12 @@ def test_a_rail_less_build_still_drives(urdf_path, gripper):
     assert controller.last_rail_position == 0.0
 
 
-# --------------------------------------------------------------------------
 # The anti-sag latch
-# --------------------------------------------------------------------------
 
 
 def test_centred_sticks_write_the_hold_once_and_never_again(urdf_path, gripper):
     """Re-deriving the hold every idle tick leaves the drive with zero error.
-
-    Measured on the B601 before this branch existed: 0.198 m of Z droop with the
-    sticks centred, because nothing was resisting gravity. Holding ONE fixed joint
-    target is what makes the drive push back.
-    """
+    Measured on the B601: 0.198 m of Z droop with sticks centred, because nothing resisted gravity."""
     robot, controller = make_controller(urdf_path, gripper, schedule=hold(STILL, 500))
     for _ in range(200):
         controller.step(DT)
@@ -285,9 +238,7 @@ def test_the_latch_re_arms_after_the_sticks_are_used(urdf_path, gripper):
     assert len(trailing) == 22
 
 
-# --------------------------------------------------------------------------
 # Rate integration
-# --------------------------------------------------------------------------
 
 
 def test_the_target_integrates_at_the_commanded_rate(urdf_path, gripper):
@@ -307,32 +258,12 @@ def test_the_target_integrates_at_the_commanded_rate(urdf_path, gripper):
     assert np.allclose(travelled[1:], 0.0, atol=1e-6)
 
 
-# --------------------------------------------------------------------------
 # Anti-windup -- CLAUDE.md: "not optional"
-# --------------------------------------------------------------------------
 
 
 def test_a_stalled_arm_cannot_wind_the_target_up(urdf_path, gripper):
     """A frozen articulation is exactly what a stalled arm looks like from here.
-
-    Without the leash the target integrates forever and every further stick push
-    adds to something already unreachable, with the operator unable to see how far
-    ahead it has drifted -- measured on the B601 at 0.589 m of position error and
-    min_sv 7.2e-4. Unleashed, 500 ticks at 0.15 m/s would be 1.25 m of runaway.
-
-    **The lead settles exactly ON the 0.12 m cap here, where the Arctos's settles
-    below it**, and the difference is worth stating because it looks like a weaker
-    leash and is not. Measured on this run: the solver succeeds on only 43 of 500
-    ticks, so the re-base is firing constantly -- but the articulation is frozen,
-    so re-basing onto the pose the solver delivered still leaves the target offset
-    from the measured tool, and the next tick's leash pulls it straight back to the
-    cap. The property under test is that the lead is BOUNDED and stops growing,
-    which is what the two assertions below check. The Arctos's strict `<` was
-    incidental to that arm, not a stronger guarantee.
-
-    The cap itself is tested directly in tests/test_parol6_teleop_math.py, and the
-    re-base by test_an_unreachable_target_rebases_onto_what_the_solver_delivered.
-    """
+    The lead settles exactly ON the 0.12 m cap (unlike the Arctos): bounded and non-growing is the property under test."""
     _, controller = make_controller(
         urdf_path,
         gripper,
@@ -382,9 +313,7 @@ def test_releasing_the_sticks_retires_the_lead(urdf_path, gripper):
     assert controller.last_lead == 0.0
 
 
-# --------------------------------------------------------------------------
 # The unreachable-target rebase
-# --------------------------------------------------------------------------
 
 
 def test_an_unreachable_target_rebases_onto_what_the_solver_delivered(urdf_path, gripper):
@@ -401,9 +330,8 @@ def test_an_unreachable_target_rebases_onto_what_the_solver_delivered(urdf_path,
         controller.step(DT)
         if controller.solver.last_success:
             continue
-        # Every tick the solve fails, the target must land on the pose the solver
-        # could actually deliver -- not stay parked against the leash cap, which
-        # is what left the B601 unsteerable.
+        # Every failed tick must land the target on the pose the solver actually
+        # delivered, not leave it parked against the leash cap.
         rebases += 1
         rotation, point = controller._measured_target(controller.arm_target)
         assert np.allclose(controller.target_translation, point, atol=1e-9)
@@ -411,29 +339,12 @@ def test_an_unreachable_target_rebases_onto_what_the_solver_delivered(urdf_path,
     assert rebases > 0, "the drive-past never stalled, so this proved nothing"
 
 
-# --------------------------------------------------------------------------
 # The bench floor
-# --------------------------------------------------------------------------
 
 
 def test_driving_down_cannot_push_the_tool_point_through_the_bench(urdf_path, gripper):
     """The bound is the ORIENTATION-AWARE floor, applied to the TOOL POINT.
-
-    Two things changed here together, and the second is the substantive one.
-
-    The floor now bounds the **TCP** -- the SSG-48's fingertip plane -- rather than
-    the flange. On a bare arm the two coincided; with the gripper fitted the
-    fingertips hang 0.1811 m below the flange, so bounding the flange left the
-    fingers 0.101 m through the counter. This test therefore watches
-    ``target_translation`` (the commanded point) rather than
-    ``tool_target_translation()`` (the flange), which is now legitimately free to
-    go wherever the wrist puts it.
-
-    And the floor RISES as the wrist levels (0.020 m top-down to 0.100 m level),
-    the reverse of the flange-era numbers. Driving straight down tilts the wrist
-    off vertical as the arm folds, so the tool point rides a floor that climbs
-    under it and stops on it.
-    """
+    Bounds the TCP, not the flange: bounding the flange left the fingers 0.101 m through the counter."""
     _, controller = make_controller(
         urdf_path,
         gripper,
@@ -453,10 +364,8 @@ def test_driving_down_cannot_push_the_tool_point_through_the_bench(urdf_path, gr
         lowest = min(lowest, world_point_z)
         engaged |= controller.last_floor_clamped
     assert engaged, "the floor never engaged, so this proved nothing"
-    # The wrist tilts off vertical as the arm folds, so the floor CLIMBS under the
-    # descending tool and stops it above the top-down constant. That gap is the
-    # orientation-aware branch doing something: a flat floor would have let it all
-    # the way down to TOOL_FLOOR_Z.
+    # The wrist tilts as the arm folds, so the floor CLIMBS under the descending
+    # tool; a flat floor would have let it all the way down to TOOL_FLOOR_Z.
     assert lowest > TOOL_FLOOR_Z + 1e-6, (
         "the descent reached the top-down constant, so the orientation-aware branch "
         "never bound anything"
@@ -482,27 +391,17 @@ def test_the_default_floor_rises_when_the_wrist_is_level(urdf_path, gripper):
     level = controller.floor_z_solver(level_rotation(0.0, gripper))
     assert topdown == pytest.approx(TOOL_FLOOR_Z - MOUNT[2])
     assert level == pytest.approx(LEVEL_FLOOR_Z - MOUNT[2])
-    # RISES as the wrist levels. These are TCP floors now, not the flange floors
-    # this assertion was written against, and the direction flipped with them:
-    # top-down reaches lower because the fingertips hang below the flange. See
-    # parol6_teleop_math.TOPDOWN_FLOOR_M for the clearance ladder behind it.
+    # RISES as the wrist levels: these are TCP floors now, and top-down reaches
+    # lower because the fingertips hang below the flange.
     assert topdown < level
 
 
-# --------------------------------------------------------------------------
 # The gripper channel, which is read and deliberately inert
-# --------------------------------------------------------------------------
 
 
 def test_the_gripper_button_drives_the_jaws_over_a_live_schedule(urdf_path, gripper):
     """Replaces an assertion that the button drove *nothing*, now a tool is fitted.
-
-    That earlier test was a tripwire: with no jaws to drive, a write of any width
-    other than the six arm joints would have meant the controller invented a DOF.
-    The tool exists now, so the property to hold is that a full open/close/open
-    schedule reaches the jaws -- and that every write is still addressed to either
-    the arm chain or the jaw pair and never to some third width.
-    """
+    The property now: an open/close/open schedule reaches the jaws, addressed to the arm chain or jaw pair."""
     schedule = [
         ("open", 20, np.array(STILL)),
         ("close", 20, np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0])),
@@ -527,12 +426,7 @@ def test_the_gripper_button_drives_the_jaws_over_a_live_schedule(urdf_path, grip
 
 def test_the_chain_jacobian_spans_the_whole_chain(urdf_path, gripper):
     """Six rows because the TASK is 6-DOF; seven columns because the arm is not.
-
-    ``min_sv`` has to be taken over every joint that moves the tool. Leaving the
-    rail out would compute conditioning for an arm that cannot slide and report it
-    for one that can -- and it would read *worse* than the truth, exactly where the
-    rail is doing the work.
-    """
+    Leaving the rail out of ``min_sv`` would report conditioning for an arm that cannot slide."""
     _, controller = make_controller(urdf_path, gripper)
     assert controller.solver.frame_jacobian(np.zeros(6)).shape == (6, 6)
     assert len(controller.chain_dof_indices) == len(set(controller.chain_dof_indices))
@@ -540,20 +434,12 @@ def test_the_chain_jacobian_spans_the_whole_chain(urdf_path, gripper):
     assert redundant.solver.frame_jacobian(np.zeros(7)).shape == (6, 7)
 
 
-# --------------------------------------------------------------------------
 # The tool point -- "the control should target the eef"
-# --------------------------------------------------------------------------
 
 
 def test_the_tool_points_now_differ_by_the_gripper_s_published_tcp_offset(urdf_path, gripper):
     """The seam is live: this replaces an assertion that the two points coincided.
-
-    That earlier test existed to fail loudly the day a gripper was grafted rather
-    than let a silently-wrong offset through, which is what the B601 paid for when
-    its jaws closed 42 mm past the connector. The gripper is now fitted, so the
-    invariant to hold is the *other* one: ``tcp`` leads ``frame`` by exactly
-    upstream's published offset, along the approach axis and nowhere else.
-    """
+    Now: ``tcp`` leads ``frame`` by exactly upstream's published offset, along the approach axis and nowhere else."""
     _, tcp_controller = make_controller(urdf_path, gripper, tool_point="tcp")
     _, frame_controller = make_controller(urdf_path, gripper, tool_point="frame")
 
@@ -564,18 +450,14 @@ def test_the_tool_points_now_differ_by_the_gripper_s_published_tcp_offset(urdf_p
     )
 
     offset = np.asarray(tcp_controller.tcp_offset, dtype=float)
-    # The effective offset is the seating distance PLUS upstream's published 0.105 m,
-    # because the arm and the tool come from different upstream revisions and the tool
-    # has to be seated clear of this arm's own L6 casting. Asserted against what
-    # flange_frame() measured out of the derived URDF rather than against either
-    # constant, so neither can drift from the description.
+    # The effective offset is the seating distance plus upstream's published 0.105 m;
+    # asserted against flange_frame()'s measurement so neither constant can drift.
     assert np.linalg.norm(offset) == pytest.approx(gripper.offset, abs=1e-9)
     assert gripper.offset > UPSTREAM_TCP_OFFSET_M, (
         "the tool is seated at the flange origin, where it interpenetrates the L6 casting"
     )
-    # Along the approach axis, with no sideways component: a sideways TCP would mean
-    # the fingers do not point where the flange does, and every grasp pose built by
-    # topdown_rotation/level_rotation assumes they do.
+    # Along the approach axis only: a sideways TCP would mean the fingers don't
+    # point where the flange does, which every grasp pose assumes.
     approach = np.asarray(gripper.approach, dtype=float)
     assert np.dot(offset / np.linalg.norm(offset), approach) == pytest.approx(1.0, abs=1e-9)
 
@@ -586,12 +468,7 @@ def test_the_tool_points_now_differ_by_the_gripper_s_published_tcp_offset(urdf_p
 
 def test_jaw_endpoints_are_read_off_the_articulation_not_assumed(urdf_path, gripper):
     """Both endpoints come from the live articulation and are checked against it.
-
-    Upstream authors both jaw joints as ``fixed``, so what this guards is a rewritten
-    joint type reaching the runtime. A stub reporting a travel the description does
-    not agree with has to raise, because the symptom otherwise reads as "the gripper
-    never opens" while every joint position looks healthy.
-    """
+    Guards a rewritten joint type reaching the runtime: upstream authors both jaw joints as ``fixed``."""
     _, controller = make_controller(urdf_path, gripper)
     assert list(controller.jaw_dof_names) == list(JAW_JOINT_NAMES)
     assert controller.jaw_open == pytest.approx(JAW_OPEN_M, abs=1e-9)
@@ -624,10 +501,7 @@ def test_the_gripper_toggle_drives_both_jaws_and_writes_only_on_change(urdf_path
 
 def test_reset_lets_the_jaws_be_re_commanded(urdf_path, gripper):
     """``Se3Gamepad.reset()`` zeros its own toggle, so the cached value must go too.
-
-    Without clearing it the next write is skipped as a no-op and the jaws stay
-    wherever they were while the pad believes they are open.
-    """
+    Without clearing it, the next write is skipped as a no-op and the jaws stay put."""
     robot, controller = make_controller(urdf_path, gripper)
     controller.last_gripper_toggle = True
     controller._apply_jaws()
@@ -639,9 +513,7 @@ def test_reset_lets_the_jaws_be_re_commanded(urdf_path, gripper):
     assert len(robot.jaw_writes) == before + 1
 
 
-# --------------------------------------------------------------------------
 # Lifecycle
-# --------------------------------------------------------------------------
 
 
 def test_reset_drops_a_stale_lead_instead_of_replaying_it(urdf_path, gripper):
@@ -674,9 +546,7 @@ def test_an_invalid_tool_point_is_rejected_at_construction(urdf_path, gripper):
         make_controller(urdf_path, gripper, tool_point="elbow")
 
 
-# --------------------------------------------------------------------------
 # The polar frame must not ratchet
-# --------------------------------------------------------------------------
 
 
 def _target_radius(controller) -> float:
@@ -687,20 +557,7 @@ def _target_radius(controller) -> float:
 @pytest.mark.parametrize("frame", ["polar", "base"])
 def test_swinging_back_and_forth_does_not_walk_the_radius(urdf_path, gripper, frame):
     """A net-zero commanded arc must leave the radius where it started.
-
-    The bug this guards, reported from live driving as "it runs good but the errors
-    build up and it misbehaves": integrating a polar command by adding
-    ``direction * dt`` steps along the TANGENT of the circle, which always lands
-    outside it -- in both directions, so swinging back does not cancel it. Measured
-    before the fix, with a net-zero arc:
-
-        swing cycle    1     2     3  ...   12
-        radius drift  +1.3  +2.6  +4.0  ... +15.4 mm
-
-    On a working annulus 0.21 m deep that walks the tool out of the reachable set
-    during ordinary driving. ``advance_polar_target`` integrates in polar
-    coordinates instead, where the radius only moves when the radial channel says so.
-    """
+    A tangent step lands outside the circle either way, so swinging back doesn't cancel it -- +15.4 mm over 12 cycles."""
     pos = 0.15
     cycle = [
         ("right", 40, np.array([0.0, pos, 0.0, 0.0, 0.0, 0.0, 1.0])),
@@ -733,9 +590,8 @@ def test_the_polar_radial_channel_still_moves_the_radius(urdf_path, gripper):
 
 
 def test_the_polar_tangential_channel_is_a_constant_LINEAR_speed(urdf_path, gripper):
-    """Arc length per tick, not angle per tick -- so the stick feels the same
-    whatever radius the tool is at. Asserted because dividing by the wrong radius
-    is an easy slip that only shows up far from the base."""
+    """Arc length per tick, not angle per tick, so the stick feels the same at any radius.
+    Guards against dividing by the wrong radius, an easy slip only visible far from the base."""
     pos = 0.15
     _, controller = make_controller(
         urdf_path,

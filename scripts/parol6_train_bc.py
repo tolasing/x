@@ -1,42 +1,5 @@
 """Behaviour cloning on recorded PAROL6 cleaning demonstrations, via robomimic.
-
-**Why behaviour cloning, and not a VLA or RL, as the thing that ships first.**
-All three were considered against what this machine and this task actually are, and
-the constraint that decides it is already recorded in ``CLAUDE.md``:
-
-    Dev GPU: **RTX 5050 Laptop, 8 GB** ... 8 GB trains low-dim behaviour cloning
-    fine and image BC at 128 squared with small batches, and **rules out finetuning
-    a 3B-parameter VLA locally -- LoRA and 4-bit included**.
-
-So:
-
-* **A VLA is ruled out locally.** Not a preference -- a measured limit on the card
-  in this machine. Fine-tuning one means renting a GPU, and it would also want far
-  more demonstrations than a single operator will produce for one task. A VLA earns
-  its keep on *language-conditioned generality across many tasks*; this is one task
-  with a fixed goal, which is the case where it pays least.
-* **RL is attractive here for one specific and unusual reason, and blocked by
-  another.** The reason it is attractive: **the reward already exists and is not a
-  guess.** ``kitchen_spill.sink_score`` is physics -- a body is cleaned when it is
-  below the counter top and over the basin -- so there is no shaped reward to tune
-  and no reward hacking surface of the usual kind. That is a genuinely strong fit.
-  What blocks it: RL needs thousands of parallel environments, and **the spill is
-  PBD fluid, which is GPU-only** and does not fit thousands of copies in 8 GB. It
-  is also not installed -- ``rsl_rl``, ``skrl`` and ``stable_baselines3`` are all
-  absent, where ``robomimic`` 0.4.0 and torch 2.10 are already here.
-* **Behaviour cloning is what the hardware supports today**, it consumes exactly the
-  demonstrations the teleoperation paths already produce, and its dataset is the
-  thing RL would want anyway -- to bootstrap, or to warm-start, or as the
-  demonstrations an offline method trains on.
-
-**The recommended order is therefore: BC now, RL next, VLA only if it moves off this
-machine.** And there is a cheap way to make RL viable when it is time:
-``--no-dirt``/``--no-fluid`` already exist, and a **crumbs-only** variant of the task
-is rigid bodies alone -- parallelisable in a way the fluid is not, while keeping the
-identical ``sink_score`` reward. That is the route, and it costs nothing to keep open.
-
-    /isaac-sim/python.sh scripts/parol6_train_bc.py --dataset datasets/....hdf5
-"""
+Ships first: the 8 GB dev GPU rules out a VLA, and RL needs parallel envs the GPU-only PBD fluid can't give."""
 
 from __future__ import annotations
 
@@ -45,10 +8,8 @@ import json
 import sys
 from pathlib import Path
 
-# What a policy is allowed to condition on. Matches parol6_record.observation()
-# exactly, and deliberately excludes everything under `privileged/`: the spill scores
-# exist only because this is a simulator, and a policy that learned to read them
-# would be reading a channel no real PAROL6 has.
+# What a policy may condition on; deliberately excludes `privileged/` scores, which
+# exist only because this is a simulator.
 OBS_KEYS = ("joint_pos", "joint_vel", "tool_pos", "tool_quat", "rail_pos")
 
 
@@ -196,9 +157,8 @@ def main() -> int:
     for epoch in range(1, int(args.epochs) + 1):
         losses = []
         for batch in loader:
-            # robomimic's own order: move to device first, then let the algo filter
-            # the batch, then normalise. `to_device` lives in tensor_utils, not
-            # torch_utils, which only carries get_torch_device.
+            # robomimic's own order: move to device first, then let the algo filter and
+            # normalise the batch.
             batch = TensorUtils.to_float(TensorUtils.to_device(batch, device))
             processed = model.process_batch_for_training(batch)
             processed = model.postprocess_batch_for_training(processed, obs_normalization_stats=None)

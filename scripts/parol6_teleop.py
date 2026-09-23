@@ -1,36 +1,5 @@
 """Gamepad teleoperation of the PAROL6 arm in its work cell.
-
-The end effector is what the sticks drive: an absolute Cartesian target is
-accumulated from stick velocity, leashed against where the tool actually is, and
-solved by ``PinocchioArmIK`` every physics tick. Same control law as the B601's
-``rebot_vr_teleop.py --gamepad``, ported to a square 6-DOF arm with no rail, a
-different tool frame and a floor on commanded tool height.
-
-The SSG-48 gripper is fitted by default, so the sticks drive its **fingertip
-plane** -- 0.105 m past the flange, upstream's own published TCP offset -- and the
-pad's gripper button actuates the jaws. ``--tool-point frame`` and a ``--tool none``
-build both restore the bare-flange behaviour every number here was first measured on.
-
-**Read ``parol6_scene``'s docstring before driving this.** The workspace is a
-half-annulus 0.21 m deep radially spanning +-80 degrees, because ``joint1`` stops
-at +-97.4 degrees and the flange reaches 0.3565 m. An operator crosses it in about
-a second of stick, so the target re-base and the saturated-joint count matter more
-here than on either other arm.
-
-    # live, needs a display and a pad (x-isaaclab profile)
-    /isaac-sim/python.sh scripts/parol6_teleop.py
-
-    # headless diagnostic -- no pad, no display, runs on plain x-base
-    /isaac-sim/python.sh scripts/parol6_teleop.py --scripted-test --headless --no-render
-
-**Why the control law lives elsewhere.** This module constructs a
-``SimulationApp`` at import scope, so pytest cannot import it -- the same shape as
-``rebot_vr_teleop.py``. The controller is therefore in ``parol6/gamepad.py`` and
-its math in ``parol6/teleop_math.py``, both free of Isaac imports at module scope,
-which is what lets ``tests/test_parol6_gamepad.py`` drive ``step()`` end to end on
-a plain interpreter. Keep it that way: anything moved into this file stops being
-testable.
-"""
+The control law lives in ``parol6/gamepad.py`` and ``parol6/teleop_math.py``, free of Isaac imports, so it stays testable."""
 
 from __future__ import annotations
 
@@ -166,12 +135,8 @@ def _parse_args() -> argparse.Namespace:
             "Top-down is the only approach that works at bench height on this arm"
         ),
     )
-    # Both default to None, meaning "relative to wherever the arm is mounted":
-    # home_x = mount_x + HOME_RADIUS_M, home_y = mount_y. --home-y used to default
-    # to a literal 0.0, which meant "straight in front of the arm" only while the
-    # mount happened to sit on the world Y axis; on this counter the mount is at
-    # y = +0.66, and that default put the home point 0.66 m off to one side of a
-    # work zone 0.31 m deep.
+    # Both default to None, meaning "relative to wherever the arm is mounted" --
+    # a literal 0.0 default put the home point off to one side of the work zone.
     parser.add_argument(
         "--rail-mode",
         choices=("driven", "solved"),
@@ -275,13 +240,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cube",
         action=argparse.BooleanOptionalAction,
-        # **Opt-in, never automatic.** It used to be on for any live session, and at
-        # this flag's own default azimuth of 0 deg the cube lands at world
-        # (0.155, 0.000) -- inside SINK_OPENING_X (-0.2620..0.2289) and
-        # SINK_OPENING_Y (-0.6647..0.0551), i.e. squarely over the sink. It drops
-        # 185 mm into the basin, verify_grasp_cube reads that as the
-        # discarded-collider trap, and every live session died before it started.
-        # Nothing in this cell needs the cube -- the task here is the spill.
+        # Opt-in, never automatic: the default azimuth drops it straight into the sink.
         default=False,
         help=(
             "spawn a free rigid cube on the work surface for the jaws to pick up. Sized to "
@@ -613,16 +572,12 @@ def _parse_args() -> argparse.Namespace:
 ARGS = _parse_args()
 
 
-# simulation_app.close() can tear the process down hard enough to drop buffered
-# stdout, which silently swallowed every PASS line on the first PAROL6 run and
-# left a completed run looking like an early return with exit code 0.
+# simulation_app.close() can drop buffered stdout, silently swallowing PASS lines.
 sys.stdout.reconfigure(line_buffering=True)
 
 from isaacsim import SimulationApp  # noqa: E402
 
-# The desktop experience. The XR one this file used to select alongside it went
-# with the VR path; `isaacsim.exp.full.kit` is what every surviving mode already
-# ran on, so nothing here changes behaviour.
+# The desktop experience; every surviving mode already ran on this one.
 DESKTOP_EXPERIENCE = "/isaac-sim/apps/isaacsim.exp.full.kit"
 
 simulation_app = SimulationApp(
@@ -718,31 +673,15 @@ from parol6.sponge import SpongeConfig, build_sponge, verify_sponge  # noqa: E40
 from parol6.rail import DEFAULT_TRAVEL as RAIL_TRAVEL_M  # noqa: E402
 from parol6.record import DemoRecorder, action_vector, observation  # noqa: E402
 
-# Isaac sets this to True whenever the physics device is CUDA, which is exactly when a
-# PBD puddle can run at all. Cleared in main() under --spill; see the comment there.
+# True whenever the physics device is CUDA; cleared in main() under --spill.
 _SUPPRESS_READBACK = "/physics/suppressReadback"
 
-# The DOFs the controller solves and drives as one chain: the rail plus the six
-# arm joints. Not the whole articulation -- with the SSG-48 fitted the jaws are
-# DOFs too, and they move the fingers rather than the tool frame, so they are
-# actuated separately from the 6-DOF task rather than being part of it.
-#
-# **Rail first**, matching Parol6UrdfConfig.dof_names: it is upstream of joint1, so
-# keeping this order the same as the URDF's keeps a Jacobian's columns aligned with
-# the joint vector the solver returns.
+# The DOFs the controller solves and drives as one chain; jaws are actuated
+# separately. Rail first, matching Parol6UrdfConfig.dof_names and the URDF order.
 CHAIN_JOINT_NAMES = (RAIL_JOINT_NAME, *ARM_JOINT_NAMES)
 EXPECTED_DOFS = CHAIN_JOINT_NAMES
 
-# Where the homing pose sits, as a radius from the mount. **Not the Arctos's
-# 0.25 m**, and the difference is not cosmetic: this arm's working annulus is
-# 0.10..0.31 m against a 0.3565 m reach, so homing at 0.25 leaves only 0.106 m of
-# room in front. The scripted test's own +X phase commands 0.1125 m, which lands
-# at radius 0.3625 -- past the envelope. Measured consequence: a joint saturated
-# on that phase and stayed saturated for the rest of the run, the arm could not
-# descend afterwards, and the failure surfaced as "the tool floor never engaged",
-# three phases downstream of its cause.
-#
-# 0.18 is mid-annulus and leaves the +X push ending at 0.2925, inside 0.31.
+# Homing radius, mid-annulus so the scripted test's +X phase stays inside 0.31 m.
 HOME_RADIUS_M = 0.18
 
 
@@ -781,10 +720,7 @@ def _validate_args(mount: Parol6MountConfig) -> None:
         raise SystemExit(
             f"--home-height {ARGS.home_height} is at or below the tool floor {floor}"
         )
-    # A level home pose is floored at LEVEL_FLOOR_M, not at the top-down
-    # clearance, so homing below that would put the arm somewhere the floor
-    # immediately clamps the target back out of -- confusing rather than unsafe,
-    # but it should be caught here rather than felt on the sticks.
+    # A level home pose is floored at LEVEL_FLOOR_M, not the top-down clearance.
     if (
         ARGS.approach == "level"
         and not ARGS.flat_floor
@@ -809,11 +745,8 @@ def _validate_args(mount: Parol6MountConfig) -> None:
         )
     if ARGS.scripted_test and not ARGS.headless:
         print("[parol6_teleop] note: --scripted-test normally runs --headless --no-render")
-    # The cube is on for a live session and off for the two runs that assert. Both
-    # of those take their numbers in an empty work zone, and CLAUDE.md records what
-    # it cost to make them reproducible in the first place -- a loose 1 kg body the
-    # arm can collide with is exactly the kind of thing that would move them without
-    # ever being suspected. Asked for explicitly, it is refused rather than ignored.
+    # The cube is off for the two runs that assert: a loose 1 kg body would move
+    # their numbers without ever being suspected. Asked for explicitly, it is refused.
     scripted = ARGS.scripted_test or ARGS.axis_check
     if ARGS.co_drive:
         # Same reason as --auto-clean: there is nothing to hand a sweep plan
@@ -867,11 +800,7 @@ def _validate_args(mount: Parol6MountConfig) -> None:
 
 def _cube_config() -> GraspCubeConfig:
     """The grasp cube the flags describe, with its own validation surfaced as SystemExit.
-
-    ``GraspCubeConfig`` raises ``ValueError`` for a cube the jaws cannot close on or
-    a placement outside the half-annulus. Those are operator mistakes, not bugs, so
-    they read better as an argparse-style exit than as a traceback out of main().
-    """
+    Operator mistakes (bad size/placement) read as an argparse-style exit, not a traceback."""
     try:
         defaults = GraspCubeConfig()
         return GraspCubeConfig(
@@ -884,17 +813,8 @@ def _cube_config() -> GraspCubeConfig:
         raise SystemExit(f"--cube: {error}") from error
 
 
-# Where the patches go, as (carriage position along the rail, radius, azimuth).
-#
-# Chosen against the fixed geometry rather than spread evenly, and two constraints do
-# all the work. The **basin does not travel**: it spans world y -0.6647..+0.0551, so a
-# patch may not be seeded over it, which rules out most of the negative side near
-# centre. And the **zucchini sits at y +0.449**, so the second patch is pushed out to
-# +0.55 to leave it clear rather than seeded on top of it.
-#
-# Patch 0 is the one at rail centre, unchanged, and is the only one with a short push
-# to the sink. The others are a genuine job: slide, sweep along the counter, and only
-# then in.
+# Where the patches go, as (carriage position along the rail, radius, azimuth) --
+# chosen to clear the basin and the zucchini rather than spread evenly.
 SPILL_PATCHES = (
     (0.00, 0.233, -31.0),
     (0.55, 0.220, 0.0),
@@ -976,9 +896,7 @@ def _home_targets(mount: Parol6MountConfig) -> tuple[float, float, float]:
     return float(home_x), float(home_y), float(floor)
 
 
-# The dead band around roll == azimuth, and how far to step out of it. Measured at
-# the default home point (radius 0.18, azimuth 0): rolls of -2, -1, 0, +1 and +2
-# degrees all fail while -5 and +5 solve at an identical min_sv of 0.1138.
+# The dead band around roll == azimuth, and how far to step out of it.
 HOME_YAW_NUDGE_DEG = (0.0, 5.0, -5.0, 10.0, -10.0)
 
 
@@ -986,38 +904,11 @@ def _solve_home(
     solver, flange, rotation_fn, tcp_local, home_yaw: float, tcp_offset
 ):
     """Solve the homing pose, stepping out of the roll/azimuth degeneracy if needed.
-
-    Returns ``(q, min_sv, roll_actually_used)``.
-
-    ``--home-yaw`` pins the roll rather than fanning it, because the roll fixes the
-    initial stick mapping and a fan would return whichever solution happened to be
-    best conditioned. But **the roll that equals the cell's azimuth has no solution**
-    -- the reference axis lies along the radial direction there and the base yaw and
-    the flange roll line up. CLAUDE.md records this costing a whole sweep (0 of 84
-    cells) when ``arctos_probe``'s coupling of the two angles was ported across.
-
-    It bites here too, and in the most user-facing way possible: the home point sits
-    at azimuth 0 by default, so ``--home-yaw 0`` -- a perfectly reasonable request,
-    it points stick-forward along the table's length -- lands exactly on it and the
-    run died with a bare "no IK solution" after 30 seconds of Isaac Sim startup.
-
-    So nudge. A few degrees clears the band, the conditioning is unchanged, and a
-    5 degree rotation of the stick heading is imperceptible. Report it, because the
-    operator asked for a specific mapping and is getting one very slightly different.
-    """
+    Returns ``(q, min_sv, roll_actually_used)``: the roll equal to the cell's azimuth has no IK solution."""
     for offset_deg in HOME_YAW_NUDGE_DEG:
         roll = home_yaw + math.radians(offset_deg)
-        # **The home height is the TOOL POINT's, not the flange's**, because that is
-        # what --tool-point drives and what the tool floor bounds. Solving the flange
-        # to it instead put the SSG-48's fingertips 0.181 m lower -- 0.031 m *below*
-        # the table -- so the gripper drove into the tabletop, the drives could not
-        # reach the commanded joints (0.2033 rad short) and the run failed three
-        # phases later as "the tool floor never engaged". Same defect, and same fix,
-        # as the work-zone check in parol6_sim_check.
-        #
-        # Derived per roll rather than once: the offset is R @ approach and R turns
-        # with the roll, so a single flange target would be wrong for every roll but
-        # one. It happens to be roll-invariant top-down and is not when level.
+        # Home height is the TOOL POINT's, not the flange's, and derived per roll
+        # since the offset rotates with it (roll-invariant top-down, not level).
         local_home = tool_from_tcp(rotation_fn(roll, flange), tcp_local, tcp_offset)
         q_home, home_sv = best_conditioned_grasp(
             solver, flange, rotation_fn, local_home, rolls=(roll,)
@@ -1038,15 +929,7 @@ def _solve_home(
 
 def _joint_command(dof_names: list[str], chain_q) -> np.ndarray:
     """Build a full DOF command, filling slots by name rather than by index.
-
-    ``chain_q`` is the rail plus the six arm joints, in ``CHAIN_JOINT_NAMES``
-    order. The jaw slots are left at zero and driven separately.
-
-    The by-name fill is not ceremony here: upstream named these joints L1..L6 --
-    the same names as its own links -- ``parol6_robot`` renamed them, and the rail
-    it inserts lands at DOF **0**, ahead of every arm joint, so any index this
-    function might have hardcoded moved when the rail arrived.
-    """
+    By name because the rail's insertion moved every index a hardcoded one might have used."""
     command = np.zeros(len(dof_names), dtype=np.float32)
     for name, value in zip(CHAIN_JOINT_NAMES, chain_q):
         command[dof_names.index(name)] = value
@@ -1055,16 +938,7 @@ def _joint_command(dof_names: list[str], chain_q) -> np.ndarray:
 
 def _live_mount(controller, mount: Parol6MountConfig) -> Parol6MountConfig:
     """``mount`` with the shoulder moved to wherever the carriage currently is.
-
-    The work zone is a half-annulus **about the shoulder**, and with a driven rail
-    the shoulder travels up to 1.37 m either way. A fixed mount would report the
-    zone the arm had when it was parked at rail centre, so a tool perfectly in
-    reach two metres down the counter would read as out of zone -- and the reverse.
-
-    Derived through the mount's own rotation rather than by adding to ``mount_y``,
-    so it stays correct if the rail or the yaw is ever re-aimed. ``root_position``
-    is the fixed end of it; only the shoulder moves.
-    """
+    The work zone is a half-annulus about the shoulder, which rides the rail."""
     root = np.asarray(mount.root_position, dtype=np.float64)
     offset = np.asarray(mount.rotation_matrix, dtype=np.float64) @ (
         RAIL_AXIS_LOCAL * float(controller.last_rail_position)
@@ -1075,14 +949,7 @@ def _live_mount(controller, mount: Parol6MountConfig) -> Parol6MountConfig:
 
 def _debug_line(controller, mount: Parol6MountConfig) -> str:
     """One line per second while ``--debug-input`` is on.
-
-    ``measured`` and ``heading`` were added while diagnosing a report that rotating
-    the wrist also translated the arm. Without the measured tool pose beside the
-    commanded one there is no way to tell a control-law fault from the arm simply
-    failing to hold position, and without the heading there is no way to see the
-    ``tool-yaw`` frame turning underneath the sticks -- which is the mechanism that
-    turns a pure rotation command into apparent translation on the NEXT push.
-    """
+    Reports the measured tool pose so a control-law fault is distinguishable from the arm just failing to hold."""
     world = controller.last_world_translation
     measured = controller.last_measured_tool_world
     # Both, and LABELLED. See parol6_gamepad.step(): these differ by 105 mm.
@@ -1111,27 +978,7 @@ def _debug_line(controller, mount: Parol6MountConfig) -> str:
 
 class _LoadWatch:
     """Per-second readout of where a lifted payload's weight is actually going.
-
-    Written for a specific measured confusion and it is worth recording why. Driven
-    live, this arm lifts 3 kg and gives up around 5 kg **at the same masses whether
-    it is extended or tucked in**, which is the one thing a shoulder-torque limit
-    cannot do -- ``joint2``'s gravity moment scales directly with reach, so anything
-    bound by it has to get worse as the arm extends. Something reach-independent is
-    binding instead, and the scripted sweeps could not tell which:
-
-    * the **wrist**, ``joint4``/``joint5`` at 1.60 N m against the shoulder's 8.00.
-      Measured saturated at every mass from 2 kg up while ``joint2`` sat idle. What
-      it carries is the payload's moment about the tool, set by the 0.181 m TCP
-      offset and the wrist's tilt -- neither of which changes with reach.
-    * the **jaws**, whose grip is friction against a clamp of roughly 31 N a side
-      (2000 N/m against the ~15 mm the cube leaves them short of closing), i.e.
-      order 4 kg. Also independent of where the arm is pointing.
-
-    Both produce "it drops the load" and look identical from outside. These are the
-    four numbers that separate them: which joints are actually at their ceiling, how
-    far the jaws are from closing, whether the payload is still rising, and the
-    radius the tool is really at when it happens.
-    """
+    Distinguishes wrist/jaw saturation from shoulder-torque limits, which look identical from outside."""
 
     def __init__(self, controller, mount: Parol6MountConfig, payload=None) -> None:
         self.controller = controller
@@ -1146,9 +993,8 @@ class _LoadWatch:
 
     def line(self) -> str:
         efforts = np.atleast_2d(_as_numpy(self.robot.get_dof_projected_joint_forces()))[0]
-        # Reported as a fraction of each joint's own ceiling, because the ceilings
-        # differ by 5x across the chain and a raw N m column hides that the 1.60 N m
-        # wrist is in trouble while the 8.00 N m shoulder is not.
+        # Fraction of each joint's own ceiling: a raw N m column hides that the
+        # wrist is in trouble while the shoulder, at 5x its ceiling, is not.
         loads = []
         for name in ARM_JOINT_NAMES:
             index = self.dof_names.index(name)
@@ -1165,11 +1011,8 @@ class _LoadWatch:
         if self.controller.jaw_dof_indices:
             positions = np.atleast_2d(_as_numpy(self.robot.get_dof_positions()))[0]
             held = [float(positions[i]) for i in self.controller.jaw_dof_indices]
-            # Distance from the CLOSED endpoint. The jaws are commanded to close
-            # fully, so anything they stop short of that on is the thing they are
-            # gripping -- and that gap times the drive stiffness is the clamp force
-            # holding it. Jaws at the endpoint with a payload present are jaws that
-            # closed on nothing.
+            # Distance from the CLOSED endpoint: what they stop short on is what
+            # they're gripping. At the endpoint with a payload present, they closed on nothing.
             short = [abs(self.controller.jaw_closed - value) for value in held]
             jaws = f"{min(short) * 1000:.1f}..{max(short) * 1000:.1f}mm from closed"
 
@@ -1190,19 +1033,7 @@ class _LoadWatch:
 
 class _SpillWatch:
     """Per-second readout of the wipe: how much has gone in, and where the rest is.
-
-    The sibling of ``_LoadWatch`` and written for the same kind of confusion. With a
-    spill on the counter there are three quite different reasons the numbers can sit
-    still, and they look identical from the outside: the sponge is not being pressed
-    down far enough to touch the film, the sponge is being pressed but the material is
-    escaping around its ends, or the arm never picked the sponge up at all.
-
-    So it reports the score, the sponge's underside height relative to the counter --
-    which is the press the operator actually controls -- and how far the leftovers
-    have spread. ``kitchen_spill_check.py`` measured the escape route: a rigid flat
-    face squeezes roughly half a water film out sideways, and the leftovers run well
-    past the sponge's own 90 mm band.
-    """
+    Reports the score plus the sponge's press height, since a stalled score has several look-alike causes."""
 
     def __init__(self, stage, mount, sponge_info, sponge_prim, dirt_prim) -> None:
         self.stage = stage
@@ -1218,12 +1049,7 @@ class _SpillWatch:
 
     def scores(self) -> tuple[float, float]:
         """``(liquid, dirt)`` fractions in the sink, for a before/after comparison.
-
-        Zero for the liquid when the isosurface is on and there are no particle
-        positions to read -- ``line()`` says "blind" for that case and this cannot,
-        being a number. Callers differencing two of these get 0.0 either way, which
-        is honest: an unmeasurable channel shows no change rather than a false one.
-        """
+        Liquid reads 0.0 when the isosurface is on and there are no particles to read."""
         liquid = read_particle_positions(self.stage)
         return (
             sink_score(liquid, surface_z=self.mount.surface_z).fraction_in_sink if liquid else 0.0,
@@ -1247,9 +1073,7 @@ class _SpillWatch:
         # The underside, which is what has to reach the counter -- not the centre the
         # pose reports. Negative means pressed into the worktop.
         underside = float(centre[2]) - 0.5 * self.sponge_info.config.height - self.mount.surface_z
-        # Says where the sponge IS, not who put it there. "pressed" read as though the
-        # operator were pressing it, and it is equally true of a sponge sitting
-        # untouched on the counter -- which is what it says at startup, every time.
+        # Says where the sponge IS, not who put it there: equally true of one sitting untouched.
         held = f"down{underside * 1000:+.0f}mm" if underside <= 0.002 else f"up{underside * 1000:+.0f}mm"
 
         spread = "-"
@@ -1267,13 +1091,7 @@ class _SpillWatch:
 
 def _run_demo_replay(world, controller, recorder, tap, *, render: bool) -> None:
     """Record N synthetic episodes driven by a scripted stick schedule.
-
-    Steps at the fixed physics dt, for the reason ``--scripted-test`` does: headless
-    with no rendering the loop runs far faster than real time, so the live loop's
-    wall-clock dt clamp would hand each tick ~2 ms instead of a frame's 16.7 and the
-    motion per episode would vary with machine load. Recording that would put the
-    variation into the dataset.
-    """
+    Steps at the fixed physics dt rather than wall-clock, so motion per episode is reproducible."""
     schedule = _scripted_schedule(controller)
     physics_dt = float(world.get_physics_dt())
     for episode in range(int(ARGS.demo_replay)):
@@ -1296,11 +1114,7 @@ def _run_demo_replay(world, controller, recorder, tap, *, render: bool) -> None:
 
 class _DemoTap:
     """Samples one recorded transition per physics tick.
-
-    Sits beside the controller rather than inside it, so recording cannot perturb
-    the control law -- the same separation that keeps ``--scripted-test``'s numbers
-    reproducible. Everything it reads is already being read for other reasons.
-    """
+    Sits beside the controller rather than inside it, so recording cannot perturb the control law."""
 
     def __init__(self, recorder, robot, tool, mount, dof_names, controller, spill_watch=None):
         self.recorder = recorder
@@ -1329,10 +1143,8 @@ class _DemoTap:
         tool_quat = _as_numpy(self.tool.get_world_poses()[1])[0]
         rail = float(self.controller.last_rail_position)
 
-        # The action: what the controller COMMANDED this tick, by name. Not the
-        # measured position -- a policy has to learn the target the drives were
-        # given, which is what teleoperation actually produced, and the two differ
-        # by the tracking error the drives are there to close.
+        # The action is what the controller COMMANDED, not the measured position:
+        # a policy learns the target the drives were given.
         targets = {}
         for name, value in zip(CHAIN_JOINT_NAMES, self.controller._chain_q()):
             targets[name] = float(value)
@@ -1343,8 +1155,7 @@ class _DemoTap:
 
         liquid_score, dirt_score = self._scores()
         # Reward is the INCREMENT in what has been cleared, so it sums to the final
-        # score over an episode and is dense enough for RL to use directly. It is the
-        # same sink_score the check asserts on -- physics, not a shaped guess.
+        # score over an episode and is dense enough for RL to use directly.
         score = 0.5 * (liquid_score + dirt_score)
         reward = score - self.last_score
         self.last_score = score
@@ -1366,16 +1177,7 @@ class _DemoTap:
 
 class _CoDrive:
     """Lets a plan be handed to a running session from outside the process.
-
-    **The operator keeps the pad throughout.** ``HandoverSource`` returns ``None``
-    whenever no plan is running, which the controller already reads as "the stick
-    branch drives" -- so shared control needs no mode inside the control law.
-
-    One file, read once and deleted. There is deliberately no status file to go
-    with it: ``--debug-input`` already prints the measured tool pose every second
-    and ``_SpillWatch.line`` already prints the leftovers' extent and the score, so
-    anything a planner needs to look at is in the session's own output.
-    """
+    The operator keeps the pad throughout: no plan running reads as "the stick branch drives"."""
 
     def __init__(self, path, handover, mount, sponge_config, spill_watch, controller):
         self.command_path = Path(path)
@@ -1390,11 +1192,7 @@ class _CoDrive:
         self._physics_dt = 1.0 / 60.0
 
     def _leftovers(self):
-        """Everything still on the counter, liquid and crumbs pooled.
-
-        Pooled because a stroke pushes whatever is in front of it; the score keeps
-        the two apart, the plan does not need to.
-        """
+        """Everything still on the counter, liquid and crumbs pooled."""
         if self.spill_watch is None:
             return []
         points = list(read_particle_positions(self.spill_watch.stage))
@@ -1403,21 +1201,12 @@ class _CoDrive:
 
     def rail_goal_step(self) -> None:
         """Walk the carriage toward a commanded position, leash and all.
-
-        Written rather than setting ``rail_target_position`` outright: that field is
-        an accumulating target the drive chases, and jumping it 240 mm hands the
-        carriage a lead the leash exists to prevent. Stepping it at the trigger's own
-        rate reuses ``_advance_rail_target``, so a commanded slide behaves exactly
-        like a held trigger and stops the same way.
-        """
+        Steps at the trigger's own rate, so a commanded slide behaves like a held trigger."""
         if self._rail_goal is None:
             self.controller.rail_goal_active = False
             return
         # Tells the controller's idle branch to leave `rail_target_position` alone
-        # while this walks it. Without it the branch re-bases the target onto the
-        # measured carriage every tick and the ~4 mm this advances is undone before
-        # the next one, so the carriage creeps at ~1 mm/s and a commanded slide never
-        # arrives -- which left two thirds of the counter unreachable by any plan.
+        # while this walks it, or each tick's advance is undone before the next.
         self.controller.rail_goal_active = True
         remaining = self._rail_goal - self.controller.rail_target_position
         if abs(remaining) <= 0.002:
@@ -1436,12 +1225,7 @@ class _CoDrive:
 
     def note_completion(self) -> None:
         """Say when a handed-in plan ends, because nothing else does.
-
-        Dropping the status file took the only channel that reported it, and a
-        planner sequencing one stroke after another has to know the previous one is
-        over -- otherwise the next command is refused as 'already running' and the
-        loop silently stops.
-        """
+        A planner needs to know the previous stroke is over, or the next is refused as 'already running'."""
         if self._was_busy and not self.handover.busy:
             print(f"[parol6_teleop] co-drive: {self.handover.last_note}", flush=True)
             if self.spill_watch is not None:
@@ -1450,14 +1234,7 @@ class _CoDrive:
 
     def check_reach(self, plan) -> None:
         """Refuse a plan whose poses the arm cannot cover from where it is standing.
-
-        **Measured the hard way.** A stroke derived from the mess ran from world
-        y +0.272 to +0.025 while the carriage sat at +0.339; the far end was 0.370 m
-        from the shoulder against a 0.3565 m reach, so joint1 saturated, the descent
-        stopped, and the sweep pushed nothing while every number except ``zone``
-        looked healthy. The zone rides the carriage, so this has to be checked
-        against the LIVE mount, not the parked one.
-        """
+        Checked against the LIVE mount, not the parked one, since the zone rides the carriage."""
         live = _live_mount(self.controller, self.mount)
         bad = [
             (w.label, w.position)
@@ -1491,16 +1268,7 @@ class _CoDrive:
 
     def sponge_drop_m(self) -> float | None:
         """Measured distance from the tool point down to the sponge's underside.
-
-        **Measured, never taken from ``SpongeConfig.protrusion``.** That property
-        says 24.1 mm, which is where the sponge sits when the pads seat on its top
-        50.9 mm. A hand-driven grasp does not have to seat it there: measured live,
-        the gap was 121 mm, and it changed by 11 mm over a minute, so the sponge is
-        held by friction and creeping. Commanding the config's height with the real
-        gap at 121 mm drives the sponge 97 mm through the worktop, which PhysX
-        answers by stalling the arm -- a sweep that moves nothing while the tool
-        reports it is exactly where it was asked to be.
-        """
+        Measured live, never taken from ``SpongeConfig.protrusion``: a hand-driven grasp creeps."""
         if self.spill_watch is None or self.spill_watch.sponge_prim is None:
             return None
         centre = _as_numpy(self.spill_watch.sponge_prim.get_world_poses()[0])[0]
@@ -1526,15 +1294,8 @@ class _CoDrive:
             print("[parol6_teleop] co-drive: released to the operator", flush=True)
             return
         if action == "jaws":
-            # **A handed-in plan cannot drive the jaws without this.** The controller
-            # takes its toggle from the gamepad's channel 6 and rewrites it EVERY
-            # tick, so `Waypoint.grip_closed` -- which `grasp_at` sets -- reaches
-            # nothing on the co-drive path and the operator's pad silently owns the
-            # gripper. `--auto-clean` escapes it only because it swaps the whole
-            # gamepad for `AutonomyGamepad`. Measured: a co-drive grasp ran hover,
-            # descend, close and lift with the jaws open the entire time.
-            #
-            # `{"closed": null}` hands them back to the pad.
+            # Needed because the controller rewrites the jaw toggle from the pad every
+            # tick otherwise. `{"closed": null}` hands them back to the pad.
             if "closed" not in command:
                 raise ValueError('jaws needs "closed": true, false or null')
             wanted = command["closed"]
@@ -1550,10 +1311,7 @@ class _CoDrive:
             )
             return
         if action == "pose":
-            # The tool's own axes IN WORLD, which nothing else prints. `--auto-clean`
-            # computes the spread axis once at plan-build time and `--debug-input`
-            # prints only `heading`; neither lets an operator set an orientation by
-            # hand and have it read back exactly. Reported, never acted on.
+            # The tool's own axes IN WORLD, which nothing else prints. Reported, never acted on.
             mount_rotation = np.asarray(self.mount.rotation_matrix, dtype=np.float64)
             translation, rotation = self.controller.measured_tool_pose()
             world_rotation = mount_rotation @ rotation
@@ -1580,10 +1338,7 @@ class _CoDrive:
             )
             return
         if action == "crumbs":
-            # Per-crumb world positions, which nothing else prints. `_SpillWatch`
-            # already measures them every tick (`_dirt()`), but aggregates them into
-            # "leftover=NNmm wide" -- fine for a human watching, useless for aiming a
-            # stroke at one cluster. Reported, never acted on.
+            # Per-crumb world positions, which nothing else prints (only an aggregate).
             if self.spill_watch is None:
                 raise RuntimeError("no spill in the scene; relaunch with --spill")
             crumbs = self.spill_watch._dirt()
@@ -1614,18 +1369,8 @@ class _CoDrive:
             )
             return
         if action == "rotate":
-            # Turn the gripper about its OWN approach axis, holding the tool point
-            # where it is. About the tool rather than about world Z because that is
-            # what "rotate the gripper" means at any wrist pitch; top-down, where
-            # the approach axis IS world down, the two coincide and this is exactly
-            # the `roll` that `topdown_rotation` fans.
-            #
-            # **The gate is `hold_z_until_aligned`, and it is load-bearing.**
-            # `WaypointSource` decides arrival on position alone, so a rotate-in-
-            # place waypoint would arrive on its first tick and hand the arm back
-            # with the wrist still turning -- which latches it part way round.
-            # Staging holds the segment open until `align_tolerance_rad` is met,
-            # which is the one existing mechanism that waits on the wrist.
+            # Turns the gripper about its OWN approach axis. `hold_z_until_aligned` is
+            # load-bearing: arrival is otherwise decided on position alone, mid-turn.
             if self.handover.busy:
                 raise RuntimeError('a plan is already running; send {"action": "stop"} first')
             degrees = float(command.get("deg", 90.0))
@@ -1649,9 +1394,7 @@ class _CoDrive:
                     solver_rotation=rotation,
                     measured_pose=self.controller.measured_tool_pose,
                     physics_dt=float(physics_dt),
-                    # Generous because the rotation leash makes this a rate-limited
-                    # turn, not a slew: the target is held 0.12 rad ahead of the
-                    # measured wrist the whole way round.
+                    # Generous: the rotation leash makes this a rate-limited turn, not a slew.
                     timeout_ticks=int(command.get("timeout_ticks", 900)),
                 ),
                 f"rotate {degrees:+.1f} deg about the approach axis",
@@ -1691,9 +1434,8 @@ class _CoDrive:
                     flush=True,
                 )
                 return
-            # The MEASURED prim, not the authored placement. A failed attempt nudges
-            # the sponge, so from the second try onward the authored pose is where it
-            # used to be -- and the symptom is a grasp that closes beside it.
+            # The MEASURED prim, not the authored placement: a failed attempt nudges
+            # the sponge, so the authored pose goes stale after the first try.
             measured = None
             if self.spill_watch is not None and self.spill_watch.sponge_prim is not None:
                 measured = tuple(
@@ -1779,8 +1521,7 @@ class _CoDrive:
                 plan,
                 mount_rotation=self.mount.rotation_matrix,
                 root_position=self.mount.root_position,
-                # The wrist the OPERATOR left it at, not the homing pose. They chose
-                # it while placing the sponge, and rotating it under them would
+                # The wrist the OPERATOR left it at, not the homing pose, so as not to
                 # twist the block they just set down.
                 solver_rotation=self.controller.measured_tool_pose()[1].copy(),
                 measured_pose=self.controller.measured_tool_pose,
@@ -1793,18 +1534,7 @@ class _CoDrive:
 
 def _report_stall_contacts(controller, mount, flange_spread) -> None:
     """Ask PhysX which bodies are around the tool when a descent will not finish.
-
-    **Written because inferring it got the answer wrong three times.** A stalled
-    descent was blamed on a narrowing jaw opening (the meshes say the slot is a
-    constant 47.363 mm), then on a corner catching from yaw error (a 12 mm sponge in
-    the same 47 mm slot stalls identically), then on the workspace location (it
-    stalls at both azimuths and at the radius the wipe strokes descend through
-    happily). Each story was plausible and each cost a run.
-
-    So this reports what is actually *there*: a ladder of overlap queries down the
-    tool's own axis, naming every rigid body found. It is a diagnostic, never a
-    gate, and it must not take a run down.
-    """
+    Written because inferring the cause got it wrong three times; this reports what is actually there."""
     try:
         translation, _ = controller.measured_tool_pose()
         tcp_world = controller.to_world(np.asarray(translation, dtype=np.float64))
@@ -1832,11 +1562,8 @@ def _report_stall_contacts(controller, mount, flange_spread) -> None:
                 f"{at(tcp_world + np.array([0.0, 0.0, offset]))}",
                 flush=True,
             )
-        # **Across the jaw slot, which is the measurement that matters.** The
-        # centreline is where the sponge is *supposed* to be; what decides whether
-        # the fingers can descend is what sits out at their inner faces, +-23.68 mm.
-        # The spread axis in world comes from the commanded rotation, so this
-        # ladder walks the real slot rather than an assumed world axis.
+        # Across the jaw slot, which is the measurement that matters: the centreline
+        # is only where the sponge is supposed to be.
         spread = np.asarray(mount.rotation_matrix, dtype=np.float64) @ (
             controller.target_rotation @ np.asarray(flange_spread, dtype=np.float64)
         )
@@ -1857,25 +1584,13 @@ def _run_auto_clean(
     world, controller, source, mount, robot, flange, *, render: bool, spill_watch=None, tap=None
 ) -> int:
     """Run the waypoint plan to completion and report what it cleared.
-
-    Structurally ``_run_gamepad_session`` with the loop's exit condition swapped:
-    the plan finishing ends the run instead of the operator closing the window. It
-    steps at the fixed physics dt for the reason ``_run_demo_replay`` does -- headless
-    with no rendering the wall-clock dt clamp hands each tick ~2 ms instead of a
-    frame's 16.7, so the motion per stroke would vary with machine load, and here
-    that would land in the *score*.
-
-    **Reports, never asserts.** ``CLAUDE.md`` already refuses ``--spill`` under the
-    scripted paths because GPU PBD is not reproducible run to run; a fixed threshold
-    here would flake for the same reason.
-    """
+    Reports, never asserts: GPU PBD is not reproducible run to run."""
     physics_dt = float(world.get_physics_dt())
     before = spill_watch.scores() if spill_watch is not None else None
     ticks = 0
     last_report = -1
-    # A generous bound rather than a tight one: the leash deliberately holds the
-    # target back, so a plan takes as long as the arm needs. This only stops a
-    # wedged run from hanging forever.
+    # Generous rather than tight: the leash holds the target back, so a plan takes
+    # as long as the arm needs. This only stops a wedged run hanging forever.
     budget = max(2000, 400 * len(source.waypoints))
     cycle = 1
     while simulation_app.is_running() and not source.finished and ticks < budget:
@@ -1885,9 +1600,8 @@ def _run_auto_clean(
         world.step(render=render)
         ticks += 1
         if source.finished and ARGS.auto_loop:
-            # Report the cycle's own score before restarting, so a long run reads as
-            # a series of measurements rather than one number at the end. The spill
-            # is NOT reseeded, so later cycles legitimately clear less.
+            # Report the cycle's own score before restarting; the spill is NOT
+            # reseeded, so later cycles legitimately clear less.
             if spill_watch is not None:
                 _liq, _dirt = spill_watch.scores()
                 print(
@@ -1901,9 +1615,8 @@ def _run_auto_clean(
             source.restart()
         if source.index != last_report:
             last_report = source.index
-            # floor/sat/ik together, because a stalled descent has three quite
-            # different causes that one error number cannot tell apart: the floor
-            # clamped it, a joint ran out, or the solver refused the pose.
+            # floor/sat/ik together: a stalled descent has three causes one number
+            # cannot tell apart.
             print(
                 f"[parol6_teleop] auto "
                 + (f"cycle {cycle} " if ARGS.auto_loop else "")
@@ -1973,9 +1686,8 @@ def _run_gamepad_session(
                 flush=True,
             )
         now = time.monotonic()
-        # Clamped so a single tick can never be charged for more than one physics
-        # step's worth of motion: a debugger pause or a slow frame must not turn
-        # into one huge jump once multiplied through step()'s dt scaling.
+        # Clamped so a debugger pause or slow frame can't become one huge jump
+        # through step()'s dt scaling.
         dt = min(float(world.get_physics_dt()), max(0.0, now - last_time))
         last_time = now
         controller.step(dt)
@@ -2022,9 +1734,7 @@ def _scripted_schedule(controller) -> list[tuple[str, int, np.ndarray]]:
         ("-Z_floor", 60, cmd(dz=-pos)),
         ("still", 30, cmd()),
         ("+yaw", 45, cmd(rz=rot)),
-        # Push, turn 90 degrees, push again: in 'base' both pushes go along root X,
-        # in 'tool-yaw' the second follows the tool's new heading. Compared by hand
-        # across --gamepad-frame, since "expected" here is frame-dependent.
+        # Push, turn 90 degrees, push again: 'base' keeps both along root X, 'tool-yaw' follows the new heading.
         ("frame_pushA", 45, cmd(dx=pos)),
         ("frame_yaw90", 135, cmd(rz=rot)),
         ("frame_pushB", 45, cmd(dx=pos)),
@@ -2032,39 +1742,21 @@ def _scripted_schedule(controller) -> list[tuple[str, int, np.ndarray]]:
         # Position and orientation competing inside one stacked error vector.
         ("pitch+move", 60, cmd(dx=pos, ry=rot)),
         ("still", 45, cmd()),
-        # Drive far past the envelope so the arm provably stalls: the windup case.
-        # Over-speed, so the target outruns the arm from the first tick rather than
-        # only once it nears the envelope.
+        # Drive far past the envelope, over-speed, so the target outruns the arm: the windup case.
         ("stall_+X", 120, cmd(dx=2.0 * pos)),
         ("recover", 60, cmd()),
-        # The property the re-base actually exists for. A square 6-DOF chain has
-        # no null space, so the over-drive above leaves the arm stretched out at
-        # genuinely poor conditioning -- that is the hardware, not a defect. What
-        # must hold is that the sticks still do something from there: the B601's
-        # measured failure was the arm "simply ceasing to respond", with the
-        # target parked against the leash cap and no way back.
+        # Checks the sticks still do something from poor conditioning, rather than the
+        # arm "simply ceasing to respond" with the target parked against the leash cap.
         ("steer_out", 90, cmd(dx=-pos)),
         ("still", 30, cmd()),
-        # This arm's own failure mode, and the reason last_saturated_joints is
-        # reported. joint1 stops at +-97.4 degrees, so a sustained sideways push
-        # walks the arm into a JOINT LIMIT, not a singularity -- the tool stops
-        # tracking in one direction while min_sv can still look perfectly healthy.
-        # The Arctos schedule has no equivalent phase because its joint1 is a full
-        # +-180 and it cannot be driven into this wall.
+        # This arm's own failure mode: joint1 stops at +-97.4 deg, so a sustained
+        # sideways push hits a JOINT LIMIT rather than a singularity.
         ("joint1_limit", 150, cmd(dy=pos)),
-        # 90 ticks, not 30, from here down. **The carriage coasts.** Every earlier
-        # still phase follows motion the arm made with its own joints, which stop
-        # within a tick or two of the target being latched. The rail is a 0.25 m/s
-        # axis carrying the whole arm, and arresting it takes about a second:
-        # measured, a 30-tick still after a slide was still moving 4.8 mm through
-        # its own second half, which the latch assertion reads -- correctly -- as
-        # "not settled". joint1_limit needs the same room even though it commands
-        # no slide, because the redundant solver runs the rail there of its own
-        # accord to relieve the stop.
+        # 90 ticks, not 30: the rail coasts for about a second after a slide, unlike
+        # the arm's own joints which stop within a tick or two.
         ("still", 90, cmd()),
-        # The rail. Last on purpose: it arrives with joint1 against its stop, which
-        # is the state the rail exists to get the arm out of, and it is the one
-        # phase whose motion the arm cannot deliver on its own.
+        # The rail. Last on purpose: it arrives with joint1 against its stop, the
+        # state the rail exists to get the arm out of.
         ("+rail", 90, cmd(slide=rail)),
         ("still", 90, cmd()),
         ("-rail", 90, cmd(slide=-rail)),
@@ -2111,18 +1803,7 @@ def _axis_label(vector) -> str:
 
 def _run_axis_check(world, controller, robot, tool, dof_names, q_home, render) -> int:
     """Push each stick channel alone and report where the end effector went.
-
-    **The check that should have existed before anyone drove this.** The control
-    law's software mapping is covered by the scripted test, and Isaac Lab's own
-    stick bindings are readable in its source, but nothing joined the two end to
-    end: which physical control moves the tool which way, measured in PhysX. Asked
-    that question directly, the honest answer was that the banner had been copied
-    from another arm and never verified.
-
-    Each channel is driven on its own from the same homed pose, so the rows are
-    independent and a swapped or inverted axis shows up as a wrong label rather
-    than as a feeling. Rotation channels report the tool's own axis-angle change.
-    """
+    Each channel drives alone from the same homed pose, so a swapped axis shows up as a wrong label."""
     ticks = 45
     print()
     print("=== axis check: each channel driven alone from the home pose ===")
@@ -2165,11 +1846,8 @@ def _run_axis_check(world, controller, robot, tool, dof_names, q_home, render) -
             controller.solver.forward(controller._measured_chain_q()).rotation, dtype=np.float64
         )
 
-        # The carriage's own excursion, on EVERY row. It used to print only on the
-        # rail rows, and that was the blind spot: a row can move the tool exactly
-        # where it should while the redundant solver quietly delivers it by sliding
-        # the base. The operator sees the robot travel; the tool delta does not.
-        # Reported live before it was reported here.
+        # The carriage's own excursion, on EVERY row: a row can move the tool
+        # correctly while the redundant solver delivers it by sliding the base.
         rail_moved = controller.last_rail_position - start_rail
         if kind in ("translation", "rail"):
             delta = end - start
@@ -2195,11 +1873,7 @@ def _run_axis_check(world, controller, robot, tool, dof_names, q_home, render) -
 
 def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
     """Headless, hardware-free check of the whole control law.
-
-    Unlike the B601's equivalent, which only prints, this asserts and returns a
-    non-zero exit code -- with no pad and no display in this container it is the
-    canonical check, so it has to be able to fail.
-    """
+    Unlike the B601's equivalent, this asserts and returns a non-zero exit code."""
     schedule = _scripted_schedule(controller)
     controller.gamepad = ScriptedGamepadStub(schedule)
     physics_dt = float(world.get_physics_dt())
@@ -2237,18 +1911,8 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
 
         for tick in range(count):
             now = time.monotonic()
-            # Measure what the live session's clamp would hand this tick, then
-            # step at the FIXED physics dt regardless.
-            #
-            # Both halves matter. Headless with no rendering the loop runs far
-            # faster than real time, so the clamp yields ~2 ms rather than a
-            # frame's 16.7 ms -- and because the schedule is counted in ticks, how
-            # far the arm actually travels per phase then varies with machine
-            # load. Measured across runs: dt_mean 0.0021 to 0.0070, a 3x spread,
-            # which moved every reported number and made the conditioning checks
-            # flake. Stepping at physics_dt makes the whole test reproducible, and
-            # it is also the realistic value: in a live session rendering takes
-            # longer than 16.7 ms, so the clamp saturates every frame anyway.
+            # Measure what the live session's clamp would hand this tick, then step
+            # at the FIXED physics dt regardless, so the test is reproducible.
             clamped = min(physics_dt, max(0.0, now - last_time))
             last_time = now
             dt_values.append(clamped)
@@ -2277,22 +1941,11 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
         )
         expected_dpos = vector[:3] * phase_dt
         if ARGS.gamepad_frame in ("tool-yaw", "polar"):
-            # Both of these translate along a HEADING rather than along raw stick
-            # axes, so the expectation has to be rotated to match.
-            #
-            # polar: the heading is the tool's own azimuth about the base, which at
-            #   the home point is 0 -- the home sits straight out along +X -- so the
-            #   expectation is unrotated and the +X assertions hold as written.
-            # tool-yaw: the heading is set by --home-yaw. Comparing against raw
-            #   stick axes only happens to be right at the -90 degree default; at
-            #   --home-yaw 0 it is world +Y, and the check reported "+X went the
-            #   wrong way" about an arm doing exactly what was asked.
+            # Both of these translate along a HEADING rather than raw stick axes,
+            # so the expectation has to be rotated to match.
             heading = (
-                # The tool's azimuth about the base AT THE START OF THIS PHASE.
-                # Not the home azimuth: polar's heading follows the tool, so after
-                # a phase that swung the arm the next phase's "forward" is a
-                # different world direction. start_translation is already in the
-                # solver's root frame, which is the mount, so this is exact.
+                # Azimuth AT THE START OF THIS PHASE, not the home azimuth: polar's
+                # heading follows the tool as it swings.
                 math.atan2(start_translation[1], start_translation[0])
                 if ARGS.gamepad_frame == "polar"
                 else math.radians(ARGS.home_yaw) + math.pi / 2.0
@@ -2339,14 +1992,8 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
         )
 
         if name == "still":  # A2: the anti-sag latch
-            # Measured over the SECOND HALF of the phase, not the whole of it.
-            # Latching the joint target at the measured pose leaves the drive with
-            # ~zero error, so the arm takes up load and droops by a millimetre or
-            # so before the position error balances gravity -- that is stiffness
-            # 2000 on a 10 kg arm (parol6_sim_check measures 0.0019 rad of the same
-            # sag holding the home pose), not a latch failure. What the latch
-            # guarantees is that it SETTLES instead of sliding, which is exactly
-            # what the B601's measured 0.198 m of droop did not.
+            # Measured over the SECOND HALF of the phase: the latch guarantees it
+            # SETTLES instead of sliding, not that gravity sag is zero.
             drift = float(np.linalg.norm(measured_dpos))
             spin = float(np.linalg.norm(measured_drot))
             settled = float(
@@ -2373,15 +2020,8 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
                     f"{math.degrees(settled_spin):.2f} deg after settling with the sticks "
                     "centred -- the idle joint latch is not holding"
                 )
-            # The whole-phase bound gets the carriage's stopping distance added to
-            # it, and ONLY when the carriage was actually moving into this phase.
-            # The rail is a 0.25 m/s axis carrying a 6 kg robot: releasing the
-            # trigger re-bases its target onto the measured position immediately,
-            # but a position drive still needs about three ticks to arrest it, and
-            # it coasts ~13 mm doing so. That is the drive, not the latch -- and the
-            # settled-half check above, which stays at 1 mm, is the assertion that
-            # actually guarantees the latch holds. Measured: 13.29 mm total, of
-            # which 0.49 mm in the settled half.
+            # Adds the carriage's stopping distance, only if it was moving: the rail
+            # coasts briefly after release, which is the drive, not the latch.
             coasting = 0.0
             if abs(start_rail - controller.last_rail_position) > 1e-4:
                 coasting = 0.06 * controller.rail_speed
@@ -2397,12 +2037,8 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
                     f"FAIL: +X tracked only {tracked:.2f} of the commanded travel; the arm "
                     "cannot keep up with --gamepad-pos-sensitivity at this velocity limit"
                 )
-            # Direction is only assertable where the stick axes ARE world axes.
-            # In "tool" the sticks command the end-effector's own body frame, so
-            # forward is wherever the tool is pointing -- at the top-down home
-            # pose that is not world +X, and expecting it to be is a bug in the
-            # expectation, not in the arm. "base" is world by definition, and
-            # "tool-yaw" coincides with it at the -90 degree home yaw by design.
+            # Direction is only assertable where the stick axes ARE world axes: in
+            # "tool" the sticks command the body frame, so forward is not world +X.
             if ARGS.gamepad_frame == "tool":
                 print(
                     "[parol6_teleop]   (direction not asserted: --gamepad-frame tool "
@@ -2442,29 +2078,13 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
                     f"{max_rot_lead:.4f} rad against a {ARGS.lead_limit} cap"
                 )
         if name == "steer_out":  # A11: the arm still responds after the stall
-            # Asserted on RESPONSIVENESS, not on direction, and the distinction is
-            # the finding. The B601's measured failure without the target re-base
-            # was the arm "simply ceasing to respond" -- the target parked against
-            # the leash cap, every further push adding to something unreachable,
-            # no way back. That is what must not happen, and it is what this
-            # checks: a sustained push still produces motion, and the solve is
-            # healthy again.
-            #
-            # Commanded DIRECTION is deliberately not asserted. The over-drive can
-            # throw a square arm right across its workspace (measured: a +X
-            # over-drive that ended 0.42 m in -X, having swung joint1 round), and
-            # from wherever it lands, "back along the stick" is not necessarily
-            # toward where it came from. Direction is printed so a genuine
-            # inversion would still be visible.
+            # Asserted on RESPONSIVENESS, not direction: a sustained push must still
+            # produce motion rather than the arm "ceasing to respond" against the leash cap.
             moved = float(np.linalg.norm(measured_dpos))
             along = float(np.dot(measured_dpos, np.array([-1.0, 0.0, 0.0])))
             responded = moved / expected_norm if expected_norm > 1e-9 else 0.0
-            # Thresholded on absolute motion, not on a fraction of commanded. The
-            # over-drive is chaotic -- across runs it left the arm at min_sv
-            # 2.3e-06, 6.9e-04 and 4.2e-02 -- so the fraction recovered varies
-            # widely (0.32 to 1.00) while the thing being tested does not. Lockup
-            # is ~zero motion, so 10 mm against a ~125 mm command separates
-            # "responds" from "ceased to respond" without tracking the noise.
+            # Thresholded on absolute motion, not a fraction of commanded: the
+            # over-drive is chaotic, so the fraction recovered varies widely.
             healthy = controller.solver.last_success or controller.last_ik_error < 1e-2
             if moved < 0.010 or not healthy:
                 failures.append(
@@ -2487,13 +2107,8 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
                 "a stalled lead must be retired, not merely capped"
             )
         if name == "joint1_limit":  # A8
-            # A sustained sideways push must end against joint1's limit, and the
-            # controller must SAY so. The point is not that saturating is bad --
-            # it is the hardware, joint1 stops at +-97.4 degrees -- but that on a
-            # square arm a saturated joint is a lost DOF that imitates a
-            # singularity, and the operator needs the two told apart. If this
-            # phase ever stops saturating, the schedule is no longer reaching the
-            # limit and the assertion has quietly stopped testing anything.
+            # Must end against joint1's limit with the controller SAYING so: a
+            # saturated joint on a square arm imitates a singularity otherwise.
             if controller.last_saturated_joints == 0:
                 failures.append(
                     "FAIL: a 150-tick sideways push did not saturate any joint; the "
@@ -2508,13 +2123,8 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
                 )
 
         if name in ("+rail", "-rail"):  # A12
-            # Three separate claims, and reporting them together is the point --
-            # CLAUDE.md's "report FK error, joint error and tool error separately"
-            # lesson, applied to the axis this time. The carriage has to move, the
-            # TOOL has to move with it, and it has to go the way it was asked.
-            # Any one alone can pass while the axis is wrong: the solver is free to
-            # answer a slide with arm joints (rail still, tool moves), and a sign
-            # error moves both, in perfect agreement, backwards.
+            # Three separate claims: the carriage moves, the TOOL moves with it, and
+            # it goes the way asked. Any one alone can pass while the axis is wrong.
             sign = 1.0 if name == "+rail" else -1.0
             rail_moved = controller.last_rail_position - start_rail
             end_world = np.asarray(
@@ -2522,9 +2132,8 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
             )
             world_moved = end_world - start_world
             commanded = sign * controller.rail_speed * phase_dt
-            # World +Y, which is the counter's own length. Asserted in WORLD terms
-            # on purpose: the solver frame cannot see a sign error in the mount's
-            # yaw, and the operator lives in world.
+            # Asserted in WORLD terms: the solver frame cannot see a sign error in
+            # the mount's yaw.
             along = float(world_moved[1]) * sign
             across = float(np.linalg.norm(world_moved[[0, 2]]))
             if abs(rail_moved) < 0.5 * abs(commanded):
@@ -2577,35 +2186,11 @@ def _run_scripted_test(world, controller, robot, tool, mount, dof_names) -> int:
         f"{worst_residual * 1000:.1f} mm)",
         flush=True,
     )
-    # Conditioning, split at the deliberate abuse. Gating the WHOLE sweep against
-    # SINGULARITY_FLOOR would be asserting that a square 6-DOF arm cannot be driven
-    # into a singularity, which is false and is not something this controller
-    # claims: jam the stick past the reach envelope and the elbow straightens.
-    # (It is also load-flaky -- how far the over-drive gets depends on the dt the
-    # wall clock hands each tick.) What must hold is that ordinary driving stays
-    # well conditioned, and that the arm is still steerable afterwards.
+    # Conditioning, split at the deliberate abuse: min_sv is reported, never gated,
+    # since a square 6-DOF arm can legitimately be driven into a singularity.
     stall_index = next(i for i, (n, _, _) in enumerate(schedule) if n == "stall_+X")
     normal_sv = min(phase_min_svs[:stall_index])
     stall_sv = min(phase_min_svs[stall_index:])
-    # Reported, not gated -- the same position the controller takes, and for the
-    # same reason. SINGULARITY_FLOOR is parol6_probe's threshold for certifying a
-    # *static* grasp cell; a transient dip while slewing is a different claim.
-    #
-    # **This arm measures much better conditioned than the Arctos, and the reason
-    # is its own smallness.** That one passes through 1.7e-03 in ordinary driving
-    # and reaches 4.8e-06 under the over-drive -- both under the floor. Measured
-    # here: 3.97e-02 ordinary and 3.58e-02 over-driven, both an order of magnitude
-    # ABOVE it. The PAROL6's working annulus is only 0.21 m deep and its reach
-    # 0.3565 m, so the leash and the target re-base retire an over-drive long
-    # before the elbow can straighten into a singularity -- the envelope defends
-    # the conditioning. Do not read that as this controller being safer than the
-    # Arctos's; it is the same controller on a shorter arm.
-    #
-    # Still reported and not gated, because the *policy* is what is being kept:
-    # a square chain can be driven into a singularity, and gating the whole sweep
-    # would assert otherwise. What IS gated is the behaviour that would actually be
-    # wrong -- the tracked fraction and direction on +X, and responsiveness after
-    # the stall.
     print(
         f"[parol6_teleop] worst min_sv: {normal_sv:.3e} under ordinary driving, "
         f"{stall_sv:.3e} under the deliberate over-drive "
@@ -2702,10 +2287,8 @@ def main() -> int:
 
     physx_scene = None
     if ARGS.spill:
-        # PBD runs on the GPU or not at all. Authored here and read back after
-        # World(), which overwrites it from its own physics device -- see below.
-        # Only under --spill: every recorded number on this path was taken on the
-        # default device and none of them should move because a flag exists.
+        # PBD runs on the GPU or not at all; World() overwrites this from its own
+        # physics device (see below), so it is only authored under --spill.
         physx_scene = PhysxSchema.PhysxSceneAPI.Apply(physics_scene.GetPrim())
         physx_scene.CreateEnableGPUDynamicsAttr().Set(True)
         physx_scene.CreateBroadphaseTypeAttr().Set("GPU")
@@ -2748,22 +2331,12 @@ def main() -> int:
     for _ in range(8):
         simulation_app.update()
 
-    # The stick heading is projected onto "the horizontal plane" of the SOLVER's
-    # root frame, and the tool floor is a world height. Both are only meaningful
-    # while the mount adds no rotation, so it is asserted rather than assumed.
+    # The stick heading and tool floor are only meaningful while the mount adds no
+    # rotation, so it is asserted rather than assumed.
     verify_mount_frame(stage, mount)
 
-    # **device="cuda" under --spill, and the two settings that come with it.** PBD
-    # particles are GPU-only, and Isaac's World writes the physics device's own
-    # broadphase and GPU-dynamics flags over whatever the stage authored -- so the
-    # device is what has to be right, not the authoring. Enabling it then turns Fabric
-    # on and sets /physics/suppressReadback, and BOTH stop particle positions reaching
-    # USD, which is the only way this reads them. Measured on kitchen_spill_check:
-    # with either one left alone the puddle simulates perfectly and reads back frozen
-    # at its seed, with nothing reporting anything.
-    #
-    # Left entirely alone without --spill, so the default path and every number
-    # recorded on it are untouched.
+    # device="cuda" under --spill: PBD particles are GPU-only, and this also turns
+    # off Fabric and suppressReadback, which otherwise block reading particles from USD.
     world = World(device="cuda") if ARGS.spill else World()
     if ARGS.spill:
         SimulationManager.enable_fabric(False)
@@ -2777,9 +2350,8 @@ def main() -> int:
         raise RuntimeError("Physics timeline did not start")
 
     dof_names = list(robot.dof_names)
-    # Presence, not an exact count. A fitted tool adds its own DOFs -- the SSG-48's
-    # two jaws -- and the controller resolves every index by name, so extra DOFs are
-    # expected rather than an error. What must never pass is a *missing* arm joint.
+    # Presence, not an exact count: a fitted tool adds its own DOFs (the jaws), so
+    # extra DOFs are expected. What must never pass is a *missing* arm joint.
     missing = [name for name in EXPECTED_DOFS if name not in dof_names]
     unexpected = [
         name for name in dof_names if name not in (*EXPECTED_DOFS, *JAW_JOINT_NAMES)
@@ -2795,10 +2367,8 @@ def main() -> int:
     # Measured half of the inert-mount guard. fix_base pins the base, so this
     # carries no tracking error at all and can be asserted sharply.
     base_position, base_orientation = (_as_numpy(v)[0] for v in robot.get_world_poses())
-    # The mount is a pure yaw now, not identity: the arm faces the counter it stands
-    # in front of. Compared allowing q and -q, which are the same rotation -- the
-    # old form dodged that with an elementwise abs() against identity, which does
-    # not generalise to any other angle.
+    # The mount is a pure yaw now, not identity. Compared allowing q and -q, which
+    # are the same rotation.
     expected_quaternion = np.array(mount.mount_quat_wxyz, dtype=np.float64)
     quaternion_error = float(
         min(
@@ -2821,26 +2391,12 @@ def main() -> int:
     )
     mount_rotation = np.array(mount.rotation_matrix, dtype=np.float64)
 
-    # **The action vector is the articulation's own either way** -- rail_joint plus
-    # six arm joints plus the jaws -- which is what a policy trained on these
-    # demonstrations predicts. What --rail-mode changes is who decides the rail's
-    # value, not whether it is in the action.
-    #
-    # 'driven' is the default because 'solved' is measurably worse to drive, and the
-    # reason is a units mismatch rather than anything about this arm: the minimum-
-    # norm IK step minimises ||dq|| over a vector mixing metres and radians, and a
-    # prismatic column is magnitude 1 against this short arm's 0.1..0.35, so the
-    # carriage is the cheapest way to satisfy anything with a world-Y component.
-    # Measured on --axis-check: a swing delivered 96% of itself by sliding the base,
-    # and a pure wrist roll travelled the carriage 81 mm.
+    # --rail-mode changes who decides the rail's value, not whether it is in the
+    # action. 'driven' is default: a minimum-norm IK step treats it as cheap.
     controlled = list(ARM_JOINT_NAMES) if ARGS.rail_mode == "driven" else list(CHAIN_JOINT_NAMES)
     solver = PinocchioArmIK(str(urdf_path), controlled, ee_frame=TOOL_LINK_NAME)
-    # Homing solves the ARM only, with the rail left at its neutral 0. A redundant
-    # chain has a continuum of solutions for one pose, and best_conditioned_grasp
-    # draws random restarts across every controlled limit -- so a 7-DOF home solve
-    # would put the carriage at an arbitrary point of a 2.74 m rail and a different
-    # one every run. Pinning it keeps the home pose reproducible and keeps every
-    # home number comparable with the figures measured before the rail existed.
+    # Homing solves the ARM only, rail at neutral 0, so the home pose stays
+    # reproducible rather than landing at an arbitrary rail position each run.
     home_solver = PinocchioArmIK(
         str(urdf_path), list(ARM_JOINT_NAMES), ee_frame=TOOL_LINK_NAME
     )
@@ -2851,9 +2407,8 @@ def main() -> int:
     world_home = np.array(
         [home_x, home_y, mount.surface_z + ARGS.home_height], dtype=np.float64
     )
-    # Into the SOLVER's frame -- rotated, not just offset. base_link is yawed to
-    # face the counter, so a bare subtraction gives a point mirrored about the
-    # mount, which the solver answers with a plausible pose in the wrong place.
+    # Into the SOLVER's frame -- rotated, not just offset: base_link is yawed, so a
+    # bare subtraction mirrors the point about the mount.
     tcp_local = mount_rotation.T @ (world_home - np.array(mount.root_position, dtype=np.float64))
     home_tcp_offset = (
         tcp_offset_vector(flange) if ARGS.tool_point == "tcp" else np.zeros(3, dtype=np.float64)
@@ -2894,11 +2449,8 @@ def main() -> int:
             )
         )
     )
-    # Through home_solver and the ARM vector that produced it. `solver` controls a
-    # different set in --rail-mode driven (six joints, not seven), and handing it the
-    # 7-wide q_home there silently zips the rail's 0.0 onto joint1 and shifts every
-    # angle down one -- which read as a 26 mm solver FK error against a home pose the
-    # arm was in fact reaching to 0.4 mm.
+    # Through home_solver and the ARM vector, not `solver`: in --rail-mode driven it
+    # controls six joints not seven, and a 7-wide q_home there shifts every angle down one.
     fk_error = float(
         np.linalg.norm(home_solver.forward(q_arm_home).translation - local_home)
     )
@@ -2924,18 +2476,14 @@ def main() -> int:
 
     cube_prim = None
     if cube_info is not None:
-        # Both read off PhysX, not off the authoring: a mass that never reached the
-        # engine and a collider it silently discarded are the two ways this cube can
-        # be wrong, and neither reports itself. See verify_grasp_cube().
+        # Both read off PhysX, not the authoring: a mass or collider that never
+        # reached the engine would not report itself otherwise. See verify_grasp_cube().
         cube_prim = RigidPrim(cube_info.prim_path, reset_xform_op_properties=False)
         cube_mass = float(np.atleast_2d(_as_numpy(cube_prim.get_masses()))[0][0])
         cube_position = _as_numpy(cube_prim.get_world_poses()[0])[0]
         print(verify_grasp_cube(cube_info, cube_mass, cube_position), flush=True)
-        # The arithmetic the operator needs to actually pick it up, spelled out
-        # because two of its three terms are measured numbers that live in other
-        # files. The floor is applied to the FLANGE (parol6_gamepad.step()), and in a
-        # top-down pose the fingertip plane hangs the TCP offset below it -- so the
-        # 0.080 m top-down floor does not stand between these jaws and the surface.
+        # The floor is applied to the FLANGE; in a top-down pose the fingertip plane
+        # hangs the TCP offset below it, so the top-down floor may not bind here.
         cube_config = cube_info.config
         floor_point_z = tool_floor - float(np.linalg.norm(home_tcp_offset))
         binding = (
@@ -2978,9 +2526,8 @@ def main() -> int:
             f"{'on' if readback else 'OFF'}",
             flush=True,
         )
-        # All three read back off the live scene rather than trusted. Each one alone is
-        # enough to leave the puddle simulating somewhere this cannot see it, and none
-        # of them reports itself -- see verify_particles_are_live.
+        # Read back off the live scene rather than trusted: none of these report
+        # themselves if wrong. See verify_particles_are_live.
         liquid = read_particle_positions(stage)
         seeded = [
             point
@@ -3055,12 +2602,8 @@ def main() -> int:
                 flush=True,
             )
 
-    # Where the Arctos reads its jaw endpoints back off the live articulation --
-    # a never-before-driven prismatic pair being exactly the shape of the six cases
-    # this project has found of authored physics never reaching PhysX -- there is
-    # nothing equivalent to check here: this articulation is six arm joints and no
-    # gripper. The corresponding read-back for this arm is the joint *rename*, and
-    # parol6_sim_check.py asserts that against PhysX.
+    # The corresponding read-back for this arm is the joint *rename*; parol6_sim_check.py
+    # asserts that against PhysX.
 
     controller = Parol6GamepadController(
         robot,
@@ -3081,11 +2624,8 @@ def main() -> int:
         command_frame=ARGS.gamepad_frame,
         tool_point=ARGS.tool_point,
         gamepad_override=(
-            # --auto-clean is a placeholder here and is replaced by an
-            # AutonomyGamepad a few lines below: that one needs the controller
-            # (for the measured tool and the homed rotation), so it cannot exist
-            # yet. Passing it stops the constructor reaching for a physical pad
-            # this path does not use.
+            # --auto-clean is a placeholder, replaced by an AutonomyGamepad below
+            # once the controller it needs exists; stops the constructor reaching for a real pad.
             ScriptedGamepadStub([])
             if (ARGS.scripted_test or ARGS.axis_check or ARGS.auto_clean)
             else None
@@ -3094,15 +2634,12 @@ def main() -> int:
     auto_source = None
     co_drive = None
     if ARGS.co_drive:
-        # The operator keeps the REAL pad. HandoverSource returns None whenever no
-        # plan is running, which the controller already reads as "the stick branch
-        # drives" -- so shared control needs no mode inside the control law.
+        # The operator keeps the REAL pad; HandoverSource returns None whenever no
+        # plan is running, which the controller reads as "the stick branch drives".
         handover = HandoverSource()
         controller.absolute_pose_source = handover
-        # Leashed for the same reason the scripted path is: a handed-in waypoint is
-        # coarse, and the leash turns it into a rate-limited approach rather than a
-        # full-speed slew. It costs the operator nothing -- their own branch is the
-        # stick one, which this flag does not touch.
+        # Leashed so a handed-in waypoint becomes a rate-limited approach, not a
+        # full-speed slew. Costs the operator nothing on their own stick branch.
         controller.leash_absolute_target = True
         co_drive = _CoDrive(
             ARGS.co_drive_file, handover, mount, _sponge_config(), spill_watch, controller
@@ -3126,9 +2663,8 @@ def main() -> int:
             )
         )
         for index, patch in enumerate(spill_configs):
-            # The stroke is derived per patch from that patch's own seeded footprint,
-            # which is why the carriage position is baked into the SpillConfig rather
-            # than applied here.
+            # Derived per patch from that patch's own seeded footprint, which is why
+            # the carriage position is baked into the SpillConfig rather than applied here.
             stroke = stroke_for(
                 patch.mount_at_patch(mount), patch, sponge_config, press_depth_m=press_depth
             )
@@ -3148,33 +2684,22 @@ def main() -> int:
             plan,
             mount_rotation=mount.rotation_matrix,
             root_position=mount.root_position,
-            # The grasp orientation the arm was homed into. Held for the whole plan:
-            # wiping never needs the wrist to turn, and a constant rotation keeps the
-            # orientation floor constant so a descent cannot be clamped by a rotation
-            # the plan did not intend.
+            # The grasp orientation the arm was homed into, held for the whole plan
+            # since wiping never needs the wrist to turn.
             solver_rotation=controller.target_rotation.copy(),
             # Position AND rotation: the rotation is the wrist term of the staged
             # descent's alignment gate.
             measured_pose=controller.measured_tool_pose,
-            # The interpolated segments count their ticks in physics steps, and this
-            # is the only place that knows the step. Passing it keeps parol6_autonomy
-            # importable without a SimulationApp.
+            # Keeps parol6_autonomy importable without a SimulationApp.
             physics_dt=float(world.get_physics_dt()),
         )
         controller.absolute_pose_source = auto_source
         controller.gamepad = AutonomyGamepad(auto_source)
-        # See the absolute branch in parol6_gamepad.step(): this turns a coarse
-        # waypoint into a rate-limited approach, which is what makes a stroke safe
-        # to write as five poses instead of ninety-six.
+        # Turns a coarse waypoint into a rate-limited approach, safe to write as
+        # five poses instead of ninety-six.
         controller.leash_absolute_target = True
-        # **Does the sponge's authored 36 mm width reach PhysX?** It is a unit Cube
-        # with a NON-UNIFORM scale op, and verify_sponge checks only its mass and
-        # resting position -- so a collider that fell back to a uniform scale would
-        # compose, weigh right, sit right, and silently be 90 mm wide, which the
-        # 47.4 mm jaw gap cannot straddle. This project has found five cases of
-        # authored physics never reaching PhysX; a scaled primitive collider is
-        # exactly that shape. Probed at +-25 mm, outside a 36 mm width and inside a
-        # 90 mm one.
+        # Does the sponge's authored 36 mm width reach PhysX? A collider fallen back
+        # to uniform scale would silently be 90 mm wide; probed at +-25 mm to check.
         _sx, _sy, _sz = sponge_config.world_position(mount)
         try:
             _query = get_physx_scene_query_interface()
@@ -3185,9 +2710,8 @@ def main() -> int:
                     0.002, (_sx, _sy + _dy, _sz), lambda h: (_found.append(h.rigid_body), True), False
                 )
                 _hits.append([b for b in _found if "Sponge" in str(b)])
-            # _hits[0] is the CONTROL: a probe at the sponge's own centre must hit,
-            # or a "clear" at the flanks means the query is broken, not the collider
-            # narrow. Same shape as kitchen_spill_check's --dry-run.
+            # _hits[0] is the CONTROL: a "clear" at the flanks alone would mean the
+            # query is broken, not the collider narrow.
             _wide = any(_hits[1:])
             print(
                 f"[parol6_teleop] sponge collider probe at +-25 mm in Y: "
@@ -3198,13 +2722,8 @@ def main() -> int:
         except Exception as _err:  # a probe must never take the run down
             print(f"[parol6_teleop] sponge collider probe unavailable: {_err}", flush=True)
 
-        # **Is the gap BETWEEN the jaws actually open to PhysX?** The SSG-48 carries
-        # an SDF collider (parol6_gripper.author_sdf_collision, resolution 256), and
-        # an SDF represents a mesh's VOLUME -- if the opening between the fingers is
-        # not resolved, or the source mesh is not watertight there, the gripper is a
-        # solid block to physics and can never straddle anything. It would instead
-        # come to rest on top of whatever it is reaching for, which is exactly the
-        # symptom. Probed in the middle of the pad span, which is air.
+        # Is the gap BETWEEN the jaws actually open to PhysX? An unresolved SDF
+        # collider would be a solid block, resting on top of whatever it reaches for.
         try:
             _tcp_world = controller.to_world(controller.target_translation)
             _mid = (
@@ -3225,12 +2744,8 @@ def main() -> int:
         except Exception as _err:
             print(f"[parol6_teleop] jaw-opening probe unavailable: {_err}", flush=True)
 
-        # **The finger separation PhysX actually has**, at the commanded-open jaw
-        # value. MEASURED_TIP_GAP_M (0.0474) is a measurement off the *simplified*
-        # finger STL and is what SpongeConfig's width is validated against; the
-        # collider is an SDF of the real mesh. If the two disagree, a sponge that
-        # passes validation still will not fit, and the symptom is the gripper
-        # resting on top of it.
+        # The finger separation PhysX actually has, at commanded-open: the SDF
+        # collider can disagree with MEASURED_TIP_GAP_M, which validation trusts.
         try:
             _jaw_prims = {
                 _n: RigidPrim(
@@ -3253,24 +2768,8 @@ def main() -> int:
         except Exception as _err:
             print(f"[parol6_teleop] jaw separation probe unavailable: {_err}", flush=True)
 
-        # **The jaws close along `flange.normal`, NOT along `flange.spread`.** This
-        # check asserted `spread` for the whole life of the file and it is the reason
-        # no autonomous grasp ever succeeded.
-        #
-        # `flange_frame()` builds `spread` as a *deterministic reference
-        # perpendicular* -- whichever of world X/Y is least parallel to the approach
-        # axis -- and its own comment says "without jaws this pins the roll of a grasp
-        # pose and nothing else; a grafted gripper replaces it with a real one". The
-        # SSG-48 was grafted and nothing replaced it, so `spread` has no relationship
-        # to the hardware. The real closing axis is upstream's `jaw_axis`, authored
-        # tool-local (0, 1, 0) and asserted at build time, which lands on `normal`.
-        #
-        # Measured, driving the arm by hand: with the CLOSING axis on world Y the
-        # grasp lifts the sponge (+57 mm against a commanded 60). With `spread` on
-        # world Y -- what this check used to demand -- the closing axis is on world X,
-        # so the jaws try to shut across the sponge's 90 mm length through a 47.363 mm
-        # opening, strike its sides and push it over. That tipping was measured and
-        # blamed on the sponge's 2.5 aspect ratio; the aspect ratio was innocent.
+        # The jaws close along `flange.normal`, NOT `flange.spread` -- asserting
+        # `spread` here was why no autonomous grasp ever succeeded.
         _mount_rotation = np.asarray(mount.rotation_matrix, dtype=np.float64)
 
         def _closing_axis_world() -> np.ndarray:
@@ -3281,10 +2780,7 @@ def main() -> int:
         _closing = _closing_axis_world()
         if abs(_closing[1]) < abs(_closing[0]):
             # Self-correcting rather than merely loud: the homed roll is not
-            # reproducible run to run (two identical launches measured 28.3 deg
-            # apart), so a fixed --home-yaw cannot be relied on to land this right.
-            # Quarter turn about the tool's own approach axis, which moves the
-            # closing axis and leaves the top-down approach untouched.
+            # reproducible run to run, so a fixed --home-yaw can't be relied on.
             controller.target_rotation = controller.target_rotation @ rodrigues_exp(
                 np.asarray(flange.approach, dtype=np.float64) * (math.pi / 2.0)
             )
@@ -3413,27 +2909,12 @@ if __name__ == "__main__":
     try:
         code = main()
     except BaseException:
-        # Print it HERE. Left to propagate, the traceback is swallowed whole by
-        # simulation_app.close() below and the run ends silently at exit 0 -- which
-        # is how this file's first run looked like "the app started and stopped".
+        # Print it HERE: left to propagate, simulation_app.close() below swallows
+        # the traceback whole and the run ends silently at exit 0.
         traceback.print_exc()
         code = 1
-    # Flush, then exit WITHOUT calling simulation_app.close(). Measured on the
-    # sibling parol6_sim_check.py:
-    #
-    #   raise SystemExit(1) after close()  -> process exits 0
-    #   os._exit(1)         after close()  -> process exits 0
-    #   os._exit(1)         before close() -> process exits 1
-    #
-    # simulation_app.close() does not return -- Kit tears the process down from
-    # inside it and sets the status itself -- so anything after it is dead code.
-    # CLAUDE.md records the neighbouring trap, that close() turns a raised
-    # exception into exit 0; it is broader than that, and does the same to an
-    # ordinary non-zero return. Without this, --scripted-test cannot fail, which
-    # for a check whose whole point is that it asserts would be worse than useless.
-    #
-    # The flush is the other half: CLAUDE.md records that closing the app can drop
-    # buffered stdout, and os._exit skips atexit handlers, so nothing else will.
+    # Flush and exit WITHOUT calling simulation_app.close(): it does not return and
+    # tears the process down at exit 0 regardless, taking buffered stdout with it.
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(code)

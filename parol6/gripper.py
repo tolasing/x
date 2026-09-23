@@ -1,99 +1,5 @@
 """The SSG-48 gripper on the PAROL6 flange, repaired into an actuable description.
-
-Upstream ships this gripper and it is **not** what this repo previously recorded.
-``CLAUDE.md`` and ``robots/parol6/SOURCE.md`` both described it as "published
-separately under Apache-2.0" with links ``gripper`` + prismatic ``jaw1``/``jaw2``.
-Measured against the pinned revision, all three of those are wrong:
-
-===========================  =================================================
-recorded                     actually shipped
-===========================  =================================================
-Apache-2.0, separate repo    **MIT**, the same pinned ``PAROL6-ROS2-MOVEIT``
-                             checkout ``parol6_asset`` already fetches
-``gripper``/``jaw1``/        ``tool_body`` / ``tool_left_jaw`` /
-``jaw2``/``tcp``             ``tool_right_jaw`` / ``tool_tcp``
-prismatic jaws at +-0.024    **every joint is** ``type="fixed"``
-===========================  =================================================
-
-So this is a repair module in the shape of ``parol6_robot``, not the graft that
-file's docstring anticipated. Upstream is explicit about why, and the reason does
-not apply here: its header says the jaws are "visualization-only" and fixed because
-"a movable joint here would need a live position from ``/joint_states``" that its
-ros2_control layer never publishes -- the SSG-48 is driven over a serial gripper bus
-through ``rbt.tool_action()``, outside ros2_control entirely. In Isaac Sim there is
-no such split: a PhysX drive *is* the actuator, so the jaws have to be real DOFs or
-they cannot close at all.
-
-## The four repairs
-
-1. **The two jaw joints become ``prismatic``**, which is what makes them actuable.
-   Their axis and travel come from ``jaw_axis_*`` and ``jaw_travel``, xacro
-   properties upstream **declares and then never references** -- dead data in a file
-   whose joints are fixed, and exactly the numbers needed here.
-2. **The jaw axes get opposite signs**, and this one had to be measured. Upstream
-   gives both jaws an identity origin and one shared axis property, so converting
-   them naively drives both the same way: the gripper would slide sideways instead
-   of closing, with no error anywhere. See ``JAW_SIGNS`` for the mesh measurement
-   that settles which is which.
-3. **Inertials are authored**, because upstream has none at all -- no ``<mass>``,
-   no ``<inertia>``, on any of the four links. The vendor's published 400 g is
-   distributed across the three solid links by their own **mesh volume**, and the
-   inertia tensors are integrated over the meshes rather than approximated. A link
-   with no inertial is not a massless link, it is a link whose mass the importer
-   invents.
-4. **Mesh URIs are resolved here**, against the tool mesh root rather than the
-   arm's. Both roots answer to the identical ``package://parol6/meshes/`` prefix and
-   each holds only half the files, so this cannot be left to
-   ``parol6_robot._rewrite_mesh_uris``: pointing the gripper at the arm's root
-   fails by silently missing meshes. See ``parol6_asset.TOOL_MESH_ROOT_TRAP``.
-
-Note what is *not* repaired: the link names. Upstream's ``tool_*`` names collide
-with nothing, so unlike the arm's ``L1..L6`` -- which named both a link and a joint
-and broke this repo's resolve-by-name rule -- they are kept as published.
-
-## The measured geometry, and why the fingertip gap is the load-bearing number
-
-All four links attach to ``L6`` with an identity origin, so every mesh coordinate is
-already in the flange frame and can be read directly:
-
-=========================  ====================================================
-quantity                   measured
-=========================  ====================================================
-body extent along -Z       0 .. -0.0671 m (hangs 67 mm off the flange)
-jaw extent along -Z        -0.0543 .. -0.1052 m
-``tool_tcp``               -0.105 m, i.e. the fingertip plane -- upstream's own
-jaw centroids              left -0.0314 m, right +0.0311 m in Y
-**fingertip gap**          **0.0474 m**
-=========================  ====================================================
-
-That gap is what pins the sign convention. It matches the vendor's published
-**48 mm stroke**, so the meshes are authored **fully open** and each jaw travels
-*inward* -- left along +Y, right along -Y -- from 0 to ``jaw_travel``. Get that
-backwards and the jaws open through each other to a 96 mm gap while reporting
-perfectly healthy joint positions.
-
-``tool_tcp`` at -0.105 m is also the answer to a question this branch has carried as
-an assumption: ``parol6_probe.flange_frame()`` reports ``offset = 0.0`` because there
-was no tool to measure, and ``parol6_teleop_math.tcp_offset_vector()`` returns the
-zero vector for the same reason. With the gripper fitted that offset is upstream's
-0.105 m along the approach axis, measured rather than assumed.
-
-## What is assumed here, and it is a short list
-
-* **The jaw drive velocity.** The vendor publishes speed as a 0-255 command mapping
-  to 40..80000 ticks/s with no metres-per-second anywhere, so ``jaw_velocity_m_s``
-  is this project's number.
-* **The mass distribution**, though not the total. 400 g is published; splitting it
-  by mesh volume assumes uniform density, which understates the body -- it contains
-  a BLDC motor and gearing while the jaws are printed solids. The *total* and the
-  centre of mass are what the statics need, and both are close to right; the split
-  is stated rather than hidden.
-* **The grip force as a joint effort.** The vendor's 5-80 N is a force at the
-  fingertip; using 80 N as the prismatic effort limit treats the jaw drive as ideal.
-
-Not assumed, and worth saying because the Arctos branch's equivalent was: the
-travel, the axis, the TCP offset and the total mass are all published or measured.
-"""
+Upstream ships it non-actuable -- every tool joint is ``fixed`` -- since its driver bypasses ros2_control."""
 
 from __future__ import annotations
 
@@ -135,11 +41,8 @@ TOOL_JOINT_NAMES = ("tool_body_joint", RIGHT_JAW_JOINT, LEFT_JAW_JOINT, "tool_tc
 SOLID_TOOL_LINKS = (TOOL_BODY_LINK, TOOL_LEFT_JAW_LINK, TOOL_RIGHT_JAW_LINK)
 TOOL_LINK_NAMES = (*SOLID_TOOL_LINKS, TOOL_TCP_LINK)
 
-# **Measured, not chosen.** The jaw meshes are mirrored about the flange's YZ plane
-# with centroids at -0.0314 m (left) and +0.0311 m (right), and the fingertip gap is
-# 0.0474 m -- the vendor's 48 mm stroke -- so the authored pose is fully OPEN and
-# closing moves each jaw toward the centreline. Upstream's single shared jaw_axis
-# property cannot express that; these signs are the repair.
+# Measured, not chosen: the meshes are authored fully OPEN, so each jaw's sign
+# points it inward toward the centreline when closing.
 JAW_SIGNS = {LEFT_JAW_JOINT: +1.0, RIGHT_JAW_JOINT: -1.0}
 
 # Published by Source Robotics (source-robotics.github.io/SSG48-gripper-docs).
@@ -150,38 +53,14 @@ VENDOR_GRIP_FORCE_MAX_N = 80.0
 
 # Measured off ssg48_finger_{left,right}_simplified.stl at the fingertip band.
 MEASURED_TIP_GAP_M = 0.0474
-# Where the jaw meshes start and stop along the flange's -Z, from the table in this
-# module's docstring. The span between them is the band that can actually hold
-# something: material inside the jaws but above their root is between the fingers
-# and not between the PADS. Constants rather than prose because
-# ``parol6_scene.GraspCubeConfig`` sizes a grasp target against them, and a number
-# quoted only in a docstring is one the next mesh revision will not re-derive.
+# Where the jaw meshes start/stop along the flange's -Z; the span between them is
+# the band between the PADS, not just between the fingers.
 MEASURED_JAW_ROOT_Z_M = -0.0543
 MEASURED_JAW_TIP_Z_M = -0.1052
 MEASURED_JAW_PAD_SPAN_M = MEASURED_JAW_ROOT_Z_M - MEASURED_JAW_TIP_Z_M
 
-# **How deep an object can actually go in, which is NOT the pad span above.**
-#
-# ``MEASURED_JAW_PAD_SPAN_M`` is the finger mesh's own Z-extent -- how much *finger*
-# there is. It says nothing about how far a block can be inserted between the
-# fingers, because the gripper BODY hangs into that space. Slicing
-# ``ssg48_body_simplified.stl`` inside the slot (|y| <= 23.5 mm):
-#
-#     x band (mm)      body underside z (mm)    insertion available (mm)
-#     +-0 .. 5         -67.05                   38.18   <- the central drive boss
-#     +-5 .. 15         -8.00                   97.23
-#     +-15 .. 35       -53.80                   51.43
-#
-# Anything crossing the tool's X centreline meets the boss, so 38.18 mm is the real
-# limit for a block like the sponge. The 51.43 mm off-centreline figure is the
-# coincidence that made the 50.9 mm pad span *look* like a grip depth.
-#
-# **Substituting one for the other made every legal sponge ungraspable**, because
-# ``SpongeConfig.protrusion`` was ``height - pad_span``, so the insertion it demanded
-# was 50.90 mm for ANY height -- 12.72 mm more than exists. Five autonomous grasps
-# failed on a pose that could not be reached. Same class as the COM-vs-origin
-# Jacobian substitution CLAUDE.md records: two real measurements of two different
-# things, swapped.
+# How deep an object can actually go in, which is NOT the pad span above: the
+# body's central drive boss blocks anything on the tool's X centreline to 38.18 mm.
 MEASURED_USABLE_GRIP_DEPTH_M = -MEASURED_JAW_TIP_Z_M - 0.06705
 # What to design against. Six millimetres under the boss, so a grasp that arrives a
 # little low does not drive the object into it.
@@ -206,10 +85,8 @@ class Ssg48Config:
     # PUBLISHED.
     total_mass_kg: float = VENDOR_MASS_KG
     grip_force_n: float = VENDOR_GRIP_FORCE_MAX_N
-    # Seat the gripper on the far face of the parent link's casting instead of at
-    # the link origin. None = measure it off whichever mesh the arm actually uses
-    # (the right answer, see REPAIR 5); a float forces a specific offset, and 0.0
-    # reproduces upstream's identity attachment for an A/B.
+    # Seat the gripper on the far face of the parent link's casting. None measures
+    # it off the mesh (see REPAIR 5); 0.0 reproduces upstream's identity attachment.
     mount_offset_m: float | None = None
     # ASSUMED -- the vendor publishes jaw speed only as a 0-255 command code.
     jaw_velocity_m_s: float = 0.05
@@ -236,9 +113,7 @@ class Ssg48Config:
         raise ValueError(f"{link_name!r} carries no mesh")
 
 
-# --------------------------------------------------------------------------------
 # Mesh mass properties
-# --------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -253,12 +128,7 @@ class MassProperties:
 
 def _read_binary_stl(path: Path) -> np.ndarray:
     """Triangle vertices of a binary STL, shape ``(n, 3, 3)``.
-
-    Both this repo's arms ship STL meshes and neither ships mass properties, so the
-    reader is deliberately minimal: an 80-byte header, a triangle count, then 50
-    bytes per facet. ASCII STL is rejected rather than silently mis-read, which is
-    what parsing its header as a count would do.
-    """
+    Binary only; ASCII STL is rejected rather than silently mis-read."""
     raw = path.read_bytes()
     if raw[:5].lower().lstrip().startswith(b"solid") and b"facet normal" in raw[:512]:
         raise RuntimeError(f"{path} is ASCII STL; this reader handles binary STL only")
@@ -282,19 +152,7 @@ def _read_binary_stl(path: Path) -> np.ndarray:
 
 def mass_properties(path: Path) -> MassProperties:
     """Volume, centroid and inertia of a closed mesh, by tetrahedron decomposition.
-
-    Each triangle ``(a, b, c)`` forms a tetrahedron with the origin. With
-    ``D = det[a b c]`` the signed volume is ``D / 6``, the first moment is
-    ``D / 24 * (a + b + c)``, and the second-moment matrix integrates to
-
-        integral x (x^T) dV = D / 120 * (a a^T + b b^T + c c^T + s s^T),  s = a + b + c
-
-    which follows from ``integral u^2 = 1/60`` and ``integral u v = 1/120`` over the
-    unit simplex. The inertia tensor is then ``trace(M) I - M`` shifted to the
-    centroid. Derived rather than recalled, and
-    ``tests/test_parol6_gripper.py`` checks it against an analytic cube -- the same
-    guard ``crease_normals()`` carries for the same reason.
-    """
+    Derived rather than recalled; checked against an analytic cube in tests."""
     tris = _read_binary_stl(path)
     a, b, c = tris[:, 0, :], tris[:, 1, :], tris[:, 2, :]
     det = np.einsum("ij,ij->i", a, np.cross(b, c))
@@ -324,14 +182,7 @@ def mass_properties(path: Path) -> MassProperties:
 
 def solid_mass_properties(config: Ssg48Config) -> dict[str, tuple[float, MassProperties]]:
     """Per-link ``(mass_kg, properties)``, the vendor total split by mesh volume.
-
-    The vendor's 400 g is fact; the split is not. Uniform density understates the
-    body, which holds a BLDC motor and gearing while the jaws are printed solids --
-    stated here rather than buried, and the reason the *total* is what gets asserted
-    against PhysX downstream. Deliberately not a density override, for the reason
-    ``CLAUDE.md`` records against ``CableConfig.segment_mass``: a density silently
-    re-derives the mass the moment the geometry changes.
-    """
+    The 400 g total is fact; the uniform-density split understates the body."""
     props = {
         name: mass_properties(SOURCE_TOOL_MESH_DIR / f"{config.mesh_name(name)}.stl")
         for name in SOLID_TOOL_LINKS
@@ -343,37 +194,12 @@ def solid_mass_properties(config: Ssg48Config) -> dict[str, tuple[float, MassPro
     }
 
 
-# --------------------------------------------------------------------------------
 # Expanding upstream's macro
-# --------------------------------------------------------------------------------
 
 
 def seating_offset(robot: ElementTree.Element, approach: np.ndarray) -> float:
     """How far the parent link's own casting extends along the approach axis.
-
-    **Repair 5, and it exists because upstream's tool and arm descriptions are two
-    different revisions.** ``parol6_with_tools.xacro`` attaches every tool link to
-    ``L6`` with an *identity* origin, which is correct against the ``L6.STL`` sitting
-    beside it in the source package -- a 976-triangle disc occupying z +0.011..+0.024,
-    entirely on the far side of the origin from the tool. This repo builds its arm
-    from the committed colcon **install** tree instead, whose ``L6.STL`` is a
-    different part: 5762 triangles spanning z -0.0761..-0.0360, i.e. straight down
-    the approach axis where the gripper goes.
-
-    Grafted at identity, the two solids overlap by **31 mm** -- measured, not
-    inferred: over z -0.036..-0.067 both meshes occupy the same x/y. It renders as an
-    extra body poking out of the gripper, and it makes the collision geometry at the
-    wrist meaningless (PhysX tolerates it only because self-collision is off).
-
-    Measuring the parent's own mesh rather than hardcoding a number is what keeps
-    this honest in both directions: on the install-tree arm it returns ~0.0761, and
-    on a source-tree rebuild it returns 0.0, which is exactly upstream's identity
-    attachment. So the same code is right for either revision.
-
-    Consequence to be clear about: the TCP is then ``offset + 0.105`` from ``L6``,
-    not upstream's published 0.105. That published figure is measured from *their*
-    ``L6``, and this arm does not have that ``L6``.
-    """
+    Repair 5: measured, since this repo's install-tree ``L6`` mesh differs from upstream's."""
     approach = np.asarray(approach, dtype=np.float64)
     approach = approach / np.linalg.norm(approach)
     parent = robot.find(f"./link[@name='{TOOL_PARENT_LINK}']")
@@ -405,15 +231,7 @@ def _macro_element(root: ElementTree.Element) -> ElementTree.Element:
 
 def _substitute(text: str, bindings: dict[str, str]) -> str:
     """Replace every ``${name}`` from ``bindings``, iterating to a fixed point.
-
-    **This is a property substituter, not xacro.** It handles exactly the one
-    feature upstream's tool macros use -- ``${name}`` against literal
-    ``<xacro:property>`` values and the macro's own params -- and raises on anything
-    left over, so a future upstream that reaches for ``${expr}`` arithmetic, a
-    conditional or a nested macro fails loudly here instead of producing a URDF that
-    is quietly missing geometry. The Arctos needed no xacro binary either, for the
-    narrower reason that its includes could simply be dropped.
-    """
+    A property substituter, not xacro: it raises on anything left unresolved."""
     for _ in range(8):
         replaced = re.sub(r"\$\{(\w+)\}", lambda m: bindings.get(m.group(1), m.group(0)), text)
         if replaced == text:
@@ -450,11 +268,7 @@ def _bindings(macro: ElementTree.Element, config: Ssg48Config) -> dict[str, str]
 
 def _assert_published_numbers(bindings: dict[str, str]) -> None:
     """Fail loudly if upstream's travel or TCP offset moved under us.
-
-    Both are transcribed into module constants that ``parol6_probe`` and
-    ``parol6_teleop_math`` build on, so an upstream change has to be noisy -- the
-    same guard ``UPSTREAM_JOINT_LIMITS_RAD`` carries for the arm's limits.
-    """
+    Both feed module constants downstream code builds on."""
     travel = float(bindings["jaw_travel"])
     if abs(travel - UPSTREAM_JAW_TRAVEL_M) > 1e-9:
         raise RuntimeError(
@@ -508,11 +322,7 @@ def _apply_mount_offset(
     elements: tuple[ElementTree.Element, ...], approach: np.ndarray, offset: float
 ) -> None:
     """Shift every tool joint's origin along the approach axis by ``offset``.
-
-    All four, not just the body: upstream hangs the jaws and the TCP frame off the
-    parent link directly rather than off ``tool_body``, so offsetting only the body
-    would leave the jaws behind at the flange and silently break the grip geometry.
-    """
+    All four, not just the body: the jaws and TCP hang off the parent link directly."""
     if offset <= 0.0:
         return
     approach = np.asarray(approach, dtype=np.float64)
@@ -529,11 +339,7 @@ def _apply_mount_offset(
 
 def expand_ssg48(config: Ssg48Config | None = None) -> tuple[ElementTree.Element, ...]:
     """Upstream's macro, expanded and repaired, as ``<link>``/``<joint>`` elements.
-
-    Ready to append to the arm's ``<robot>``. Every repair listed in the module
-    docstring happens here, so a caller cannot get the unrepaired version by
-    accident.
-    """
+    Every repair happens here, so a caller cannot get the unrepaired version."""
     config = config or Ssg48Config()
     ensure_parol6_asset()
     root = ElementTree.parse(SSG48_XACRO).getroot()
@@ -606,17 +412,7 @@ def graft_onto(
     robot: ElementTree.Element, config: Ssg48Config | None = None
 ) -> tuple[int, float]:
     """Append the repaired gripper to an arm ``<robot>``. Returns ``(links, offset)``.
-
-    Grafted at the *description* level rather than onto a composed stage, which is
-    the rule ``bench_robot`` established for the rail and for the same reason: a
-    joint authored into a live articulation does not reach PhysX, and ``omni.physx``
-    picks its own articulation root regardless.
-
-    The returned offset is the seating distance repair 5 measured -- see
-    ``seating_offset()``. It is returned rather than logged so the caller can report
-    the *effective* TCP distance, which is this plus upstream's 0.105 m and is not a
-    number any constant in this module holds.
-    """
+    Grafted at the description level: a joint authored onto a live articulation never reaches PhysX."""
     config = config or Ssg48Config()
     if robot.find(f"./link[@name='{TOOL_PARENT_LINK}']") is None:
         raise RuntimeError(
@@ -684,33 +480,21 @@ def main() -> int:
             print(f"[ssg48] joint {element.get('name'):24s} {element.get('type'):10s}{extra}")
     return 0
 
-# PhysX's signed-distance-field collision, and what it is for here. A convex hull
-# of a gripper finger fills in the very concavity the finger grips with: the pad
-# face, the relief behind it and the gap between the two jaws all disappear into
-# one solid wedge, so the jaws report contact before they touch and hold an object
-# on a surface that is not the one modelled. SDF keeps the mesh's own shape,
-# which is the whole reason PhysX added it for robotic grasping.
-#
-# 256 is PhysX's own default and the resolution Isaac's grasping samples use. It is
-# the one knob worth having: the SDF is baked at first physics start and cached, so
-# raising it costs load time and memory rather than per-step cost.
+# A convex hull of a gripper finger fills in the concavity it grips with, so the
+# jaws would report contact before they touch; SDF keeps the mesh's own shape.
+
+# PhysX's own default; baked at first physics start and cached, so raising it
+# costs load time rather than per-step cost.
 SDF_RESOLUTION = 256
-# The importer pairs every link with a second, "guide"-purpose instance carrying the
-# collision APIs, named after the MESH rather than the link. So the mesh stems are
-# what identifies them, and they are read out of the URDF rather than transcribed.
+# The importer names each link's collision-carrying instance after the MESH, not
+# the link, so mesh stems are read out of the URDF rather than transcribed.
 SDF_COLLISION_APPROXIMATION = "sdf"
 CONVEX_HULL_APPROXIMATION = "convexHull"
 
 
 def sdf_collision_mesh_stems(urdf_path: "Path | str") -> tuple[str, ...]:
     """Mesh stems of the gripper's solid links, read out of the derived URDF.
-
-    The three ``SOLID_TOOL_LINKS`` are the ones with geometry to collide with;
-    ``tool_tcp`` is a frame and has none. Read rather than hardcoded because the
-    importer names its collision prims after the mesh FILE, so a mesh rename
-    upstream would otherwise silently stop matching and leave the gripper on convex
-    hulls with nothing reporting it.
-    """
+    Read rather than hardcoded: the importer names collision prims after the mesh file."""
     robot = ElementTree.parse(str(urdf_path)).getroot()
     stems: list[str] = []
     for link_name in SOLID_TOOL_LINKS:
@@ -733,23 +517,7 @@ def author_sdf_collision(
     resolution: int = SDF_RESOLUTION,
 ) -> tuple[str, ...]:
     """Put the gripper's colliders on a signed distance field. Returns what changed.
-
-    **The importer gives every link a convex hull**, which is the right default for
-    the arm's own links and the wrong one for a gripper: a hull of a jaw is a solid
-    wedge with the pad relief and the finger gap filled in, so the jaws collide on a
-    surface the mesh does not have. Both fingers and the body are switched, which is
-    what "the entire gripper" means -- the body is what an object is pressed back
-    against once the jaws close on it.
-
-    **Edited in ``payloads/instances.usda``, not on the composed stage, and that is
-    forced rather than stylistic.** The importer marks every link's geometry
-    ``instanceable = true``, so on a composed stage these prims are instance proxies
-    and cannot carry an over at all. It is the same trap ``stl_normals`` records for
-    the geometry payload, arriving by a different route.
-
-    Raises if it matches nothing. A silent no-op here looks exactly like success --
-    the scene composes, the jaws still collide, and they collide on a hull.
-    """
+    Edited in ``payloads/instances.usda``: composed instance proxies cannot carry an over."""
     from pxr import PhysxSchema, Usd, UsdPhysics
 
     layer_path = Path(usd_file_path).parent / "payloads" / "instances.usda"
@@ -769,10 +537,8 @@ def author_sdf_collision(
             continue
         collision = UsdPhysics.MeshCollisionAPI(prim)
         collision.CreateApproximationAttr().Set(SDF_COLLISION_APPROXIMATION)
-        # The real schema, not a bare token. CLAUDE.md records the Coffee_Mug_A01
-        # bug and upstream's own copy of it: an approximation asked for through an
-        # unschematized custom attribute is one PhysX never reads, and this project
-        # has now found six cases of authored physics silently not arriving.
+        # The real schema, not a bare token: an approximation set through an
+        # unschematized custom attribute is one PhysX silently never reads.
         sdf = PhysxSchema.PhysxSDFMeshCollisionAPI.Apply(prim)
         sdf.CreateSdfResolutionAttr().Set(int(resolution))
         touched.append(str(prim.GetPath()))

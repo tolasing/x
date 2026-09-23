@@ -1,96 +1,13 @@
-"""The PAROL6 work cell: the arm bolted flat to a work surface. No rail, no cable.
-
-Stage-D of the PAROL6 evaluation, and the same cell shape as the Arctos's: the arm
-bolts to the surface it works on and reaches **above** it. The B601 needs a linear
-rail because ``joint2``/``joint3`` cap at an upper bound of 0 and it cannot descend
-to its own base plane, so it has to stand on a carriage above the table and reach
-down past it. Neither of the other two arms has that problem.
-
-**But this arm has the reach-below problem in its most extreme form yet, and it
-changes the cell rather than merely constraining it.** Measured over 400k sampled
-configurations of the derived URDF:
-
-| arm    | reach below its own mounting plane |
-|--------|------------------------------------|
-| B601   | -0.363 m                           |
-| Arctos | -0.140 m                           |
-| PAROL6 | **+0.026 m** -- it never gets there |
-
-The PAROL6's flange cannot reach *down to* its own base plane, let alone below it.
-For a flat-bolted arm that is harmless in the way that matters -- nothing it works
-on is below the surface it stands on -- but it means the work surface is a hard
-floor with roughly 60 mm of dead band above it, and a workpiece has to present
-grabbable material above that. It also rules this arm out of the B601's rail
-carriage geometry outright, where the mount sits 57 mm above the work surface.
-
-## The working area is a half-annulus, and a bounding box is badly wrong here
-
-``arctos_scene.in_work_zone()`` already warns that a bounding box is not the
-reachable set, because the reachable set is an annulus and the box's corners sit
-outside it. On this arm that is true *and* there is a second cut, much larger, that
-the Arctos does not have:
-
-**``joint1`` is limited to +-1.7 rad (97.4 deg), so the arm cannot turn to face
-anything behind itself.** The zero pose points along world +X and the joint angle
-*is* the azimuth, exactly (measured: ``joint1 = -1.70 rad`` puts the flange at
-azimuth -97.40 deg). Grasps stop solving a little inside that, at about +-80 deg,
-where the wrist can no longer make the orientation as well as the position:
-
-    azimuth  -180 -160 -140 -120 -100  -80  -60  -40  -20   +0  +20 ... +80 +100 ...
-    solves      .    .    .    .    .    Y    Y    Y    Y    Y    Y  ...   Y    .
-
-So the reachable set is a **half-annulus in front of the arm**, and
-``in_work_zone()`` applies an azimuth test as well as the radius and the box. Any
-two of the three alone hand out points the arm cannot reach.
-
-## The mount is measured, and so is what it cannot do
-
-Gridding the tabletop for a range of mount positions, at several grasp heights,
-top-down and level (they agree to within a cell):
-
-| mount x   | reachable x (h=0.10) | reachable y  | cells solved |
-|-----------|----------------------|--------------|--------------|
-| -0.20     | -0.23 .. +0.07       | -0.31..+0.29 | 42/525       |
-| -0.15     | -0.17 .. +0.13       | -0.31..+0.29 | 44/524       |
-| **-0.10** | **-0.11 .. +0.19**   | -0.31..+0.29 | **45/524**   |
-| -0.05     | -0.05 .. +0.25       | -0.31..+0.29 | 45/524       |
-| 0.00      | +0.01 .. +0.31       | -0.31..+0.29 | 44/524       |
-| +0.05     | +0.07 .. +0.37       | -0.31..+0.29 | 42/525       |
-
-**Read the first column, not the last.** The reachable x-span is ~0.30 m wide at
-every mount and simply slides with the mount: the arm reaches from about its own
-axis to 0.30 m in front, and essentially nothing behind, because behind is past
-``joint1``. Coverage peaks at -0.10 and -0.05, but by two or three cells, which is
-noise at this grid size.
-
-``-0.10`` is shipped for the same reason the Arctos uses it: it centres the
-half-annulus on the table's depth, keeping the working area clear of both edges.
-
-**What no mount achieves is covering the table's 0.762 m depth.** The Arctos does
-(0.584 m reach); this arm reaches 0.3565 m to a bare flange and covers about 0.30 m
-of the depth wherever it is bolted. That is not a mount to be tuned, it is the arm,
-and ``Parol6MountConfig`` therefore does **not** carry the Arctos's
-``reach_margin_x >= 0`` assertion -- which would reject every mount on this table
-and read as a configuration error rather than as the measurement it is. What it
-asserts instead is that the working area actually lands on the table.
-
-Quote the working **area**, not a percentage: the packing table is 2.4736 m long
-and this arm reaches 0.36 m, so a coverage percentage says almost nothing about the
-arm and almost everything about the table.
-
-USD imports are function-local so ``Parol6MountConfig`` can be imported and
-unit-tested on plain Python before a ``SimulationApp`` exists, the rule
-``BenchRailConfig``, ``CableConfig`` and ``ArctosMountConfig`` all follow.
-"""
+"""The PAROL6 work cell: the arm bolted flat to a work surface, facing a kitchen counter and sink.
+``in_work_zone()`` applies four tests; any three alone hand out points the arm cannot reach."""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
 
-# The work surface is the kitchen counter now, not the packing table. The
-# counter's own footprint is what the mount and work-zone checks below are
-# against; COUNTER_* are read straight out of the scene file.
+# The work surface is the kitchen counter, not the packing table; COUNTER_* are
+# read straight out of the scene file.
 from parol6.kitchen_scene import COUNTER_TOP_Z, SINK_BASIN_Z, is_over_the_sink
 from parol6.rail import (
     COUNTER_BACK_X,
@@ -110,9 +27,8 @@ PAROL6_ROOT = "/World/Parol6"
 
 COUNTER_DEPTH = COUNTER_FRONT_X - COUNTER_BACK_X
 
-# Measured by sampling 400k configurations of the derived URDF (parol6/probe.py),
-# relative to base_link. The radial figure is to the **bare flange**; the vendor's
-# 0.400 m is quoted with the standard gripper fitted, and there is no gripper here.
+# Measured by sampling 400k configurations of the derived URDF. Radial figure is
+# to the bare flange; the vendor's 0.400 m assumes the standard gripper fitted.
 MAX_RADIAL_REACH_M = 0.3565
 MAX_HEIGHT_ABOVE_BASE_M = 0.4721
 # Positive. See the module docstring -- this arm never reaches its own base plane.
@@ -124,9 +40,8 @@ JOINT1_LIMIT_RAD = 1.7
 # z=+0.10: +-80 deg solve, +-100 deg do not.
 WORK_ZONE_AZIMUTH_RAD = math.radians(80.0)
 
-# Measured working zone at the shipped mount, from parol6/probe.py --footprint:
-# a 0.06 m grid of the table solved at a 0.10 m grasp height. Top-down and level
-# agree cell for cell at this height.
+# Measured working zone at the shipped mount: a 0.06 m grid of the table solved
+# at a 0.10 m grasp height.
 WORK_ZONE_X = (-0.11, 0.19)
 WORK_ZONE_Y = (-0.31, 0.29)
 # ...and the annulus that actually bounds it.
@@ -135,31 +50,20 @@ WORK_ZONE_RADIUS_M = 0.31
 # rather than the Arctos's 0.12: a smaller arm on a smaller base.
 WORK_ZONE_KEEP_OUT_M = 0.10
 
-# The grasp height WORK_ZONE_X/Y were measured at. The floor is real: at +0.06 the
-# reachable x-span narrows to -0.11..+0.13, and at +0.02 nothing solves anywhere,
-# because the flange bottoms out at +0.0261 above the base plane.
+# The grasp height WORK_ZONE_X/Y were measured at. The floor is real: at +0.02
+# nothing solves anywhere, because the flange bottoms out at +0.0261.
 WORK_ZONE_GRASP_HEIGHT_M = 0.10
 
-# **Two different mounts, and they must not be conflated.**
-#
-# MEASURED_MOUNT_* is where the arm stood when WORK_ZONE_X/Y above were swept, so
-# it is what turns that absolute box back into an offset from wherever the arm
-# actually is. It is a property of the measurement and never changes.
-#
-# DEFAULT_MOUNT_* is where the arm stands now: on the rail in front of the counter,
-# read from Parol6RailConfig so the rail hardware and the arm cannot drift apart.
-#
-# These were one constant while the arm sat at the packing table's origin, which is
-# exactly why moving the mount silently shifted the whole work zone with it.
+# Two different mounts, and they must not be conflated: MEASURED_MOUNT_* is where
+# WORK_ZONE_X/Y were swept (fixed); DEFAULT_MOUNT_* is where the arm stands now.
 MEASURED_MOUNT_X = -0.10
 MEASURED_MOUNT_Y = 0.0
 _RAIL = Parol6RailConfig()
 DEFAULT_MOUNT_X = _RAIL.rail_x
 DEFAULT_MOUNT_Y = _RAIL.carriage_y
 DEFAULT_MOUNT_Z = _RAIL.mount_z
-# The arm faces the counter. Its reachable set is a half-annulus about its own +X
-# and on the rail the counter is behind that, so without this the work zone points
-# out into the room. parol6_rail's docstring has the measurement behind the angle.
+# The arm faces the counter; without this the half-annulus work zone would point
+# out into the room instead.
 DEFAULT_MOUNT_YAW_RAD = math.radians(MOUNT_YAW_DEG)
 
 # Chain nesting produced by the URDF importer, rooted at the articulation scope:
@@ -171,28 +75,18 @@ TOOL_LINK = TOOL_LINK_NAME
 @dataclass(frozen=True)
 class Parol6MountConfig:
     """Where the arm is bolted, and the geometry that follows from it.
-
-    The arm no longer stands on the surface it works. It stands on a rail in front
-    of the counter, yawed to face it, so ``surface_z`` is the **counter top** while
-    ``mount_z`` is the rail's mounting plane, and the two are different numbers.
-    """
+    ``surface_z`` (counter top) and ``mount_z`` (rail plane) are different numbers now."""
 
     mount_x: float = DEFAULT_MOUNT_X
     mount_y: float = DEFAULT_MOUNT_Y
     mount_z: float = DEFAULT_MOUNT_Z
-    # The angle the arm is turned through about world Z. Everything mount-relative
-    # below is expressed in the arm's own frame and rotated out through this, which
-    # is the whole reason the work zone still means something once the arm turns.
+    # The angle the arm is turned through about world Z; everything mount-relative
+    # below is rotated out through this so the work zone still means something.
     mount_yaw: float = DEFAULT_MOUNT_YAW_RAD
     # The surface being worked, which is no longer the surface being stood on.
     surface_z: float = COUNTER_TOP_Z
-    # Where the rail's centre sits along world Y. The beam is authored centred on
-    # the origin by build_parol6_rail(), and the counter it matches is symmetric
-    # about it, so this is 0.0 by construction rather than by choice.
-    #
-    # **It is not mount_y.** ``mount_y`` is the SHOULDER, which rides the carriage
-    # and moves during teleoperation; this is the fixed anchor the solver's model
-    # is rooted at. They are equal only while the carriage sits at rail centre.
+    # Where the rail's centre sits along world Y; 0.0 by construction, not choice.
+    # Not mount_y: that's the SHOULDER, which rides the carriage and moves.
     rail_centre_y: float = 0.0
     keep_out_radius: float = WORK_ZONE_KEEP_OUT_M
 
@@ -206,10 +100,8 @@ class Parol6MountConfig:
                 f"keep_out_radius must be in [0, {WORK_ZONE_RADIUS_M}), "
                 f"got {self.keep_out_radius}"
             )
-        # NOT "the mount is on the work surface" -- it deliberately is not any more,
-        # and NOT the Arctos's `reach_margin_x >= 0`, which asserts the arm reaches
-        # the far edge and would reject every mount on this counter. What has to
-        # hold is that the arm can reach some of the counter at all.
+        # NOT the Arctos's `reach_margin_x >= 0`, which would reject every mount on
+        # this counter; what has to hold is that the arm can reach some of it.
         if not self.work_zone_reaches_the_counter:
             raise ValueError(
                 f"mount ({self.mount_x}, {self.mount_y}) yawed "
@@ -222,28 +114,13 @@ class Parol6MountConfig:
     @property
     def mount_position(self) -> tuple[float, float, float]:
         """Where ``base_link`` sits -- the shoulder, on the carriage.
-
-        This is what the work zone is measured about, and with a driven rail it
-        **moves**: the controller rebuilds this config against the live rail joint
-        every tick. For the fixed frame the solver is rooted at, use
-        ``root_position``.
-        """
+        With a driven rail this **moves**; use ``root_position`` for the fixed frame."""
         return (float(self.mount_x), float(self.mount_y), float(self.mount_z))
 
     @property
     def root_position(self) -> tuple[float, float, float]:
         """Where ``rail_base`` goes: the prim's origin and the solver's root.
-
-        ``fix_base=True`` pins the URDF root, which with the rail is ``rail_base``
-        at the rail's centre -- **not** ``base_link``, which rides the carriage
-        below it. Every crossing between the solver's frame and world goes through
-        this, and it stays put while the arm slides.
-
-        Numerically equal to ``mount_position`` while the carriage sits at centre,
-        which is the shipped default. They are separate properties because
-        conflating a fixed frame with a moving one is precisely the bug that
-        ``MEASURED_MOUNT_*`` and ``DEFAULT_MOUNT_*`` were split apart to prevent.
-        """
+        Not ``base_link``, which rides the carriage: this is the fixed anchor."""
         return (float(self.mount_x), float(self.rail_centre_y), float(self.mount_z))
 
     @property
@@ -255,14 +132,7 @@ class Parol6MountConfig:
     @property
     def rotation_matrix(self) -> tuple[tuple[float, float, float], ...]:
         """The mount's world rotation, as rows. A pure yaw about Z.
-
-        The solver's model is rooted at ``base_link``, so a world pose has to be
-        carried into this frame before it is handed over -- position **and**
-        orientation. While the arm was bolted flat facing world +X this was the
-        identity and every call site got away with ``world - mount``; it is not any
-        more, and a world rotation passed through unchanged asks for a pose the arm
-        cannot make, which reads as "no IK solution" rather than as a frame error.
-        """
+        A world pose must be carried into this frame, position **and** orientation."""
         cos_y, sin_y = math.cos(self.mount_yaw), math.sin(self.mount_yaw)
         return (
             (cos_y, -sin_y, 0.0),
@@ -297,11 +167,7 @@ class Parol6MountConfig:
     @property
     def _world_box(self) -> tuple[tuple[float, float], tuple[float, float]]:
         """That box carried out to world axes -- the AABB of the rotated rectangle.
-
-        Reported, and used for reporting only. ``in_work_zone`` tests the box in the
-        arm's own frame instead, because once the mount is yawed the axis-aligned
-        hull of a rotated rectangle is strictly larger than the rectangle.
-        """
+        Reporting only: ``in_work_zone`` tests the box in the arm's own frame instead."""
         low_x, high_x, low_y, high_y = self._local_box
         corners = [
             self.to_world(cx, cy)
@@ -344,20 +210,7 @@ class Parol6MountConfig:
 
     def in_work_zone(self, x: float, y: float) -> bool:
         """Is this world point inside the measured working area?
-
-        **Four conditions, and the azimuth one is this arm's own.** The working
-        area is a half-annulus in front of the arm, so:
-
-        * a bounding-box test alone hands out the box's corners, which are outside
-          the annulus (the Arctos's warning, and it applies here too);
-        * a box-plus-radius test alone hands out everything *behind* the arm, which
-          is the larger error here -- ``joint1`` stops at +-97.4 deg and grasps stop
-          solving at about +-80, so a full half of the annulus is unreachable and a
-          radius test says nothing about it.
-
-        All four are applied in the arm's own frame, which is what keeps them true
-        once the mount is yawed to face the counter.
-        """
+        Four conditions: any three alone would hand out points the arm cannot reach."""
         local_x, local_y = self.to_local(x, y)
         radius = math.hypot(local_x, local_y)
         if not self.keep_out_radius <= radius <= WORK_ZONE_RADIUS_M:
@@ -387,17 +240,7 @@ class Parol6CellInfo:
 
 def link_path(articulation_path: str, link_name: str, *, rail: bool = True) -> str:
     """Absolute prim path of a link, walking the importer's nesting.
-
-    The importer nests by kinematic parent, literally:
-    ``<articulation>/rail_base/base_link/L1/L2/L3/L4/L5/L6``, with a grafted tool's
-    links hanging off ``L6`` as siblings -- ``.../L6/tool_left_jaw`` and so on.
-    Read off the composed stage rather than assumed, both when the jaw links became
-    the first things on this branch to sit below the flange and again when
-    ``rail_base`` became the root and pushed every path below it down a level.
-
-    ``rail=False`` gives the nesting of a ``Parol6UrdfConfig(rail=False)`` build,
-    where ``base_link`` is the root again.
-    """
+    ``rail=False`` gives the nesting without the rail, where ``base_link`` is the root."""
     parts = [articulation_path]
     if rail:
         parts.append(RAIL_LINK_NAME)
@@ -422,19 +265,7 @@ def link_path(articulation_path: str, link_name: str, *, rail: bool = True) -> s
 
 def find_articulation_root(stage: object, root: str = PAROL6_ROOT) -> str:
     """Locate the prim actually carrying ``PhysicsArticulationRootAPI``.
-
-    Not ``base_link``. Measured on this import, exactly as on the Arctos: the URDF
-    importer applies the articulation root to the intermediate ``Geometry`` scope
-    that holds the link hierarchy, so ``Articulation("<root>/Geometry/base_link")``
-    resolves to nothing and fails deep inside pxr with
-    ``Path.IsValidPathString(NoneType)``, which names neither the prim nor the
-    problem -- and ``simulation_app.close()`` then turns the raised exception into
-    exit code 0. Searching for the API rather than guessing a path is both the fix
-    and the thing that survives the next importer layout change.
-
-    There is deliberately no fallback to the guessed path: that would reintroduce
-    the trap with the diagnostic removed.
-    """
+    Not ``base_link``: the importer applies it to an intermediate ``Geometry`` scope."""
     from pxr import UsdPhysics
 
     roots = [
@@ -460,20 +291,7 @@ def find_base_link(stage: object, root: str = PAROL6_ROOT) -> str:
 
 def verify_mount_frame(stage: object, config: Parol6MountConfig | None = None) -> float:
     """Assert the mount adds a pure yaw and nothing else, on the composed stage.
-
-    Was ``verify_mount_is_translation_only``, which asserted a translate op and no
-    rotation at all. That held while the arm was bolted flat to the surface it
-    worked; on the rail it faces the counter, so a rotation is now *required* and
-    the property to guard is that it is a **yaw about world Z** -- no roll, no
-    pitch, and the exact angle the config asked for. Returns the residual.
-
-    Teleoperation reads its stick heading in the solver's root frame and projects
-    it onto "the horizontal plane", which is the world horizontal plane only while
-    the mount's rotation is about Z. The work-zone azimuth test and the tool-height
-    floor rest on the same thing. The direct analogue of the B601's
-    ``controller_pose_to_root()``, which ``CLAUDE.md`` keeps as "the guard that
-    would fire immediately if that joint origin ever picked up a rotation again".
-    """
+    Teleop, the work-zone azimuth test and the tool-height floor all assume this. Returns the residual."""
     from pxr import UsdGeom
 
     config = config or Parol6MountConfig()
@@ -526,17 +344,7 @@ def build_parol6_cell(
     config: Parol6MountConfig | None = None,
 ) -> Parol6CellInfo:
     """Reference the imported PAROL6 and stand it on the work surface.
-
-    Must run before ``World()``/``world.reset()``, like everything else authored
-    onto this stage: a physics tensor view created after PhysX initializes them is
-    invalidated.
-
-    The imported asset's root link is ``base_link`` -- upstream's ``world`` link and
-    its fixed joint are stripped by ``parol6_robot`` -- and its URDF origin is the
-    underside of the base casting, so placing the referenced prim at the mount point
-    and turning it to face the counter is the whole mounting step: no re-posing of
-    inner prims, and no rotation other than the yaw.
-    """
+    Must run before ``World()``/``world.reset()``, like everything else physical."""
     from isaacsim.core.utils.stage import add_reference_to_stage
     from pxr import Gf, Sdf, UsdGeom
 
@@ -591,36 +399,28 @@ def build_parol6_cell(
     return info
 
 
-# --- a graspable payload cube ------------------------------------------------
+# A graspable payload cube
 
 GRASP_CUBE_PATH = "/World/GraspCube"
 GRASP_CUBE_PHYSICS_MATERIAL_PATH = "/World/PhysicsMaterials/GraspCube"
 
-# Clearance left on each side of the cube inside the open jaws. The SSG-48's
-# fingertip gap is a measured 0.0474 m, so a cube sized right up to it would need
-# the arm to place the jaws to a fraction of a millimetre before they would close
-# around it rather than onto it.
+# Clearance left on each side of the cube inside the open jaws, so the arm need
+# not place them to a fraction of a millimetre to close around it.
 GRASP_CUBE_JAW_MARGIN_M = 0.003
 # What fits between the pads, once that margin is taken off both sides.
 MAX_GRASP_CUBE_SIZE_M = MEASURED_TIP_GAP_M - 2.0 * GRASP_CUBE_JAW_MARGIN_M
-# A practicality floor, and unlike the number above it is NOT measured: the jaw
-# tips sit 0.2 mm past the fingertip plane, so gripping a very flat object across
-# its middle asks for the tips at a height the table is already occupying.
+# NOT measured, unlike the number above: the jaw tips sit 0.2 mm past the
+# fingertip plane, so gripping something flatter puts them in the table.
 MIN_GRASP_CUBE_SIZE_M = 0.010
 
 # Mid-annulus and 0.04 m outboard of the teleop home radius, so the operator has a
 # short drive out and down to it rather than starting on top of it.
 DEFAULT_GRASP_CUBE_RADIUS_M = 0.22
-# **Not 0, and the sink is why.** Straight ahead of the arm at this radius is over
-# the basin, where the cube drops 0.164 m instead of resting on the counter. -45
-# swings it onto solid worktop with 0.10 m of margin, still mid-annulus and still
-# well inside the +-80 deg span. It was 0 while the arm stood elsewhere on the
-# counter and pointed the other way; moving the mount moved this with it.
+# Not 0: straight ahead at this radius is over the sink basin, where the cube
+# drops 0.164 m instead of resting on the counter.
 DEFAULT_GRASP_CUBE_AZIMUTH_DEG = -45.0
 
-# Densities to compare a cube against when reporting one. A 1 kg cube that fits
-# these jaws is denser than any of them, which is a fact about the exercise rather
-# than an error -- see GraspCubeConfig.
+# Densities to compare a cube against when reporting one -- see GraspCubeConfig.
 _LEAD_DENSITY = 11340.0
 _OSMIUM_DENSITY = 22590.0
 
@@ -628,63 +428,20 @@ _OSMIUM_DENSITY = 22590.0
 @dataclass(frozen=True)
 class GraspCubeConfig:
     """A free rigid cube on the work surface for the jaws to pick up.
+    Every dimension is set by the gripper's opening, not the cube."""
 
-    **Every dimension here is set by the gripper, not by the cube**, which is the
-    same rule ``cable.ConnectorConfig`` records for the B601's connector boot and
-    the same two failure modes it was sized against -- material the jaws cannot
-    reach, and a body that tips before the arm arrives. A cube does not tip (aspect
-    ratio 1), so only the first one is live here, and it resolves the other way
-    round from the B601's: there the jaws bottomed out 0.040 m above the bench and
-    the target had to be made *tall*, while the SSG-48's fingertip plane reaches the
-    surface with the flange still 0.105 m up, so the constraint is the **opening**.
-
-    ``size`` therefore has to clear ``MEASURED_TIP_GAP_M`` (0.0474 m), and because
-    the jaw pads span ``MEASURED_JAW_PAD_SPAN_M`` (0.0509 m) up from the fingertip
-    plane, anything narrow enough to fit between them is automatically short enough
-    to be held over its whole height. The two measurements do not have to agree like
-    that and it is worth not assuming they still will.
-
-    **The density is absurd on purpose.** 1 kg inside a body the jaws can close on
-    is ~15600 kg/m3, half again the density of lead. That is not a modelling error,
-    it is what the vendor's payload claim means for an object this gripper can hold:
-    the claim is about torque at the flange, and the only way to apply 1 kg of it
-    through a 0.0474 m opening is a proxy. ``density`` reports it rather than hiding
-    it, and nothing here rejects it -- the mass is the experiment.
-
-    Note this cube answers a *different* question from ``parol6_payload.py``, which
-    computes the statics and is the module that can actually falsify the payload
-    claim. Lifting this one exercises the grasp, the jaw drive and the friction,
-    with the effort table's assumed motor torque still upstream of the answer.
-    """
-
-    # 0.030, not the 0.0414 these jaws will nominally close on. Reported from
-    # driving it: a 40 mm cube did not go in.
-    #
-    # **The reason recorded here used to be wrong and is worth keeping corrected.**
-    # It said the tip gap was "the widest point of an opening that narrows further
-    # up". Slicing both finger meshes at 0.25 mm steps says otherwise: the gap is a
-    # CONSTANT 47.363 mm from the fingertip plane up to -60.33 mm, where the back
-    # plates interdigitate and it shuts. Nothing tapers.
-    #
-    # What actually bounds a block is its DEPTH and its YAW. The slot is only open
-    # for 44.90 mm, and the body's central drive screw hangs to -67.05 mm, leaving
-    # 38.18 mm for anything crossing the tool's X centreline. And a square cube's
-    # corners sweep wider than its face as it yaws, which is what "the pads have to
-    # reach past the cube's corners" was groping at.
+    # 0.030, not the 0.0414 these jaws will nominally close on: a 40 mm cube did
+    # not go in, since what bounds a block is its DEPTH and YAW, not the tip gap.
     size: float = 0.030
-    # Explicit, never a density -- CLAUDE.md's standing rule, recorded against
-    # CableConfig.segment_mass: a density silently re-derives the mass the moment
-    # the geometry changes, and here the mass IS the quantity under test.
+    # Explicit, never a density: the mass IS the quantity under test here, and a
+    # density would silently re-derive it the moment the geometry changes.
     mass: float = 1.0
-    # Mount-relative polar placement, because the reachable set is a half-annulus
-    # and this is the parameterisation that can be checked against it. The world
-    # point follows from a mount via world_position().
+    # Mount-relative polar placement, since the reachable set is a half-annulus;
+    # the world point follows from a mount via world_position().
     radius: float = DEFAULT_GRASP_CUBE_RADIUS_M
     azimuth_deg: float = DEFAULT_GRASP_CUBE_AZIMUTH_DEG
-    # The table authors 0.9/0.8 and PhysX combines the two bodies' materials, so
-    # leaving this unauthored would fall back to the engine default on the cube's
-    # side of every contact -- including the one that has to hold 1 kg. CLAUDE.md
-    # records the same gap making the B601's fingers slide off everything.
+    # Authored explicitly: leaving it unauthored falls back to the engine default
+    # on the cube's side of every contact, including the one holding 1 kg.
     static_friction: float = 0.9
     dynamic_friction: float = 0.8
     restitution: float = 0.0
@@ -743,11 +500,7 @@ class GraspCubeConfig:
     @property
     def grasp_height(self) -> float:
         """Where the fingertip plane should sit, above the work surface.
-
-        The cube's own mid-height. Unlike the B601's connector -- whose grasp band
-        had to clear a 0.040 m gripper floor and so sat off-centre -- nothing stops
-        the SSG-48 reaching a cube's centreline, so the centreline is what it uses.
-        """
+        The cube's own mid-height: nothing stops the SSG-48 reaching the centreline."""
         return 0.5 * float(self.size)
 
     @property
@@ -785,18 +538,7 @@ def build_grasp_cube(
     config: GraspCubeConfig | None = None,
 ) -> GraspCubeInfo:
     """Author a free rigid cube resting on the work surface, for the jaws to lift.
-
-    Must run before ``World()``/``world.reset()``, like everything else physical on
-    this stage: a physics tensor view created after PhysX initializes them is
-    invalidated.
-
-    **No contact offset is authored**, deliberately. CLAUDE.md records the measured
-    trap -- a contact offset under PhysX's minimum has the collider silently
-    discarded, and the body free-falls through the table with no error anywhere --
-    and the same table records that authoring none at all lands correctly. So the
-    engine default stands, and ``verify_grasp_cube()`` reads the settled height back
-    because that failure is silent by construction.
-    """
+    No contact offset is authored: one under PhysX's minimum discards the collider silently."""
     from pxr import Gf, Sdf, UsdGeom, UsdPhysics, UsdShade
 
     mount = mount or Parol6MountConfig()
@@ -867,16 +609,7 @@ def verify_grasp_cube(
     tolerance_m: float = 0.005,
 ) -> str:
     """Assert the authored cube reached PhysX, and is resting where it was put.
-
-    Pure, so ``tests/test_parol6_scene.py`` can drive it: the caller supplies the
-    read-backs off the live ``RigidPrim`` and this decides what they mean.
-
-    Both checks exist because this project has now found **six** cases of authored
-    physics silently never reaching PhysX, and this cube is the shape of two of
-    them at once. The mass is one authored attribute standing in for the whole
-    experiment. The height is the discarded-collider trap: an ignored collider
-    produces no error, no warning and a body 219 m down after 400 steps.
-    """
+    Pure, so ``tests/test_parol6_scene.py`` can drive it with read-backs off ``RigidPrim``."""
     config = info.config
     if abs(float(measured_mass) - config.mass) > 1e-4:
         raise RuntimeError(

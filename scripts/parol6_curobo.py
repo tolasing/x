@@ -1,47 +1,5 @@
-"""Drive the rail-mounted PAROL6 to a target dragged in the Isaac Sim viewport.
-
-This is the cuRobo path, and it is the first motion *planner* on this branch.
-Every other path here -- gamepad, VR, autonomy -- runs ``PinocchioArmIK``, a
-per-tick damped-least-squares solve. That is a reactive controller: it has no
-notion of obstacles and cannot route around the counter, the sink or the arm's
-own rail hardware. cuRobo plans a collision-aware trajectory instead, which is
-what makes "drop a target anywhere and let it work out how to get there"
-possible at all.
-
-Run it, drag ``/World/target`` in the viewport, let go, and the arm plans and
-executes a path to it::
-
-    /isaac-sim/python.sh scripts/parol6_curobo.py
-
-**Requires the ``x-curobo`` Docker profile**, the way ``--gamepad`` requires
-``x-isaaclab``. cuRobo is a source build against a CUDA 12.8 toolchain that the
-plain ``x-base`` image does not carry -- see ``docker/Dockerfile.curobo``.
-
-Deliberately a separate entrypoint rather than a flag on ``parol6_teleop.py``:
-that file is already 4400 lines and 66 flags, and none of the numbers recorded
-against its ``--scripted-test`` should be able to move because cuRobo exists.
-Nothing here is imported by it, and nothing here imports Isaac Lab.
-
-**The rail is in the planned chain.** ``configs/curobo/parol6.yml`` gives cuRobo
-seven joints -- ``rail_joint`` plus ``joint1..joint6`` -- against a 6-DOF task,
-so the chain is redundant and the carriage is the planner's to move. Without it
-the arm reaches a half-annulus 0.10..0.31 m deep and +-80 deg wide about its own
-shoulder, and a target dragged anywhere else is simply unreachable; with it the
-arm services the counter's whole 3.02 m. ``--pin-rail`` is the A/B.
-
-CLAUDE.md's "Redundancy plus a prismatic joint: the minimum-norm step picks the
-rail" is the standing warning against exactly this, and it is answered rather
-than ignored: that finding is about an unweighted minimum-norm step, and this
-config prices the rail explicitly (``cspace_distance_weight``). Whether the price
-is right is an empirical question, so ``--plan-check`` reports carriage excursion
-on every goal and ``--rail-weight`` overrides it.
-
-Modes that need neither a stage nor cuRobo run in seconds, because no
-``SimulationApp`` is constructed for them at all:
-
-    --print-retract     solve and print the measured retract_config
-    --fit-spheres       fit collision spheres to the STL meshes and verify them
-"""
+"""Drive the rail-mounted PAROL6 to a target dragged in the Isaac Sim viewport, via cuRobo's collision-aware planner.
+Plans the 7-DOF chain including the rail, pricing it explicitly via ``cspace_distance_weight``; requires the ``x-curobo`` Docker profile."""
 
 from __future__ import annotations
 
@@ -58,20 +16,15 @@ sys.path.insert(0, str(REPO_ROOT))
 
 CUROBO_CONFIG = REPO_ROOT / "configs" / "curobo" / "parol6.yml"
 
-# The draggable goal. Same path the sibling isaac-cobot project uses and the same
-# one Isaac Sim's own cuMotion examples use, so anything that already knows to
-# look for a target prim finds this one.
+# The draggable goal; same path other cuRobo/cuMotion tooling already looks for.
 TARGET_PRIM_PATH = "/World/target"
-# A second, visual-only marker at the MEASURED tool point. CLAUDE.md records a
-# session lost to a debug line that printed the flange while the waypoints
-# commanded the TCP, 105 mm apart; showing both is cheaper than trusting either.
+# A second, visual-only marker at the MEASURED tool point -- flange and TCP are
+# 105 mm apart, and showing both is cheaper than trusting either.
 TCP_MARKER_PATH = "/World/target_measured"
 
 TARGET_SIZE_M = 0.04
-# The ghost gripper's tint. Green when the last plan succeeded, red when it did
-# not -- and red is the common case, not an edge case: the reachable set is a
-# half-annulus with a keep-out radius and an azimuth limit, so most of the counter
-# is not plannable from where the carriage happens to be.
+# The ghost gripper's tint: green on a planned goal, red otherwise -- red is the
+# common case, since most of the counter sits outside the reachable half-annulus.
 GOAL_COLOUR_OK = (0.15, 0.75, 0.30)
 GOAL_COLOUR_FAIL = (0.90, 0.20, 0.15)
 # Translucent enough to read as a goal rather than as a second robot, opaque
@@ -240,8 +193,7 @@ def _parse_args() -> argparse.Namespace:
 ARGS = _parse_args()
 
 # simulation_app.close() can tear the process down hard enough to drop buffered
-# stdout -- CLAUDE.md records it swallowing every PASS line of a completed run and
-# leaving it looking like an early return.
+# stdout, so line-buffer it now.
 sys.stdout.reconfigure(line_buffering=True)
 
 # --print-retract and --fit-spheres touch no stage, so they pay no Isaac Sim
@@ -302,11 +254,8 @@ HOME_YAW_DEG = -90.0
 HOME_YAW_NUDGE_DEG = (0.0, 5.0, -5.0, 10.0, -10.0)
 
 
-# --------------------------------------------------------------------------
-# Small frame helpers. The arm is yawed 180 degrees to face the counter, and
-# CLAUDE.md records that being load-bearing here where the B601 asserts the same
-# conversion inert -- so every crossing goes through one place.
-# --------------------------------------------------------------------------
+# Small frame helpers -- the arm is yawed 180 degrees, so every world<->root
+# crossing goes through one place.
 
 
 def _as_numpy(value) -> np.ndarray:
@@ -354,12 +303,7 @@ def world_to_root(
     mount: Parol6MountConfig, position, rotation: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     """A world pose in the solver's root (``rail_base``) frame.
-
-    **Rotated, not just offset.** ``base_link`` is yawed 180 degrees to face the
-    counter, so a bare subtraction gives a point mirrored about the mount, which a
-    solver answers with a plausible pose in the wrong place -- the exact wording
-    ``parol6_teleop`` uses at its own homing conversion, for the same reason.
-    """
+    Rotated, not just offset: ``base_link`` is yawed 180 degrees, so a bare subtraction would give a point mirrored about the mount."""
     mount_rotation = np.asarray(mount.rotation_matrix, dtype=np.float64)
     root = np.asarray(mount.root_position, dtype=np.float64)
     local = mount_rotation.T @ (np.asarray(position, dtype=np.float64) - root)
@@ -376,22 +320,12 @@ def root_to_world(
     return world, mount_rotation @ np.asarray(rotation, dtype=np.float64)
 
 
-# --------------------------------------------------------------------------
 # The config, and the two path traps that come with it
-# --------------------------------------------------------------------------
 
 
 def load_robot_cfg(*, rail_weight: float | None = None, locked_rail: float | None = None) -> dict:
     """``configs/curobo/parol6.yml``, with its paths resolved to absolute.
-
-    **This resolution is not optional and its absence is silent.** cuRobo's own
-    loader joins ``urdf_path``/``asset_root_path`` against
-    ``curobo.util_file.get_assets_path()`` and ``collision_spheres`` against
-    ``get_robot_configs_path()`` -- both inside cuRobo's *install* -- with no
-    repo-relative resolution anywhere. Left alone it looks inside its own package
-    and reports a missing file that is sitting right here. The config file says so
-    too; this is the code that honours it.
-    """
+    cuRobo's own loader resolves these paths against its OWN install, not repo-relative, so left alone it reports a missing file that is sitting right here."""
     from curobo.util_file import load_yaml
 
     if not CUROBO_CONFIG.is_file():
@@ -416,11 +350,8 @@ def load_robot_cfg(*, rail_weight: float | None = None, locked_rail: float | Non
             "Generate them with:  parol6_curobo.py --fit-spheres"
         )
 
-    # **The config and the code must not drift.** Both name the same links and the
-    # same DOF ordering, from two files, and a rename on one side is silent on the
-    # other: cuRobo would happily plan to a frame that no longer exists under that
-    # name, or order a joint vector that no longer matches the articulation. This
-    # repo's rule is one source per number; where that is impossible, check.
+    # The config and the code name the same links/DOF order from two files; a
+    # rename on one side is silent on the other, so check rather than assume.
     if kinematics["ee_link"] != TCP_LINK_NAME:
         raise SystemExit(
             f"{CUROBO_CONFIG.name} plans to ee_link '{kinematics['ee_link']}' but "
@@ -441,12 +372,8 @@ def load_robot_cfg(*, rail_weight: float | None = None, locked_rail: float | Non
         print(f"[parol6_curobo] rail cspace_distance_weight overridden to {rail_weight}")
 
     if locked_rail is not None:
-        # --pin-rail: take the rail out of the optimised set by locking it where
-        # the carriage actually stands. Locked at a MEASURED value, not at 0 --
-        # locking it at the model's neutral would plan every pose for a robot
-        # parked at rail centre, which is the same staleness CLAUDE.md records
-        # PinocchioArmIK.set_fixed_joint existing to prevent (a missing sync there
-        # read as a 364.6 mm solver-frame residual).
+        # --pin-rail locks the rail at its MEASURED position, not 0 -- locking it
+        # at the model's neutral would silently plan every pose from rail centre.
         kinematics["lock_joints"][RAIL_JOINT_NAME] = float(locked_rail)
         print(f"[parol6_curobo] --pin-rail: rail_joint locked at {locked_rail:+.4f} m")
 
@@ -460,18 +387,12 @@ def planned_joint_names(robot_cfg: dict) -> list[str]:
     return [name for name in kinematics["cspace"]["joint_names"] if name not in locked]
 
 
-# --------------------------------------------------------------------------
 # --print-retract
-# --------------------------------------------------------------------------
 
 
 def solve_home(urdf_path: Path, mount: Parol6MountConfig):
     """The arm's shipped home pose, solved the way ``parol6_teleop.main()`` does.
-
-    Returns ``(q_arm, min_sv, roll, tcp_local, fk_error_m)``. The arm only: the
-    rail is pinned at 0 because a redundant home solve would put the carriage at
-    an arbitrary point of a 2.74 m rail and a different one every run.
-    """
+    Returns ``(q_arm, min_sv, roll, tcp_local, fk_error_m)``; the rail is pinned at 0 so a redundant solve doesn't park the carriage arbitrarily."""
     from parol6.arm_ik import PinocchioArmIK
 
     flange = flange_frame(urdf_path)
@@ -487,9 +408,8 @@ def solve_home(urdf_path: Path, mount: Parol6MountConfig):
     solver = PinocchioArmIK(str(urdf_path), list(ARM_JOINT_NAMES), ee_frame=TOOL_LINK_NAME)
     home_yaw = math.radians(HOME_YAW_DEG)
     for nudge in HOME_YAW_NUDGE_DEG:
-        # The roll that equals the cell's own azimuth has no solution -- CLAUDE.md
-        # records that costing a whole 84-cell sweep once. Nudging clears the band
-        # and changes the conditioning not at all.
+        # The roll equal to the cell's own azimuth has no solution; nudging clears
+        # the band without changing the conditioning.
         roll = home_yaw + math.radians(nudge)
         local_home = tool_from_tcp(rotation_fn(roll, flange), tcp_local, offset)
         q_arm, min_sv = best_conditioned_grasp(
@@ -538,19 +458,12 @@ def print_retract() -> int:
     return 0
 
 
-# --------------------------------------------------------------------------
 # --fit-spheres
-# --------------------------------------------------------------------------
 
 
 def link_collision_meshes(urdf_path: Path, link_names) -> dict[str, str]:
     """Absolute mesh path per link, read off the derived URDF.
-
-    Every ``<collision>`` in the derived URDF has an IDENTITY origin (checked
-    below rather than assumed), so mesh coordinates ARE link coordinates and a
-    sphere fitted to the mesh needs no transform to land in the link frame. That
-    is the assumption the whole sphere file rests on, so it is asserted here.
-    """
+    Assumes every ``<collision>`` origin is IDENTITY (asserted below), so mesh coordinates are link coordinates with no transform needed."""
     import xml.etree.ElementTree as ET
 
     root = ET.parse(urdf_path).getroot()
@@ -582,14 +495,7 @@ def link_collision_meshes(urdf_path: Path, link_names) -> dict[str, str]:
 
 def fit_spheres() -> int:
     """Fit collision spheres to the real meshes, verify the fit, write the YAML.
-
-    Hand-authored spheres are exactly the guessing this repo forbids, and they
-    matter more than most numbers here: they ARE what the collision check tests.
-    The CR5 config this project shipped before says of its own spheres that they
-    were "roughly proportioned using the joint offsets ... NOT fit to the actual
-    collision mesh geometry" -- a placeholder that would silently let the arm plan
-    through the counter.
-    """
+    These spheres ARE what the collision check tests; hand-proportioned ones would silently let the arm plan through the counter."""
     from curobo.geom.sphere_fit import SphereFitType
     from curobo.geom.types import Mesh
     from curobo.util_file import load_yaml
@@ -625,9 +531,8 @@ def fit_spheres() -> int:
         fitted[name] = entries
         total += len(entries)
 
-        # **Verify the fit encloses the mesh.** A sphere set that does not is a
-        # collision check that silently passes through geometry -- the same class
-        # of failure as the contact offset PhysX discarded without a word.
+        # Verify the fit encloses the mesh -- a set that doesn't is a collision
+        # check that silently passes through geometry.
         vertices = np.asarray(mesh.get_trimesh_mesh().vertices, dtype=np.float64)
         centres = np.array([e["center"] for e in entries], dtype=np.float64)
         radii = np.array([e["radius"] for e in entries], dtype=np.float64)
@@ -697,18 +602,12 @@ collision_spheres:
     return 0
 
 
-# --------------------------------------------------------------------------
 # The stage
-# --------------------------------------------------------------------------
 
 
 def build_scene():
     """The PAROL6 kitchen cell, built in ``parol6_teleop.main()``'s exact order.
-
-    That order is not stylistic. CLAUDE.md's standing rule is that everything
-    physics-related is authored **before** ``World()``/``world.reset()``: a physics
-    tensor view created after PhysX initializes them is invalidated.
-    """
+    Order is not stylistic: everything physics-related must be authored before ``World()``/``world.reset()``, or PhysX invalidates the tensor view."""
     import omni.usd
     from isaacsim.core.api import World
     from isaacsim.core.experimental.prims import Articulation, RigidPrim
@@ -783,11 +682,7 @@ def build_scene():
 
 def joint_command(dof_names: list[str], values: dict[str, float]) -> np.ndarray:
     """A full DOF command, filled BY NAME.
-
-    The repo's first convention, and it earns its keep here: ``rail_joint`` lands
-    at DOF 0, ahead of every arm joint, so any index this might have hardcoded
-    moved the day the rail arrived.
-    """
+    ``rail_joint`` sits at DOF 0 ahead of every arm joint, so any hardcoded index would have moved the day the rail arrived."""
     command = np.zeros(len(dof_names), dtype=np.float32)
     for name, value in values.items():
         command[dof_names.index(name)] = value
@@ -796,33 +691,19 @@ def joint_command(dof_names: list[str], values: dict[str, float]) -> np.ndarray:
 
 def measured_tcp(tool, flange) -> tuple[np.ndarray, np.ndarray]:
     """World pose of the TOOL POINT, and of the flange it is measured from.
-
-    Both are returned, and both get labelled wherever they are printed. CLAUDE.md
-    records a session lost to a debug line that reported the flange while the
-    waypoints commanded the TCP -- 105 mm apart, which made a correctly seated
-    grasp look like a friction pinch.
-    """
+    Both are returned and labelled wherever printed -- flange and TCP are 105 mm apart, and conflating them once read as a friction pinch."""
     positions, quaternions = tool.get_world_poses()
     flange_t = _as_numpy(positions)[0]
     flange_R = quat_to_matrix(_as_numpy(quaternions)[0])
     return tcp_from_tool(flange_R, flange_t, tcp_offset_vector(flange)), flange_t
 
 
-# --------------------------------------------------------------------------
 # The target prim
-# --------------------------------------------------------------------------
 
 
 def _visual_child(stage, link_path: str) -> str:
     """The link's VISUAL geometry prim -- the one with no collider under it.
-
-    The importer gives every link **two** child Xforms off the same mesh: one
-    visual, one collision, distinguished only by a ``_1`` suffix on whichever it
-    wrote second. Matching on that suffix would be matching on the importer's
-    write order. Matching on ``PhysicsCollisionAPI`` matches on what the prim
-    actually *is*, which is the thing that must not come along: a goal marker
-    carrying a collider would be shoved around by the arm it is meant to guide.
-    """
+    Matches on ``PhysicsCollisionAPI`` rather than the importer's ``_1`` write-order suffix, since a goal marker carrying a collider would get shoved by the arm."""
     from pxr import Usd, UsdPhysics
 
     link = stage.GetPrimAtPath(link_path)
@@ -846,28 +727,7 @@ def _visual_child(stage, link_path: str) -> str:
 
 def author_target(stage, position: np.ndarray, rotation: np.ndarray, cell) -> None:
     """A draggable goal that **is** the gripper, plus a marker at the measured TCP.
-
-    The goal is a detached copy of the robot's own SSG-48 visual meshes rather
-    than a cube standing in for them, which is the sibling isaac-cobot project's
-    idea. It is worth more here than it is there, because on this arm the goal
-    carries an *orientation* the operator has to get right: a cube looks the same
-    from every side, so a wrist roll that would put the jaws across the object
-    instead of around it is invisible until the arm has already moved. A ghost
-    gripper shows it before the plan runs.
-
-    **The target's origin is the TCP**, matching ``configs/curobo/parol6.yml``'s
-    ``ee_link: tool_tcp`` -- so where the operator drops the ghost's fingertips is
-    literally the goal. The copies' placement is **measured** off the composed
-    stage (each visual's transform relative to ``tool_tcp``) rather than derived
-    from ``UPSTREAM_TCP_OFFSET_M``: the gripper's links could pick up an offset of
-    their own, and this way the ghost follows the URDF instead of a constant that
-    agrees with it today.
-
-    Everything copied is stripped of physics and de-instanced, then checked. A
-    marker that fell to the floor, or that the arm could collide with, would be a
-    poor goal -- and USD refuses to author an opinion on an instance proxy, which
-    is what the importer leaves these meshes as.
-    """
+    A ghost copy of the SSG-48's own meshes rather than a cube, so a wrist roll putting the jaws across the object instead of around it is visible before the plan runs; origin is the TCP."""
     import omni.kit.commands
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
 
@@ -943,14 +803,7 @@ def author_target(stage, position: np.ndarray, rotation: np.ndarray, cell) -> No
 
 def _make_ghost(stage, root_path: str, colour: tuple[float, float, float]) -> None:
     """Tint a copied subtree and make it translucent, so it reads as a goal.
-
-    Two steps that both have to happen. **De-instance first** -- the importer
-    marks these meshes instanceable and USD refuses to author any opinion on an
-    instance proxy, so a ``displayColor`` set without this is silently dropped.
-    **Then drop the material binding**, because a bound ``UsdPreviewSurface``
-    wins over ``displayColor`` and the ghost would render in the gripper's own
-    grey no matter what colour is asked for.
-    """
+    Must de-instance before tinting (USD drops opinions on instance proxies) and unbind the material (a bound ``UsdPreviewSurface`` beats ``displayColor``)."""
     from pxr import Gf, Usd, UsdGeom, UsdShade
 
     from parol6.kitchen_scene import _deinstance_subtree
@@ -993,13 +846,7 @@ def set_marker(stage, path: str, position: np.ndarray, rotation: np.ndarray | No
 
 def set_target_colour(stage, colour: tuple[float, float, float]) -> None:
     """Recolour the whole ghost. Red means the last plan failed.
-
-    Every mesh, not one prim: the goal is three copied gripper links now, and
-    tinting only one of them would read as a rendering glitch rather than as an
-    answer. Cheap -- it is a handful of ``displayColor`` writes on prims that were
-    de-instanced and unbound from their material when the ghost was built, which
-    is what makes the write visible at all.
-    """
+    Recolours every mesh, not just one -- tinting a single link would read as a rendering glitch rather than an answer."""
     from pxr import Gf, Usd, UsdGeom
 
     for prim in Usd.PrimRange(stage.GetPrimAtPath(TARGET_PRIM_PATH)):
@@ -1009,13 +856,7 @@ def set_target_colour(stage, colour: tuple[float, float, float]) -> None:
 
 def draw_spheres(stage, robot_cfg: dict, articulation_path: str) -> int:
     """Author the fitted collision spheres as visual-only prims on the live arm.
-
-    The composed-scene look at an authored thing that this project insists on
-    everywhere else -- the spheres are what the collision check actually tests, so
-    being able to see them against the geometry they claim to cover is worth more
-    than any number in the fit report. Each sphere is drawn in its own link's
-    frame and parented under that link's prim, so they ride the arm as it moves.
-    """
+    Drawn in and parented under each link's own frame, so the spheres ride the arm as it moves -- letting the fit be seen against the geometry it claims to cover."""
     from pxr import Gf, Sdf, UsdGeom
 
     from curobo.util_file import load_yaml
@@ -1047,9 +888,7 @@ def draw_spheres(stage, robot_cfg: dict, articulation_path: str) -> int:
     return drawn
 
 
-# --------------------------------------------------------------------------
 # The planner
-# --------------------------------------------------------------------------
 
 
 class Parol6Planner:
@@ -1096,21 +935,11 @@ class Parol6Planner:
         self.motion_gen.warmup(enable_graph=True, warmup_js_trajopt=False)
         print(f"[parol6_curobo] MotionGen ready in {time.perf_counter() - started:.1f} s", flush=True)
 
-    # -- obstacles ---------------------------------------------------------
+    # obstacles
 
     def update_world(self, stage) -> int:
         """Read the cell's static geometry into cuRobo's collision world.
-
-        Only the counter/sink and the rail hardware: this scene authors no floor
-        plane at all, and the robot and the markers are excluded explicitly.
-
-        The returned count is printed rather than swallowed on purpose. An empty
-        or short obstacle list is a collision world that silently contains
-        nothing, and the arm would plan straight through the counter while every
-        prim looked correct on screen -- the shape of failure CLAUDE.md records
-        for the instanceable counter, which ``Usd.PrimRange`` walks past unless
-        instance proxies are traversed.
-        """
+        Returns the obstacle count rather than swallowing it -- an empty collision world would let the arm plan straight through the counter while every prim looks correct on screen."""
         from curobo.util.usd_helper import UsdHelper
 
         from parol6.kitchen_scene import KITCHEN_ROOT
@@ -1127,7 +956,7 @@ class Parol6Planner:
         count = len(world_cfg.objects) if hasattr(world_cfg, "objects") else 0
         return count
 
-    # -- planning ----------------------------------------------------------
+    # planning
 
     def joint_state(self, positions: np.ndarray):
         """A cuRobo ``JointState`` for the planned joints, ordered by NAME."""
@@ -1155,15 +984,9 @@ class Parol6Planner:
 
     def plan(self, positions: np.ndarray, world_position, world_rotation):
         """Plan to a world TCP pose. Returns ``(path, seconds, status)``.
-
-        ``path`` is a list of per-tick ``{joint_name: value}`` commands, or
-        ``None`` if no plan was found.
-        """
-        # Ordered against cuRobo's OWN joint order, not against the config's.
-        # The two should agree -- planned_names is derived from the same file
-        # cuRobo loaded -- but "should agree" is how two joints get silently
-        # transposed, and a transposed start state is a plan from a pose the arm
-        # is not in.
+        ``path`` is a list of per-tick ``{joint_name: value}`` commands, or ``None`` if no plan was found."""
+        # Ordered against cuRobo's OWN joint order, not the config's -- "should
+        # agree" is how two joints get silently transposed.
         start = self.joint_state(positions).get_ordered_joint_state(
             self.motion_gen.kinematics.joint_names
         )
@@ -1193,17 +1016,12 @@ class Parol6Planner:
         return path, elapsed, "ok"
 
 
-# --------------------------------------------------------------------------
 # Homing, shared by both run modes
-# --------------------------------------------------------------------------
 
 
 def go_home(world, robot, tool, flange, urdf_path, mount, dof_names):
     """Drive to the shipped home pose and settle there.
-
-    The same pose ``configs/curobo/parol6.yml``'s ``retract_config`` was measured
-    at, so the planner's seed and the arm's actual start agree.
-    """
+    The same pose ``retract_config`` was measured at, so the planner's seed and the arm's actual start agree."""
     q_arm, min_sv, roll, tcp_local, fk_error = solve_home(urdf_path, mount)
     if q_arm is None:
         raise RuntimeError("no home solution; see parol6_curobo.py --print-retract")
@@ -1245,24 +1063,12 @@ def home_rotation(mount: Parol6MountConfig, flange) -> np.ndarray:
     return topdown_rotation(math.radians(HOME_YAW_DEG), flange)
 
 
-# --------------------------------------------------------------------------
 # --plan-check: the canonical headless check for this path
-# --------------------------------------------------------------------------
 
 
 def check_goals(mount: Parol6MountConfig):
     """Goals spanning the work zone AND the rail's travel.
-
-    The rail offsets are the point. The arm alone reaches a half-annulus about its
-    own shoulder; a goal 1.2 m down the counter is reachable ONLY if the planner
-    moves the carriage, so these rows are what actually exercise the 7-DOF claim
-    rather than assuming it. Travel is +-1.3713 m, so +-1.20 stays inside it with
-    room for the plan to overshoot slightly.
-
-    Each row is ``(label, rail_offset_m, radius_m, azimuth_deg, height_m)``, with
-    radius/azimuth in the arm's own frame about the shoulder at that offset and
-    height above the counter top.
-    """
+    Each row is ``(label, rail_offset_m, radius_m, azimuth_deg, height_m)``, radius/azimuth about the shoulder at that rail offset."""
     return [
         ("centre", 0.00, 0.20, 0.0, 0.12),
         ("near", 0.00, 0.14, +50.0, 0.12),
@@ -1276,12 +1082,7 @@ def check_goals(mount: Parol6MountConfig):
 
 def goal_world_pose(mount: Parol6MountConfig, flange, rail_offset, radius, azimuth_deg, height):
     """World TCP pose of a check goal, about the shoulder at ``rail_offset``.
-
-    The shoulder rides the carriage, so the work zone travels with it -- the same
-    thing ``parol6_teleop._live_mount()`` exists for. Derived through the mount's
-    own rotation rather than by adding to ``mount_y``, so it stays correct if the
-    rail or the yaw is ever re-aimed.
-    """
+    Derived through the mount's own rotation rather than by adding to ``mount_y``, so it stays correct if the rail or yaw is ever re-aimed."""
     rotation = np.asarray(mount.rotation_matrix, dtype=np.float64)
     shoulder = np.asarray(mount.root_position, dtype=np.float64) + rotation @ (
         np.asarray(RAIL_AXIS_LOCAL, dtype=np.float64) * float(rail_offset)
@@ -1345,13 +1146,8 @@ def run_plan_check(world, robot, tool, stage, mount, flange, planner, dof_names)
                 f"{label}: tool error {error * 1000.0:.1f} mm exceeds "
                 f"{ARGS.plan_check_tolerance * 1000.0:.0f} mm"
             )
-        # For the far goals the carriage is the only way there, so a plan that
-        # reached them without moving it would mean the rail is not really in the
-        # chain -- which is exactly the silent failure this row exists to catch.
-        # Signed, not absolute: a carriage that ran to -1.2 for a +1.2 goal has
-        # travelled the right distance in the wrong direction, which an absolute
-        # test would pass. CLAUDE.md records the rail axis sign being "silent --
-        # the arm slides the wrong way with every joint position looking healthy".
+        # For far goals the carriage is the only way there. Signed, not absolute:
+        # a carriage that ran to -1.2 for a +1.2 goal would pass an absolute test.
         elif (
             not ARGS.pin_rail
             and abs(rail_offset) > 0.30
@@ -1379,20 +1175,12 @@ def run_plan_check(world, robot, tool, stage, mount, flange, planner, dof_names)
     return 0
 
 
-# --------------------------------------------------------------------------
 # The interactive drag loop
-# --------------------------------------------------------------------------
 
 
 def run_interactive(world, robot, tool, stage, mount, flange, planner, dof_names) -> int:
     """Watch ``/World/target``; plan to it whenever the operator drops it somewhere new.
-
-    The re-plan gate is the sibling isaac-cobot project's, and every clause earns
-    its place: plan when the goal has MOVED, has STOPPED moving (so a drag in
-    progress is not chased frame by frame), the arm is STATIC, and no plan is
-    already executing. Re-planning from a moving start state is a class of failure
-    that gate exists to avoid.
-    """
+    Re-plans only once the goal has MOVED and STOPPED and the arm is STATIC -- re-planning from a moving start state is the failure this gate avoids."""
     render = not ARGS.no_render
     obstacles = planner.update_world(stage)
     print(f"[parol6_curobo] collision world: {obstacles} obstacles", flush=True)
@@ -1485,9 +1273,6 @@ def run_interactive(world, robot, tool, stage, mount, flange, planner, dof_names
     return 0
 
 
-# --------------------------------------------------------------------------
-
-
 def main() -> int:
     if ARGS.print_retract:
         return print_retract()
@@ -1525,11 +1310,8 @@ def main() -> int:
 
     planner = Parol6Planner(robot_cfg, mount, dof_names)
 
-    # **Assert the frame conversion rather than trusting it.** The arm is yawed
-    # 180 degrees, and CLAUDE.md records that being load-bearing here where the
-    # B601 asserts the same conversion inert -- skip it there and the operator's
-    # left/right AND forward/back both invert. A round trip through both
-    # directions is the cheapest thing that would catch a sign.
+    # Assert the frame conversion rather than trusting it: a round trip through
+    # both directions is the cheapest thing that would catch a sign error.
     round_trip = root_to_world(mount, *world_to_root(mount, home_tcp, np.eye(3)))[0]
     residual = float(np.linalg.norm(round_trip - home_tcp))
     if residual > 1.0e-9:
@@ -1546,23 +1328,12 @@ if __name__ == "__main__":
     try:
         code = main()
     except BaseException:
-        # Print it HERE. Left to propagate it is swallowed whole by
-        # simulation_app.close() and the run ends silently at exit 0 -- which is
-        # how parol6_teleop.py's first run looked like "the app started and
-        # stopped".
+        # Print it HERE -- left to propagate it is swallowed whole by
+        # simulation_app.close(), and the run ends silently at exit 0.
         traceback.print_exc()
         code = 1
-    # Flush, then exit WITHOUT calling simulation_app.close(). Measured on
-    # parol6_sim_check.py:
-    #
-    #   raise SystemExit(1) after close()  -> process exits 0
-    #   os._exit(1)         after close()  -> process exits 0
-    #   os._exit(1)         before close() -> process exits 1
-    #
-    # close() does not return: Kit tears the process down from inside it and sets
-    # the status itself, so anything after it is dead code. Without this,
-    # --plan-check cannot fail, which for a check whose whole point is that it
-    # asserts would be worse than useless.
+    # Flush, then exit WITHOUT calling simulation_app.close() -- it tears the
+    # process down from inside, so anything after it is dead code.
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(code)

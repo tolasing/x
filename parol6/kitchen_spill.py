@@ -1,54 +1,5 @@
 """A spill on the kitchen counter: PBD liquid, loose dirt, and the sink as the goal.
-
-**"Clean" needs no cleaning model here, and that is the whole reason this shape was
-chosen.** ``kitchen_scene`` already publishes the sink opening as a measured hole in
-the work surface -- ``SINK_OPENING_X``, ``SINK_OPENING_Y``, ``SINK_BASIN_Z`` = 0.7029
-against a ``COUNTER_TOP_Z`` of 0.92710 -- recorded there because a body placed over it
-does not rest on the counter, it *drops 0.164 m into the basin*. So the success metric
-for wiping is
-
-    z < COUNTER_TOP_Z  and  is_over_the_sink(x, y)
-
-which is physics read off the scene, identical for a water particle and for a crumb.
-No soiling scalar, no swept-distance rule, no per-tile bookkeeping, and nothing that
-can be tuned into agreeing with a desired answer. ``sink_score()`` is that test and it
-is pure, so the arithmetic can be checked without a ``SimulationApp``.
-
-## Isaac Sim 6.0.1 does have liquid, and it is raw PhysX
-
-The full PBD stack is present: ``PhysxSchema.PhysxParticleSystem``,
-``omni.physx.scripts.particleUtils`` (``AddPBDMaterialWater``, isosurface, anisotropy,
-smoothing, Poisson mesh sampling) and three working demos in ``omni.physx.demos``.
-There is **no Isaac-level wrapper** -- nothing under ``isaacsim*`` so much as mentions
-``PhysxParticleSystem`` -- so this module authors the schema directly through
-``particleUtils``.
-
-## The unit trap, stated before it can be walked into
-
-**Every upstream particle demo is authored in centimetres and Y-up.**
-``ParticleSamplerDemo`` offers a particle contact offset of 1.0 to 7.0 and
-``ParticleDemoBase.setup_base_scene`` asks for ``UsdGeom.Tokens.y``. This stage is
-**metres and Z-up**. A contact offset copied across unconverted is not a small error:
-1.0 would be a one-metre offset, and the off-by-ten in the other direction is exactly
-what ``CLAUDE.md`` records costing a debugging cycle on the cable, where a
-centimetre-authored 2.0 became 0.002 and PhysX silently discarded the collider.
-
-``SpillConfig.__post_init__`` rejects **both** directions -- see
-``MIN_PARTICLE_CONTACT_OFFSET_M`` and ``MAX_PARTICLE_CONTACT_OFFSET_M``. An offset
-large enough to have been pasted from a centimetre demo is refused by name.
-
-## Everything the offsets derive from is one number
-
-``particle_contact_offset`` is the master, and PhysX's own documented relationships
-give the rest: the fluid rest offset is 0.6 of it, and a fluid grid is seeded at twice
-that. They are authored **explicitly** rather than left to default, the rule
-``cable.py`` records for the D6 joints' ``physics:collisionEnabled``: this project does
-not rely on unstated defaults for physics that has to reach PhysX.
-
-``pxr`` and ``omni.physx`` imports are function-local so the dataclasses below can be
-imported and checked before a ``SimulationApp`` exists, the rule every scene module
-here follows.
-"""
+Upstream's particle demos are centimetre/Y-up; this stage is metre/Z-up, so ``particle_contact_offset`` is guarded to 0.003-0.050 m by name."""
 
 from __future__ import annotations
 
@@ -72,27 +23,13 @@ LIQUID_POINTS_PATH = f"{SPILL_ROOT}/Liquid"
 
 def liquid_points_path(index: int = 0) -> str:
     """Path of patch ``index``'s particle set.
-
-    **One particle system, many sets.** ``add_physx_particleset_points`` takes the
-    system as an argument, so every patch shares ``PARTICLE_SYSTEM_PATH`` and only the
-    point sets multiply -- which is what keeps the offsets, the material and the GPU
-    buffers single-sourced across the whole spill.
-    """
+    One particle system, many point sets -- every patch shares the same offsets and material."""
     return f"{SPILL_ROOT}/Liquid{int(index):02d}"
 DIRT_ROOT = f"{SPILL_ROOT}/Dirt"
 DIRT_PHYSICS_MATERIAL_PATH = f"{SPILL_ROOT}/DirtPhysicsMaterial"
 
-# **The unit guard, and it is two-sided on purpose.**
-#
-# Below: PhysX discards what it cannot resolve, and CLAUDE.md's measured table has a
-# 0.002 m contact offset composing cleanly, reporting as a collider, and free-falling
-# 219 m. A particle system's failure is the same shape -- fluid that sinks through the
-# counter with no error anywhere.
-#
-# Above: 0.05 m is far larger than any sane offset on a 0.10 m puddle, and it is the
-# magnitude a value pasted from a centimetre-authored demo lands at (that demo's
-# slider runs 1.0 to 7.0). Refusing it by name is what turns the unit trap into a
-# message instead of a mystery.
+# Two-sided guard: too low and fluid silently sinks through the counter; too high
+# means a centimetre-authored value (upstream demos run 1.0-7.0) was pasted in.
 MIN_PARTICLE_CONTACT_OFFSET_M = 0.003
 MAX_PARTICLE_CONTACT_OFFSET_M = 0.050
 
@@ -100,35 +37,25 @@ MAX_PARTICLE_CONTACT_OFFSET_M = 0.050
 FLUID_REST_OFFSET_SCALE = 0.6
 SOLID_REST_OFFSET_SCALE = 0.9
 
-# PBD is GPU-only and the dev card is an RTX 5050 Laptop with 8 GB (CLAUDE.md reads it
-# off nvidia-smi), sharing that with RTX raytraced lighting and the SimReady kitchen.
-# A cap rather than a warning: a puddle that quietly asks for 200k particles does not
-# fail, it takes the machine down with it.
+# PBD is GPU-only, sharing an 8 GB dev card with rendering; a cap rather than a
+# warning, since a puddle that quietly asks for 200k particles takes the machine down.
 MAX_PARTICLE_COUNT = 20000
 
-# How far below the counter top a body has to be before it counts as having left the
-# worktop. Larger than any resting penetration and far smaller than the basin's
-# 0.164 m drop, so neither a settled particle nor a fallen one is ambiguous.
+# How far below the counter top before a body counts as having left the worktop --
+# bigger than resting penetration, smaller than the basin's 0.164 m drop.
 LEFT_THE_COUNTER_M = 0.020
 
 # Water. Reported against the authored particle mass rather than used to derive it.
 WATER_DENSITY = 1000.0
 
 
-# --------------------------------------------------------------------------------
 # The metric
-# --------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class SinkScore:
     """Where a population of bodies ended up. The whole definition of "clean".
-
-    Three buckets, and ``elsewhere`` is not a rounding bin -- it is the diagnostic.
-    A body below the counter top that is **not** over the sink has gone through the
-    worktop or off its edge, which for liquid is the leak this module's first check
-    exists to catch and for a crumb is a miss that went on the floor.
-    """
+    ``elsewhere`` is the diagnostic: below the counter top but not over the sink."""
 
     total: int
     in_sink: int
@@ -165,27 +92,7 @@ def sink_score(
     basin_margin_m: float = 0.05,
 ) -> SinkScore:
     """Bucket world positions into in-sink / on-counter / elsewhere.
-
-    Pure: hand it the read-back point array or a list of crumb positions and it
-    decides what they mean. ``positions`` is any iterable of ``(x, y, z)``.
-
-    **In-sink means "left the worktop through the basin", and that is deliberately
-    not the same as "is resting in the basin".** Two measurements forced the
-    distinction, in opposite directions, and both were got wrong once:
-
-    * the sink opening's footprint is the **rim**, and the basin is wider below it, so
-      a crumb that has fallen through and come to rest on the basin floor can settle
-      outside ``SINK_OPENING_X/Y``. Scoring on the bare footprint counted 4 or 5 of 12
-      crumbs a run as lost while they sat in the sink. Hence ``basin_margin_m``;
-    * and scoring instead on *height between the counter top and the basin floor*
-      fails the other way: measured, **40 of 144 water particles pour into the basin
-      and keep going**, through its collider to the room floor. A 4.8 mm fluid
-      particle leaks through geometry that holds a 10 mm crumb. That is worth knowing
-      -- ``below_basin`` reports it -- but it is not a wiping failure. The liquid did
-      leave the counter, through the sink, which is the whole task.
-
-    So: below the counter top, and within the rim's footprint plus a basin margin.
-    """
+    "In-sink" means left through the basin footprint plus a margin, not "resting in the basin"."""
     in_sink = on_counter = elsewhere = 0
     counter_floor = float(surface_z) - float(margin_m)
     margin = float(basin_margin_m)
@@ -210,42 +117,14 @@ def sink_score(
 
 def below_basin(positions, *, basin_z: float = SINK_BASIN_Z, margin_m: float = 0.02) -> int:
     """How many bodies went past the basin floor rather than resting in it.
-
-    Reported, never scored. A fluid particle is smaller than a crumb and leaks through
-    geometry that holds one; measured, most of the liquid that reaches the basin ends
-    up on the room floor below it. For the wiping question that is still a success --
-    it left the counter through the sink -- but a silent leak is exactly the kind of
-    thing this project makes loud rather than discovering later.
-    """
+    Reported, never scored -- most liquid that reaches the basin leaks through to the room floor."""
     floor = float(basin_z) - float(margin_m)
     return sum(1 for p in positions if float(p[2]) < floor)
 
 
 def verify_particles_are_live(seeded, measured, *, min_motion_m: float = 1e-5) -> str:
     """Assert the particles are actually simulating **and** reaching USD.
-
-    Pure. Compares the seeded grid against the read-back and requires that something
-    moved. A settling puddle always moves a little -- gravity pulls the upper layer
-    down and the fluid relaxes sideways -- so a read-back that is bit-identical to the
-    seed means one of three things, and every one of them is silent:
-
-    * **the fluid is not simulating.** PBD is GPU-only, and Isaac's ``World`` resets
-      the physics device to CPU, which clears the ``enableGPUDynamics`` flag the
-      callers author. PhysX does log "Particles feature is only supported on GPU", but
-      it logs it among thousands of startup lines and the scene composes perfectly;
-    * **Fabric is on.** Isaac turns it on with the CUDA device, and the ``points``
-      attribute then keeps its authored value while the simulation runs elsewhere.
-      Upstream's own particle demo constructs with ``fabric_compatible=False``, which
-      is the same fact stated as a constructor argument;
-    * **readback is suppressed.** ``set_device("cuda")`` also sets
-      ``/physics/suppressReadback = True``, so enabling the only device PBD runs on is
-      precisely what stops the results being written back. Turning Fabric off is NOT
-      enough on its own -- measured, that left the particles just as still.
-
-    Either way every downstream number would be taken against a puddle frozen at its
-    seed, and a wipe that moved nothing would be indistinguishable from a wipe that
-    was never simulated.
-    """
+    A read-back identical to the seed means one of three silent failures: GPU off, Fabric on, or readback suppressed."""
     if len(seeded) != len(measured):
         raise RuntimeError(
             f"seeded {len(seeded)} particles but read back {len(measured)}"
@@ -280,25 +159,7 @@ def stroke_for(
     lateral_offset_m: float = 0.0,
 ) -> tuple[float, float, float, float]:
     """Where the sponge starts, where it ends, and at what height it presses.
-
-    Returns ``(x, start_y, end_y, press_z)``, all in world metres.
-
-    **Derived from the spill's own seeded footprint and the measured sink opening,
-    not chosen.** ``kitchen_scene`` publishes the basin's near lip as
-    ``SINK_OPENING_Y[1]``; the stroke starts clear of the far edge of the puddle and
-    finishes past that lip, so material carried ahead of the sponge is over the hole
-    when the sponge lifts away.
-
-    ``lateral_offset_m`` displaces the whole stroke sideways. It is what
-    ``kitchen_spill_check --dry-run`` uses to sweep solid worktop instead: a control
-    that must move nothing into the sink, without which a puddle that slid off on its
-    own would read as a successful wipe.
-
-    ``sponge`` is duck-typed -- only ``width`` and ``height`` are read -- and ``mount``
-    is whatever ``SpillConfig.mount_at_patch`` already requires (a dataclass carrying
-    ``mount_y`` and ``surface_z``). So this module keeps importing nothing from any
-    robot's stack, which is the property that lets one spill serve several arms.
-    """
+    Returns ``(x, start_y, end_y, press_z)`` in world metres, derived from the spill's seeded footprint."""
     seeds = spill.particle_positions(mount, mount.surface_z)
     center_x, center_y = spill.world_center(mount)
     fallback = (float(center_x), float(center_y + 0.5 * spill.span_y))
@@ -322,24 +183,7 @@ def stroke_from_points(
     fallback: tuple[float, float] | None = None,
 ) -> tuple[float, float, float, float]:
     """The same stroke, derived from an explicit set of points.
-
-    ``stroke_for`` feeds this the spill's *seeded* grid. A closed-loop planner feeds
-    it the particles' **measured** positions, so the next stroke is aimed at where
-    the mess actually is rather than where it was poured. One derivation, because
-    two copies of it would drift apart silently -- the reason ``stroke_for`` itself
-    was lifted out of ``kitchen_spill_check``.
-
-    Only two of the four numbers come from the points: the far edge in Y, which is
-    where the sponge must start behind, and the centre in X. ``end_y`` is the
-    measured sink lip and ``press_z`` is sponge-and-counter geometry, neither of
-    which depends on where the material lies.
-
-    **Callers pass points that are still ON THE COUNTER** -- see
-    ``leftovers_on_counter``. Passing everything lets a particle that has already
-    poured into the basin set ``far_y``, which drags the stroke's start toward the
-    sink and shortens the very push that is meant to clear the counter. The seeded
-    path cannot hit that, so it is a bug only the measured path can have.
-    """
+    Callers must pass points still on the counter (see ``leftovers_on_counter``), not basin-fallen ones."""
     xs = [float(p[0]) for p in points]
     ys = [float(p[1]) for p in points]
     if xs:
@@ -364,23 +208,14 @@ def stroke_from_points(
 
 def leftovers_on_counter(positions, *, surface_z: float = COUNTER_TOP_Z) -> list:
     """The subset of ``positions`` still resting on the worktop.
-
-    The predicate ``describe_leftovers`` and ``_SpillWatch.line`` were both applying
-    inline. Lifted so a planner can act on the same set those two report, rather
-    than a third copy of the same threshold.
-    """
+    Lifted out so a planner acts on the same set other call sites report, rather than a third copy."""
     floor = float(surface_z) - LEFT_THE_COUNTER_M
     return [p for p in positions if float(p[2]) >= floor]
 
 
 def describe_leftovers(positions, *, surface_z: float = COUNTER_TOP_Z) -> str:
     """Where the material still on the counter actually is.
-
-    Written because the first working run left 75% of the liquid behind and there was
-    no way to tell *why* from the score alone. Liquid left upstream of the stroke means
-    the stroke was too short; liquid left beside it means the spill spread wider than
-    the sponge. Those want opposite fixes, and the score cannot distinguish them.
-    """
+    Distinguishes upstream-of-stroke (too short) from beside-it (spill wider than the sponge)."""
     floor = float(surface_z) - LEFT_THE_COUNTER_M
     left = [p for p in positions if float(p[2]) >= floor]
     if not left:
@@ -401,21 +236,7 @@ def verify_spill_settled(
     leak_tolerance: float = 0.02,
 ) -> str:
     """Assert the puddle is resting **on** the counter and has not leaked through it.
-
-    Pure, so the caller supplies the read-back and this decides what it means -- the
-    same split ``parol6_scene.verify_grasp_cube`` uses, and here for the same reason.
-
-    **This is the first thing the spill check runs and everything else is built on
-    it.** The counter's collider is a large static triangle mesh whose authored
-    contact and rest offsets were both ``-inf`` until
-    ``kitchen_scene._fix_counter_collision_offsets`` normalized them, and PBD
-    particles falling through a mesh collider is both a classic PhysX failure and a
-    completely silent one. It is the same shape as the discarded-collider trap
-    ``CLAUDE.md`` records: composes cleanly, reports as simulated, ends up 219 m down.
-
-    A settled puddle should be entirely in the ``on_counter`` bucket. Anything in
-    ``elsewhere`` went through the worktop.
-    """
+    This is the first check the spill check runs; everything else builds on it."""
     score = sink_score(positions, surface_z=surface_z)
     if score.total == 0:
         raise RuntimeError(
@@ -446,100 +267,33 @@ def verify_spill_settled(
     )
 
 
-# --------------------------------------------------------------------------------
 # The liquid
-# --------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class SpillConfig:
     """A puddle of PBD water on the worktop.
+    Placed mount-polar since the reachable set is a half-annulus; every offset derives from ``particle_contact_offset``."""
 
-    Placed **mount-polar** -- a radius and an azimuth about the arm -- for the reason
-    ``parol6_scene.GraspCubeConfig`` records: the reachable set is a half-annulus, and
-    that is the parameterisation which can be checked against it while an x/y pair
-    cannot.
-
-    Every offset derives from ``particle_contact_offset``. Read the module docstring
-    before changing it; the guard around it is a unit trap, not a tuning range.
-    """
-
-    # Mount-relative placement of the puddle's centre. **Three constraints meet here
-    # and there is not much room left between them**, which is worth knowing before
-    # anyone moves it. Measured against the shipped mount at rail centre:
-    #
-    # 1. The whole FOOTPRINT has to be inside the 0.31 m annulus, not just the centre.
-    #    The first default (radius 0.26) put the centre comfortably in reach and the
-    #    far corners at 0.326 m -- the arm could reach the middle of its own spill and
-    #    not the edge of it.
-    # 2. No part of it may start over the basin, so every seed needs world y above the
-    #    sink's near lip at +0.0551 (``SINK_OPENING_Y``).
-    # 3. The whole footprint has to sit inside the sink's own x-span, which ends at
-    #    +0.2289 (``SINK_OPENING_X``). The second default straddled that edge and 19%
-    #    of the puddle would have been pushed straight PAST the basin onto solid
-    #    worktop -- a task that cannot be completed, presenting as a wipe that works
-    #    and then stops improving. ``deliverable_fraction()`` reports this.
-    #
-    #    **And it is the SPONGE's band that has to fit inside the basin, not the
-    #    puddle's.** Measured: with the puddle centred at x = 0.1897 the sponge swept
-    #    +0.145..+0.235 while the basin ends at +0.2289, so the sponge's +X end
-    #    overhung the hole by 6 mm. Liquid and crumbs migrate along the pushing face
-    #    and leave at its ends -- and they left exactly there, onto the solid strip
-    #    beyond the basin. The leftovers ran out to x = +0.278, well past both. That
-    #    cost ~70% of the spill and reads as a feeble wipe rather than as an aiming
-    #    error 6 mm wide.
-    #
-    # What is left is a narrow band, and 0.233 / -31.0 deg sits in the middle of it:
-    # footprint x +0.145..+0.205, y +0.090..+0.150, radius 0.192..0.275, with the
-    # sponge's own 90 mm band at +0.130..+0.220 -- inside the basin at both ends.
+    # Mount-relative centre placement: constrained by the 0.31 m annulus (whole footprint), the sink's near lip, and its x-span.
     radius: float = 0.233
     azimuth_deg: float = -31.0
-    # **Where the CARRIAGE has to be to work this patch**, along world Y.
-    #
-    # The radius and azimuth above are about the shoulder, and the shoulder rides the
-    # rail -- 1.3713 m either way. So a patch is fully specified by "slide the
-    # carriage to here, then it is at this radius and azimuth", which is also exactly
-    # the sequence the operator performs. 0.0 is rail centre and reproduces the single
-    # patch every measured number here was taken against.
-    #
-    # Note only the patch at rail centre can be pushed straight into the sink: the
-    # basin spans y -0.6647..+0.0551 and does not travel. A patch further down the
-    # counter has to be swept along it first, which is a much longer job.
+    # Carriage position (world Y) needed to work this patch, since radius/azimuth are about the rail-mounted shoulder.
     carriage_y: float = 0.0
-    # Footprint on the worktop, and how many particle layers deep. Two layers reads as
-    # a spill rather than a film while keeping the count small.
-    # **0.06, and the sponge is why -- twice over.** The sponge is 0.090 m along the
-    # stroke's cross-axis, so one pass clears a 90 mm band and nothing wider. But a
-    # puddle does not stay the size it was seeded: it collapses out of its layers and
-    # SPREADS. Measured at 0.08 x 0.08 x 2 layers, the first stroke took 25.6% of the
-    # liquid and the second and third took nothing at all -- the giveaway that what was
-    # left had escaped sideways past the sponge's ends rather than being left behind
-    # it. 0.06 leaves 15 mm a side for the spread.
+    # Footprint and layer count: sized to the sponge's 90 mm band, with margin for the
+    # puddle spreading as it collapses out of its seeded layers.
     span_x: float = 0.06
     span_y: float = 0.06
-    # **One layer, not two.** Two layers of 80 mm footprint was 85 g of water -- a
-    # 13 mm deep puddle, where a real spill of that size is a millimetre or two. A
-    # deep puddle does not get pushed, it flows around the pusher.
+    # One layer, not two: two layers of an 80 mm footprint was a 13 mm deep puddle,
+    # far thicker than a real spill, and too deep to be pushed rather than flowed around.
     layers: int = 1
-    # The master offset. Metres. NOT the demo's 1.0..7.0, which is centimetres.
-    # 0.004 rather than 0.006 so a single layer is a 4.8 mm film rather than a 7.2 mm
-    # one: the fluid rest offset sets the particle spacing, and the spacing IS the
-    # minimum thickness a fluid sheet can have.
+    # The master offset, in metres (not the demo's 1.0..7.0, which is centimetres).
+    # 0.004 makes a single layer a 4.8 mm film rather than 7.2 mm.
     particle_contact_offset: float = 0.004
-    # Explicit, never derived from a density -- CLAUDE.md's standing rule against
-    # CableConfig.segment_mass, because a density silently re-derives the mass the
-    # moment the geometry changes. `density` reports what this implies instead, and
-    # this value is the one that puts it near water at the default spacing.
+    # Explicit, never derived from a density, so geometry changes can't silently
+    # re-derive the mass; ``density`` reports what this implies instead.
     particle_mass: float = 0.00011
-    # PBD water, transcribed from particleUtils.AddPBDMaterialWater **at this stage's
-    # metersPerUnit of 1.0**.
-    #
-    # That helper is itself the proof the unit trap in this module's docstring is real
-    # rather than hypothetical: it reads the stage's metersPerUnit and scales surface
-    # tension by mpu**3 and viscosity by its inverse. Its centimetre viscosity is 1.7,
-    # its metre viscosity is 0.0000017 -- SIX orders of magnitude apart, on a number
-    # nothing would flag. Named here rather than left inside the helper so the values
-    # are visible and tunable, and so the next reader sees which system they are in.
+    # PBD water, transcribed from particleUtils.AddPBDMaterialWater at this stage's metersPerUnit of 1.0.
     cohesion: float = 0.01
     surface_tension: float = 0.0074
     friction: float = 0.10
@@ -547,20 +301,7 @@ class SpillConfig:
     damping: float = 0.0
     vorticity_confinement: float = 0.0
     color: tuple[float, float, float] = (0.18, 0.42, 0.68)
-    # Render the puddle as an extracted surface rather than as the solver's own
-    # spheres -- which is what it looks like otherwise, a scatter of blue pebbles.
-    #
-    # **Off by default, and the reason is not cost: it BLINDS THE MEASUREMENT.**
-    # Measured, with the isosurface on the ``points`` attribute reads back **zero
-    # particles** -- PhysX stops writing them to USD entirely, because the render path
-    # is now the generated ``<system>/Isosurface`` mesh. Upstream's own isosurface
-    # tests are the tell: they check that mesh's *extents* and never read the points
-    # once it is on.
-    #
-    # Nothing about the solver changes, so the wipe still works exactly as well; it
-    # simply cannot be scored, since ``sink_score`` counts particles. So this is an
-    # opt-in for looking at the scene and recording it, and the entrypoints stop
-    # asserting on liquid when it is set rather than reporting a confident 0%.
+    # Off by default because it blinds the measurement: with it on, ``points`` reads back zero particles.
     isosurface: bool = False
 
     def __post_init__(self) -> None:
@@ -596,7 +337,7 @@ class SpillConfig:
                 "particle_contact_offset (which coarsens the fluid)"
             )
 
-    # --- derived offsets, all from the one master ------------------------------
+    # derived offsets, all from the one master
 
     @property
     def fluid_rest_offset(self) -> float:
@@ -647,12 +388,7 @@ class SpillConfig:
 
     def mount_at_patch(self, mount):
         """``mount`` with the shoulder slid to this patch's carriage position.
-
-        Everything polar here is about the SHOULDER, which rides the rail, so a patch
-        away from rail centre is only meaningful against the mount the arm will
-        actually have when it works that patch. ``parol6_teleop._live_mount`` does the
-        same thing from the live joint; this is its authoring-time twin.
-        """
+        Same operation ``parol6_teleop._live_mount`` does live; this is its authoring-time twin."""
         from dataclasses import replace
 
         return replace(mount, mount_y=float(self.carriage_y))
@@ -667,10 +403,7 @@ class SpillConfig:
 
     def particle_positions(self, mount, surface_z: float) -> list[tuple[float, float, float]]:
         """The seeded grid, in world coordinates, resting on ``surface_z``.
-
-        The first layer sits one fluid rest offset above the surface so the puddle
-        starts in contact rather than dropping into it.
-        """
+        First layer sits one fluid rest offset above the surface, so it starts in contact rather than dropping in."""
         center_x, center_y = self.world_center(mount)  # already at the patch carriage
         dim_x, dim_y, dim_z = self.grid_dims
         spacing = self.particle_spacing
@@ -686,16 +419,7 @@ class SpillConfig:
 
     def deliverable_fraction(self, mount) -> float:
         """Fraction of the puddle a straight push toward the sink could ever deliver.
-
-        The basin is a finite hole: ``SINK_OPENING_X`` ends at +0.2289. Liquid seeded
-        on an x-column outside that span cannot be pushed *into* the sink at all by a
-        stroke along -Y -- it crosses the sink's line and lands back on solid worktop.
-
-        Reported rather than asserted, because a stroke need not be axis-aligned and
-        an operator may deliberately place a puddle elsewhere. But a check that
-        plateaus below 1.0 for this reason looks exactly like a wipe that has stopped
-        working, so the number is printed at build time where it can be believed.
-        """
+        Liquid outside the basin's x-span can't be pushed in along -Y; reported since a stroke need not be axis-aligned."""
         seeds = self.particle_positions(mount, mount.surface_z)
         if not seeds:
             return 0.0
@@ -704,24 +428,7 @@ class SpillConfig:
 
     def validate_placement(self, mount) -> None:
         """Reject a puddle that is unreachable, or already in the sink.
-
-        Separate from ``__post_init__`` because it needs a mount, and the mount rides
-        the rail. Called by ``build_spill`` and by the entrypoints at argument-parse
-        time so a bad placement is a clean error minutes before the URDF build.
-
-        **Checked over the whole seeded footprint, not just the centre.** That is the
-        same lesson ``parol6_scene.in_work_zone`` already carries about bounding boxes
-        and annuli, and it bit here immediately: the first default put the puddle's
-        centre comfortably in the zone at radius 0.26 while its corners sat at 0.326,
-        outside the 0.31 m reach. The arm could have reached the middle of its own
-        spill and not the edge of it.
-
-        The sink test is a **hard** failure over every seed -- a particle seeded above
-        the basin falls in for free and inflates the score without anything wiping it.
-        The work-zone test is reported rather than raised, because the liquid spreads
-        while it settles and a seed-time snapshot is not a promise about where it ends
-        up.
-        """
+        Checked over the whole seeded footprint, not just the centre -- a centre can be in-zone with corners outside it."""
         at_patch = self.mount_at_patch(mount)
         center_x, center_y = self.world_center(mount)
         seeds = self.particle_positions(mount, mount.surface_z)
@@ -766,13 +473,7 @@ class SpillInfo:
 
 def _ensure_particle_system(stage: object, config: "SpillConfig") -> None:
     """Author the one particle system, its material and its post-processing.
-
-    **One system, many point sets.** ``add_physx_particleset_points`` takes the system
-    as an argument, so every patch of the spill shares this -- which is what keeps the
-    offsets, the PBD material and the isosurface single-sourced across the whole mess
-    rather than being re-derived per patch. Returns immediately if it already exists,
-    so the caller can just call it per patch.
-    """
+    One system, many point sets -- every patch shares it. No-op if it already exists."""
     from omni.physx.scripts import particleUtils, physicsUtils
     from pxr import Gf, Sdf, UsdShade
 
@@ -791,18 +492,15 @@ def _ensure_particle_system(stage: object, config: "SpillConfig") -> None:
         Sdf.Path(PARTICLE_SYSTEM_PATH),
         particle_system_enabled=True,
         simulation_owner=scene_path,
-        # All five authored explicitly. This project does not rely on unstated
-        # defaults for physics that has to reach PhysX, and every one of these is a
-        # metre value whose centimetre twin is an order of magnitude away.
+        # All five authored explicitly: physics that must reach PhysX shouldn't rely
+        # on unstated defaults.
         contact_offset=config.contact_offset,
         rest_offset=config.rest_offset,
         particle_contact_offset=config.particle_contact_offset,
         solid_rest_offset=config.solid_rest_offset,
         fluid_rest_offset=config.fluid_rest_offset,
         solver_position_iterations=16,
-        # Metres per second. A spill has no business moving faster than this, and the
-        # cap is what keeps a particle from tunnelling through the worktop when the
-        # sponge shoves it.
+        # Caps particle speed so the sponge can't tunnel a particle through the worktop.
         max_velocity=5.0,
         global_self_collision_enabled=True,
         non_particle_collision_enabled=True,
@@ -811,13 +509,8 @@ def _ensure_particle_system(stage: object, config: "SpillConfig") -> None:
         raise RuntimeError(f"PhysX would not define a particle system at {PARTICLE_SYSTEM_PATH}")
 
     material_path = Sdf.Path(PBD_MATERIAL_PATH)
-    # **One prim carrying two materials, and that is upstream's own arrangement.**
-    # ``ParticlePostProcessingDemo`` notes that "the isosurface uses the render material
-    # assigned to the particle system", so the extracted surface takes its appearance
-    # from whatever is bound there -- not from the ``displayColor`` on the points, which
-    # is only ever seen when the isosurface is off. So this prim gets a
-    # UsdPreviewSurface *and* the PBD material API, and is bound to the system twice:
-    # once for physics, once for looks.
+    # One prim carries two materials (per upstream's own arrangement): the isosurface
+    # takes its look from the material bound here, not from displayColor on the points.
     material = UsdShade.Material.Define(stage, material_path)
     shader = UsdShade.Shader.Define(stage, material_path.AppendChild("Shader"))
     shader.CreateIdAttr("UsdPreviewSurface")
@@ -844,20 +537,11 @@ def _ensure_particle_system(stage: object, config: "SpillConfig") -> None:
     UsdShade.MaterialBindingAPI(system_prim).Bind(material)
 
     if config.isosurface:
-        # **Deliberately all-defaults, which is the opposite of this module's usual
-        # rule -- and for the same reason as the rule.** Every length these three APIs
-        # take (grid spacing, surface distance, smoothing radius) auto-derives from the
-        # particle contact offset already authored above. Setting them by hand would
-        # mean re-deriving four more metre values from a body of upstream examples
-        # written in centimetres, which is exactly the trap this file opens with. The
-        # unstated-defaults rule is about physics that must reach PhysX; this is
-        # rendering, and the defaults are the safe path rather than the lazy one.
+        # Deliberately all-defaults: these lengths auto-derive from the particle contact offset above.
         particleUtils.add_physx_particle_isosurface(stage, Sdf.Path(PARTICLE_SYSTEM_PATH))
         particleUtils.add_physx_particle_smoothing(stage, Sdf.Path(PARTICLE_SYSTEM_PATH))
-        # The three anisotropy numbers ARE set, because upstream sets them: its own
-        # demo overrides exactly these when the isosurface is on, with `min=1.0`
-        # commented "avoids gaps in surface". They are ratios, not lengths, so they
-        # carry across from a centimetre stage unchanged.
+        # Anisotropy numbers ARE set because upstream sets them for the isosurface
+        # case; they're ratios, not lengths, so they carry across units unchanged.
         particleUtils.add_physx_particle_anisotropy(
             stage, Sdf.Path(PARTICLE_SYSTEM_PATH), scale=5.0, min=1.0, max=2.0
         )
@@ -867,19 +551,7 @@ def build_spill(
     stage: object, mount, config: SpillConfig | None = None, *, index: int = 0
 ) -> SpillInfo:
     """Author one patch of PBD water resting on the work surface.
-
-    Must run before ``World()``/``world.reset()``, like everything else physical on
-    this stage: a physics tensor view created after PhysX initializes them is
-    invalidated.
-
-    Call it once per patch with a distinct ``index``; the particle system, its
-    material and its post-processing are authored on the first call and shared.
-
-    The ``UsdGeom.Points`` prim is deliberately authored with **no transform ops at
-    all**, so the ``points`` attribute PhysX writes back each step is already in world
-    coordinates and ``sink_score`` can consume it directly. A stray xform op here
-    would offset every measurement silently, so it is asserted rather than assumed.
-    """
+    Must run before ``World()``/``world.reset()``. The points prim has no transform ops, so readback is world-space."""
     from omni.physx.scripts import particleUtils
     from pxr import Gf, Sdf, UsdGeom
 
@@ -927,10 +599,8 @@ def build_spill(
         f"{config.particle_contact_offset * 1000:.1f} mm",
         flush=True,
     )
-    # Which way the basin is, and how far. **Signed, and named**: the basin spans
-    # y -0.6647..+0.0551 and does not travel, so a patch below it needs pushing in +Y
-    # and one above it in -Y. Printing "-Y" for every patch was wrong for exactly the
-    # ones furthest from the sink, which are the ones an operator most needs told.
+    # Which way the basin is and how far, signed and named -- printing a fixed
+    # direction was wrong for the patches furthest from the sink.
     if center[1] > SINK_OPENING_Y[1]:
         gap, direction = center[1] - SINK_OPENING_Y[1], "-Y"
     elif center[1] < SINK_OPENING_Y[0]:
@@ -969,15 +639,7 @@ def build_spill(
 
 def read_particle_positions(stage: object, points_path: str | None = None):
     """The live particle positions, as a list of ``(x, y, z)`` world tuples.
-
-    World, because ``build_spill`` asserts the points prim carries no transform ops.
-
-    Returns an empty list if the attribute is missing, which the callers treat as a
-    failure rather than as an empty puddle: upstream's own particle demo constructs
-    with ``fabric_compatible=False``, which is a strong hint that positions reach USD
-    only while Fabric is off, and a silently empty read would otherwise look exactly
-    like a puddle that had been perfectly cleaned.
-    """
+    Empty is treated as failure, not an empty puddle -- that would look like a perfectly cleaned one."""
     from pxr import UsdGeom
 
     if points_path is not None:
@@ -1010,34 +672,20 @@ def read_particle_positions(stage: object, points_path: str | None = None):
     return gathered
 
 
-# --------------------------------------------------------------------------------
 # The dirt
-# --------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class DirtConfig:
     """Loose crumbs on the worktop, for the sponge to sweep in alongside the liquid.
-
-    Rigid bodies, so unlike the liquid they need no GPU and no particle system, and
-    they are what makes the check meaningful when the fluid is turned off.
-
-    Scattered from a **seeded** generator. The spill's own behaviour is not
-    reproducible run to run -- PBD is GPU work -- but there is no reason to make the
-    crumbs' starting layout vary as well, and a fixed layout is what lets two runs be
-    compared at all.
-    """
+    Rigid bodies needing no GPU, scattered from a seeded generator so runs stay comparable."""
 
     count: int = 12
     size: float = 0.010
     # Explicit, never a density. Same rule as everywhere else here.
     mass: float = 0.002
-    # Scatter radius about the puddle centre. **Sized to the sponge, not to the mess.**
-    # The sponge is 0.090 m along the stroke's cross-axis, so a single pass clears a
-    # 90 mm band and nothing wider. At 0.055 the crumbs spanned 110 mm, the ends fell
-    # outside the swept band, and three strokes delivered 25% -- which reads as a
-    # feeble wipe rather than as a mess wider than the tool. 0.035 keeps every crumb
-    # inside the band with margin.
+    # Scatter radius sized to the sponge's 90 mm band, not the mess: at 0.055 crumbs
+    # spanned wider than the band and strokes missed them.
     scatter_m: float = 0.035
     static_friction: float = 0.6
     dynamic_friction: float = 0.5
@@ -1061,17 +709,7 @@ class DirtConfig:
         self, center: tuple[float, float], surface_z: float
     ) -> list[tuple[float, float, float]]:
         """Crumb centres, scattered about ``center`` and resting on ``surface_z``.
-
-        **Rejection-sampled so no two crumbs overlap**, which a plain uniform scatter
-        does not give you. Measured with the naive version: crumbs spawned
-        interpenetrating, PhysX shoved them apart on the first step, and they drifted
-        up to 12.8 mm sideways *while settling* -- before anything had wiped. That
-        reads as the discarded-collider trap in ``verify_dirt_settled`` and it is
-        nothing of the sort; it is the scene being authored in an illegal state.
-
-        Deterministic for a given seed, and it raises rather than silently placing
-        fewer crumbs if the scatter cannot hold them.
-        """
+        Rejection-sampled so no two crumbs overlap -- a uniform scatter let PhysX shove them apart unwiped."""
         rng = random.Random(self.seed)
         # Diagonal, not edge: two axis-aligned cubes touch corner-first.
         separation = float(self.size) * math.sqrt(2.0) * 1.05
@@ -1102,12 +740,7 @@ class DirtConfig:
 
     def validate_placement(self, center, surface_z: float, mount) -> None:
         """Reject crumbs seeded over the basin, and report any out of reach.
-
-        Same split as ``SpillConfig.validate_placement`` and for the same reasons: a
-        crumb spawned above the sink opening falls in unwiped and inflates the score,
-        which is a hard failure; one merely out of reach is reported, because the
-        crumbs get shoved about and where they start is not where they end.
-        """
+        Sink placement is a hard failure; being merely out of reach is reported, since crumbs get shoved."""
         placed = self.world_positions(center, surface_z)
         over_sink = [p for p in placed if is_over_the_sink(p[0], p[1])]
         if over_sink:
@@ -1145,15 +778,7 @@ def build_dirt(
     index: int = 0,
 ) -> DirtInfo:
     """Author the loose crumbs, resting on the work surface.
-
-    Must run before ``World()``/``world.reset()``.
-
-    **No contact offset is authored**, deliberately, and for the reason
-    ``parol6_scene.build_grasp_cube`` records: CLAUDE.md's measured table has every
-    sub-minimum offset discarding the collider and the body free-falling, while
-    authoring none at all lands correctly. The engine default stands and the settled
-    position is read back instead.
-    """
+    Must run before ``World()``/``world.reset()``. No contact offset is authored -- the engine default lands correctly."""
     from pxr import Gf, Sdf, UsdGeom, UsdPhysics, UsdShade
 
     config = config or DirtConfig()
@@ -1214,22 +839,7 @@ def verify_dirt_settled(
     xy_tolerance_m: float = 0.030,
 ) -> str:
     """Assert the crumbs reached PhysX and are still on the counter.
-
-    Pure, the same split as ``parol6_scene.verify_grasp_cube``, and the **Z** half is
-    there for the same reason: a discarded collider produces no error, no warning, and
-    a body hundreds of metres down. That half stays tight.
-
-    **The lateral half is deliberately loose, and the first version had it wrong.** It
-    asserted the crumbs were within 6 mm of where they were authored and failed at
-    12.1 mm -- reported, correctly by its own logic, as the discarded-collider trap.
-    It is nothing of the sort. The crumbs are seeded *under the puddle*, and a 16 g
-    spill collapsing out of its seeded layer flows around them and nudges them a
-    centimetre. That is the spill behaving like a spill, and asserting it away would
-    mean asserting the liquid does nothing.
-
-    What actually has to hold before wiping is that the crumbs are on the counter and
-    have not fallen through it, which is the Z test and the score, not the seed.
-    """
+    Lateral tolerance is deliberately loose -- the spill collapsing onto them is real physics, not a discarded collider."""
     authored = info.positions
     measured = [tuple(float(v) for v in p) for p in measured_positions]
     if len(measured) != len(authored):

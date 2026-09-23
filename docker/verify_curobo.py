@@ -1,37 +1,6 @@
 #!/usr/bin/env python3
 """Verify that cuRobo actually reached this image, and that it reached it intact.
-
-Run two ways:
-
-``--build``
-    What ``Dockerfile.curobo``'s final layer runs. No GPU is attached during
-    ``docker build``, so this checks only what is checkable without a device:
-    which torch resolves, that it is the CUDA build expected, that cuRobo
-    imports, and that its CUDA kernels were actually compiled.
-
-no flag (the default)
-    The same checks plus the ones that need a live GPU -- ``torch.cuda`` is
-    available, the device is the architecture the kernels were built for, and a
-    cuRobo tensor allocates on it. ``scripts/parol6_curobo.py`` calls this at
-    startup so a broken install is named at the banner rather than misdiagnosed
-    three layers into a failed plan.
-
-``--torch-only``
-    Only the torch checks, with no requirement that cuRobo is installed. The
-    Dockerfile runs this BEFORE the cuRobo compile, which is the expensive part
-    of the image.
-
-The reason this is a build layer at all: this project keeps finding things that
-never reach the runtime they were authored for -- a visual-only material binding,
-an unschematized SDF collider, a double-scaled collider, a discarded contact
-offset, a dangling URDF material, an STL with no normals. A pip install that
-"succeeded" while compiling nothing is the same shape, and it is invisible until
-the first plan.
-
-It also catches the inverse, which cost a build here: a thing wrongly believed
-ABSENT. ``omni.isaac.ml_archive`` did not disappear in 6.0.1 -- it moved to
-``extsDeprecated/`` and still ships torch.
-"""
+Run with ``--build`` at build time (no GPU yet), no flag at runtime, or ``--torch-only`` before the expensive cuRobo compile."""
 
 from __future__ import annotations
 
@@ -55,13 +24,7 @@ def _ok(message: str) -> None:
 
 def torch_installs() -> list[str]:
     """Every distinct torch on the image, resolved through symlinks.
-
-    ``realpath`` is what makes this meaningful. Isaac Sim ships torch inside
-    ``extsDeprecated/omni.isaac.ml_archive/pip_prebundle``, and an image that also
-    has one in ``site-packages`` may have **two installs** or **one install and a
-    symlink** -- which look identical to a path search and are completely
-    different to a linker. Isaac Lab's own image is the second kind, on purpose.
-    """
+    ``realpath`` is what makes this meaningful: two installs can look identical to a path search."""
     root = os.environ.get("ISAACSIM_ROOT_PATH", "/isaac-sim")
     found = glob.glob(os.path.join(root, "**", "torch", "version.py"), recursive=True)
     return sorted({os.path.realpath(path) for path in found})
@@ -69,18 +32,7 @@ def torch_installs() -> list[str]:
 
 def check_torch() -> list[str]:
     """One torch, built for the CUDA this image's toolkit matches.
-
-    **Two torches on one image is the failure this whole profile exists to
-    avoid**, and it is silent: cuRobo compiles its CUDA kernels against whichever
-    copy ``pip`` sees, Kit then imports the other, and the mismatch surfaces as an
-    ABI fault on the first plan rather than at install time.
-
-    It is a live risk here rather than a hypothetical. Isaac Sim 6.0.1 ships
-    ``torch 2.11.0+cu128`` in ``extsDeprecated/omni.isaac.ml_archive`` and **Kit
-    loads torch from that path**, while a bare ``python.sh`` does not even have it
-    on ``sys.path``. So "which torch is installed" and "which torch runs" are two
-    questions with two answers, and only counting the installs settles it.
-    """
+    Two torches on one image is a silent failure: an ABI fault at the first plan, not at install time."""
     failures: list[str] = []
     try:
         import torch
@@ -163,9 +115,8 @@ def check_device() -> list[str]:
     total_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
     _ok(f"GPU {name}, sm_{major}{minor}, {total_gb:.1f} GiB")
 
-    # The kernels were compiled for a specific architecture list. A device
-    # outside it still runs via +PTX JIT, but slowly and silently -- worth
-    # naming rather than discovering as "the first plan takes 40 seconds".
+    # Outside the compiled architecture list, kernels still run via +PTX JIT --
+    # slowly and silently, worth naming rather than discovering as a 40s first plan.
     arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST", "")
     if arch_list and f"{major}.{minor}" not in arch_list:
         print(
@@ -184,10 +135,8 @@ def check_device() -> list[str]:
     else:
         _ok(f"cuRobo tensor on {probe.device}")
 
-    # CLAUDE.md records a GPU OOM in this cell that was a *crash*, not an
-    # exception -- Kit died inside the renderer and no Python guard could catch
-    # it. MotionGen.warmup() plus a rendering viewport is the tight case, so say
-    # the budget out loud rather than discovering it as a dead process.
+    # A GPU OOM here is a crash, not a catchable exception -- Kit dies inside the
+    # renderer. warmup() plus a rendering viewport is the tight case; say the budget out loud.
     if total_gb < 10.0:
         print(
             f"WARN: {total_gb:.1f} GiB of VRAM. MotionGen.warmup() alongside a "

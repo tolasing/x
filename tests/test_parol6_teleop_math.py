@@ -1,11 +1,5 @@
 """Unit tests for the PAROL6 gamepad control law's pure math.
-
-No Isaac Sim, no upstream checkout, no ``pinocchio`` -- ``parol6_teleop_math`` is
-``numpy`` only precisely so this file can run on a bare interpreter. That matters
-more here than elsewhere: ``parol6_teleop.py`` builds a ``SimulationApp`` at module
-scope and cannot be imported by pytest at all, so anything the control law decides
-is only testable if it lives in this module.
-"""
+``numpy`` only, no Isaac Sim -- this is the only place the control law is testable."""
 
 from __future__ import annotations
 
@@ -25,12 +19,7 @@ from parol6.probe import FlangeFrame, level_rotation, topdown_rotation  # noqa: 
 @pytest.fixture(scope="module")
 def flange() -> FlangeFrame:
     """The PAROL6 flange triad, built from its derived axes.
-
-    Synthetic rather than read off the derived URDF so this file needs no upstream
-    checkout, but these are exactly what ``flange_frame()`` derives: approach along
-    local -Z (joint6's own rotation axis, agreeing with the direction L6's mass
-    lies), reference axis +X, and a **zero** tool offset because there is no tool.
-    """
+    Synthetic (no upstream checkout needed), but matches what ``flange_frame()`` derives."""
     return FlangeFrame(np.array([0.0, 0.0, -1.0]), np.array([1.0, 0.0, 0.0]), 0.0)
 
 
@@ -42,9 +31,7 @@ def rot_z(angle: float) -> np.ndarray:
     return tm.rodrigues_exp(np.array([0.0, 0.0, angle]))
 
 
-# --------------------------------------------------------------------------
 # Rodrigues exp/log -- the two degeneracies are the whole reason these are tested
-# --------------------------------------------------------------------------
 
 
 def test_exp_produces_a_rotation():
@@ -60,9 +47,8 @@ def test_exp_log_round_trip():
     for _ in range(200):
         axis = rng.normal(size=3)
         axis /= np.linalg.norm(axis)
-        # Stay inside (0, pi): outside it, log returns the equivalent short
-        # rotation rather than the vector it was handed, which is correct but
-        # not a round trip.
+        # Stay inside (0, pi): outside it, log returns an equivalent short
+        # rotation rather than the vector handed in, which breaks the round trip.
         angle = rng.uniform(1e-6, math.pi - 1e-6)
         rotvec = axis * angle
         assert np.allclose(tm.rodrigues_log(tm.rodrigues_exp(rotvec)), rotvec, atol=1e-9)
@@ -103,9 +89,7 @@ def test_log_at_half_turn_recovers_the_axis():
         assert np.allclose(tm.rodrigues_exp(recovered), rotation, atol=1e-9)
 
 
-# --------------------------------------------------------------------------
 # Command frames
-# --------------------------------------------------------------------------
 
 
 def test_base_frame_passes_the_command_through(flange):
@@ -195,22 +179,12 @@ def test_degenerate_rotation_falls_back_to_base_instead_of_dividing_by_zero(flan
     assert np.allclose(out_linear, linear)
 
 
-# --------------------------------------------------------------------------
 # The heading sign -- the single most valuable test in this file
-# --------------------------------------------------------------------------
 
 
 def test_the_two_grasp_poses_agree_on_which_way_is_forward(flange):
     """The measured sign fix, codified.
-
-    ``topdown_rotation`` reads its heading off ``normal`` (its approach axis is
-    vertical), ``level_rotation`` off ``approach``. Raw, those two point in exactly
-    OPPOSITE directions -- (0,-1,0) against (0,+1,0) at yaw 0, and (+1,0,0) against
-    (-1,0,0) at yaw +90. Without the negation inside ``tool_yaw_heading`` the
-    operator's forward flips 180 degrees the instant they pitch the wrist between
-    the two, which is the same class of silent mapping break as the B601's measured
-    heading collapse.
-    """
+    Without the negation inside ``tool_yaw_heading``, forward flips 180 degrees mid-pitch."""
     for yaw in np.linspace(-math.pi, math.pi, 17):
         top = tm.tool_yaw_heading(
             topdown_rotation(yaw, flange), flange.approach, flange.normal
@@ -224,10 +198,7 @@ def test_the_two_grasp_poses_agree_on_which_way_is_forward(flange):
 
 def test_the_heading_never_flips_while_the_wrist_pitches(flange):
     """Sweep top-down to level and assert continuity across the branch handover.
-
-    The two branches swap over partway through this sweep, which is exactly where
-    a sign error would show up as a discontinuity rather than as a wrong value.
-    """
+    The branches swap mid-sweep, exactly where a sign error would show as a discontinuity."""
     base = topdown_rotation(0.0, flange)
     headings = []
     for angle in np.linspace(0.0, math.pi / 2, 25):
@@ -253,9 +224,7 @@ def test_the_home_yaw_puts_stick_forward_on_world_x(flange):
     assert np.allclose(out_linear, [1.0, 0.0, 0.0], atol=1e-9)
 
 
-# --------------------------------------------------------------------------
 # The leashes
-# --------------------------------------------------------------------------
 
 
 def test_translation_leash_is_inert_while_the_arm_keeps_up():
@@ -303,9 +272,7 @@ def test_a_non_positive_leash_is_rejected(leash):
         leash(first, second, 0.0)
 
 
-# --------------------------------------------------------------------------
 # The bench floor
-# --------------------------------------------------------------------------
 
 
 def test_floor_clamp_lifts_a_target_below_it():
@@ -335,14 +302,7 @@ def test_orientation_floor_hits_the_measured_endpoints(flange):
 
 def test_the_floor_RISES_as_the_wrist_levels(flange):
     """The direction is asserted rather than left implicit, because it has flipped.
-
-    It used to fall (0.080 top-down to 0.040 level) while these were **flange**
-    floors on a bare arm. Re-measured as **TCP** floors with the SSG-48 fitted, it
-    rises: top-down never stalls down to 0.020 m, because the fingertips hang
-    0.1811 m below the flange and reach the surface while the flange stays high,
-    whereas level runs out of IK below 0.080 m. Both numbers come from
-    ``parol6_sim_check.py --clearance-sweep``; see ``TOPDOWN_FLOOR_M``.
-    """
+    It fell as flange floors on a bare arm; refitted as TCP floors it rises instead."""
     base = topdown_rotation(0.0, flange)
     floors = [
         tm.orientation_floor(rot_x(angle) @ base, flange.approach)
@@ -360,19 +320,12 @@ def test_a_wrist_pointing_up_gets_the_level_floor_not_a_negative_one(flange):
     assert tm.orientation_floor(upward, flange.approach) == pytest.approx(tm.LEVEL_FLOOR_M)
 
 
-# --------------------------------------------------------------------------
 # The tool point -- "the control should target the eef"
-# --------------------------------------------------------------------------
 
 
 def test_the_tool_offset_is_zero_because_there_is_no_tool(flange):
     """The seam, asserted as a seam. See ``tcp_offset_vector``'s docstring.
-
-    On the B601 this vector is 0.042 m and skipping it put the jaws past the
-    connector so they closed on air. Here it is exactly zero, so the tool point and
-    the tool frame coincide -- and this test is what would fail loudly if the
-    SSG-48 were grafted on without ``flange_frame()`` being taught its offset.
-    """
+    Zero here; would fail loudly if the SSG-48 were grafted on without this offset."""
     offset = tm.tcp_offset_vector(flange)
     assert float(np.linalg.norm(offset)) == pytest.approx(0.0)
 
@@ -387,12 +340,7 @@ def test_tool_and_tcp_round_trip(flange):
 
 def test_the_round_trip_still_holds_for_a_hypothetical_grafted_tool(flange):
     """The offset machinery must be correct BEFORE a tool makes it load-bearing.
-
-    A zero vector round-trips through any transform, so the tests above cannot
-    distinguish working code from a no-op. This one feeds a non-zero offset of the
-    size an SSG-48 would have and checks the geometry the B601 got wrong: aiming
-    the tool frame at the workpiece leaves the tool point that far past it.
-    """
+    A zero offset round-trips trivially; this feeds a non-zero one to prove it actually works."""
     grafted = FlangeFrame(flange.approach, flange.spread, 0.10)
     offset = tm.tcp_offset_vector(grafted)
     assert float(np.linalg.norm(offset)) == pytest.approx(0.10)
@@ -406,9 +354,7 @@ def test_the_round_trip_still_holds_for_a_hypothetical_grafted_tool(flange):
     assert np.allclose(tool[:2], tcp[:2], atol=1e-9)
 
 
-# --------------------------------------------------------------------------
 # Frame continuity -- the test that should have existed before anyone drove it
-# --------------------------------------------------------------------------
 
 
 def _pitch_sweep(flange, degrees):
@@ -424,21 +370,7 @@ def rot_y(angle: float) -> np.ndarray:
 
 def test_tool_yaw_heading_flips_during_a_pitch_sweep(flange):
     """Codifies the bug rather than pretending it is fixed.
-
-    Found by driving the arm: the D-pad pitches the wrist and at 45 degrees the
-    stick frame reverses, so forward becomes backward mid-motion. The cause is
-    structural -- ``approach`` and ``normal`` are orthogonal in 3D, so their
-    horizontal projections are anti-parallel in a pitch sweep, and a branch switch
-    between them cannot be made continuous by any fixed sign.
-
-    The ORIGINAL test compared ``topdown_rotation(roll)`` against
-    ``level_rotation(roll)`` -- two different rotations that happen to agree -- and
-    passed while the arm was unusable. This one sweeps a single continuous path,
-    which is the only thing that can catch it.
-
-    Asserted as still-broken so that ``tool-yaw`` cannot quietly become the default
-    again. If someone fixes it, this test fails and should be inverted.
-    """
+    Asserted as still-broken; if someone fixes ``tool-yaw``, invert this test."""
     headings = [
         tm.tool_yaw_heading(rotation, flange.approach, flange.normal)
         for _, rotation in _pitch_sweep(flange, range(0, 95, 5))
@@ -451,11 +383,7 @@ def test_tool_yaw_heading_flips_during_a_pitch_sweep(flange):
 
 def test_polar_heading_cannot_flip_during_a_pitch_sweep(flange):
     """The property the polar frame exists for, asserted on the same sweep.
-
-    Polar takes its heading from the tool's POSITION about the base, so a wrist
-    rotation cannot touch it. Here the position is held fixed while the orientation
-    sweeps through the whole range that breaks tool-yaw.
-    """
+    Polar takes its heading from tool POSITION, so a wrist rotation cannot touch it."""
     position = np.array([0.18, 0.0, 0.15])
     headings = []
     for _, rotation in _pitch_sweep(flange, range(0, 95, 5)):
@@ -475,10 +403,7 @@ def test_polar_heading_cannot_flip_during_a_pitch_sweep(flange):
 
 def test_polar_swings_around_the_base_and_holds_radius(flange):
     """Sideways stick must go tangentially, not outward.
-
-    The measured failure it fixes: a Cartesian +Y push from radius 0.227 m reached
-    0.348 m against a 0.3565 m limit within 0.25 m of stick, and left the work zone.
-    """
+    Measured failure: a Cartesian +Y push grew the radius from 0.227 m to 0.348 m, leaving the work zone."""
     position = np.array([0.18, 0.0, 0.10])
     sideways, _ = tm.apply_command_frame(
         np.array([0.0, 1.0, 0.0]),

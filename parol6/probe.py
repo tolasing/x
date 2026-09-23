@@ -1,57 +1,5 @@
 """Stage-B kinematic feasibility for the PAROL6, in pure Python.
-
-No ``SimulationApp``: this needs only numpy and pinocchio, so it runs before
-Isaac Sim is worth starting and gates whether it is.
-
-**The B601 and Arctos modules this file's comments compare against are not on
-this branch** -- ``bench_reach.py``, ``arctos_probe.py`` and the rest live on
-``cabling`` and ``arctos``. The comparisons are kept because the numbers are
-measured and they are what make this arm's own envelope legible; read them as
-provenance, not as files to open.
-
-It answers three questions, in order of how much they decide:
-
-1. **Does the repaired URDF model cleanly?** ``nq == nv`` is the specific check --
-   ``arm_ik.PinocchioArmIK`` indexes ``q`` by joint ordinal, and upstream's
-   ``continuous`` ``L6`` would have made ``nq = nv + 1``.
-
-2. **Can the tool point at the bench?** The question that cost this project the
-   most on the B601, twice, and the one the Arctos answered in the affirmative.
-
-3. **How big is the workspace, and how well conditioned?** Reach envelope from
-   the same sample, then a real IK spot-check at bench-plausible heights, scored
-   against ``SINGULARITY_FLOOR``.
-
-**Unlike the Arctos, the joint limits here are upstream's published ones**, not
-guesses -- see ``parol6_robot``'s docstring for the one caveat (upstream publishes
-them twice and the two do not agree). What *is* assumed here is the tool frame, and
-for a different reason: there is no gripper.
-
-## There is no gripper, so the flange axis is derived rather than measured
-
-``arctos_probe.gripper_frame()`` reads the jaw joints' own prismatic axis and the
-finger midpoint straight out of the URDF -- the B601's "the jaws are not at the tool
-frame" lesson applied before it could cost anything. Upstream's PAROL6 description
-ends at the ``L6`` flange and ships no tool at all, so there are no jaw joints to
-read and that measurement does not exist here.
-
-``flange_frame()`` derives the approach axis instead, and **cross-checks it two
-independent ways** rather than picking a column and hoping:
-
-* ``joint6``'s own rotation axis, which URDF expresses in the child link's frame.
-  A tool bolted to a flange spins about that axis, so it is the axis a tool points
-  along -- but on its own it does not say which of the two directions is *outward*.
-* The direction ``L6``'s own centre of mass sits from its origin. The link's body
-  is the flange casting, so the way its mass lies is the way the link extends.
-
-Both give ``-Z`` in ``L6``'s frame, and ``flange_frame()`` raises if they ever
-disagree. ``spread`` and ``normal`` complete the triad deterministically; without
-jaws neither has a physical meaning yet, they only pin the roll of a grasp pose. A
-grafted SSG-48 would replace this whole function with the Arctos's measured one.
-
-The TCP offset is **0.0** -- the tool point *is* the flange origin, because there is
-no tool. That is the one number here most certain to change when a gripper is added.
-"""
+No ``SimulationApp``: needs only numpy and pinocchio, so it gates whether starting Isaac Sim is even worth it."""
 
 from __future__ import annotations
 
@@ -74,31 +22,17 @@ from parol6.robot import (  # noqa: E402
 
 WORLD_DOWN = np.array([0.0, 0.0, -1.0])
 
-# Below what min_sv a grasp pose is not worth certifying. Lives here because this
-# is the module that sweeps and reports conditioning; it used to live in the
-# B601's bench_reach, which this branch no longer carries.
-#
-# It bounds a STATIC grasp cell, and is deliberately not a gate on driving: a
-# transient dip while slewing is a different claim, and fading stick authority
-# near a singularity makes an arm feel dead exactly where the operator needs
-# authority to steer out. parol6_teleop reports min_sv against this and never
-# acts on it.
+# Below what min_sv a grasp pose is not worth certifying. Bounds a STATIC cell only --
+# deliberately not a gate on driving, where a transient dip is a different claim.
 SINGULARITY_FLOOR = 2e-3
 
-# The rectangle ``--footprint`` grids when it sweeps coverage by mount position.
-#
-# **These are the B601's packing table, not this arm's counter**, and they are
-# kept at their measured values on purpose: the mount-position table recorded for
-# this arm was measured on this grid, so changing them would silently invalidate
-# it. The shipped cell stands the arm in front of a kitchen counter
-# (``kitchen_scene.COUNTER_*``); re-aiming the sweep at that surface is a
-# deliberate re-measurement, not a side effect of tidying up.
+# The rectangle ``--footprint`` grids when sweeping coverage by mount position.
+# These are the B601's packing table, not this arm's counter -- kept fixed since the recorded table was measured on this exact grid.
 FOOTPRINT_SWEEP_LENGTH_M = 2.4736
 FOOTPRINT_SWEEP_DEPTH_M = 0.7620
 
 # The bands CLAUDE.md uses for the B601's and the Arctos's down-axis tables,
-# reproduced exactly so all three are directly comparable. Heights are relative to
-# the mounting plane -- for a flat-bolted arm that is base_link's own origin.
+# reproduced exactly so all three are directly comparable.
 HEIGHT_BANDS: tuple[tuple[float, float], ...] = (
     (-0.20, -0.10),
     (-0.05, 0.00),
@@ -115,55 +49,28 @@ PRINCIPAL_AXES: dict[str, np.ndarray] = {
     "-Z": np.array([0.0, 0.0, -1.0]),
 }
 
-# Heights to sweep, measured from base_link. The arm bolts to the surface it works
-# on, so its work band is *above* the base plane. Two negatives are kept to show
-# where it stops being able to reach below its own base plate at all.
+# Heights to sweep, measured from base_link. Two negatives are kept to show where
+# it stops being able to reach below its own base plate at all.
 BENCH_WORK_HEIGHTS = (-0.06, -0.02, 0.02, 0.06, 0.10, 0.15, 0.25)
 
-# Radii to sweep. Shorter than the Arctos's (0.15..0.45) because this arm reaches
-# 400 mm against that one's 584: sweeping past the envelope measures nothing but
-# the envelope.
+# Radii to sweep. Shorter than the Arctos's (0.15..0.45): this arm reaches 400 mm
+# against that one's 584, and sweeping past the envelope measures nothing.
 BENCH_WORK_RADII = (0.12, 0.20, 0.28, 0.36)
 
-# Azimuths to place work cells at, about the arm's own axis. joint1 is limited to
-# +-1.7 rad (97.4 deg), so anything past that is behind the arm and unreachable at
-# any orientation -- measured: at azimuth 180 deg, all 24 rolls fail.
+# Azimuths to place work cells at. joint1's +-1.7 rad (97.4 deg) limit means
+# anything past that is behind the arm and unreachable at any orientation.
 BENCH_WORK_AZIMUTHS = (0.0, math.pi / 4, math.pi / 2)
 
-# Tool rolls to try about the approach axis, **independent of the azimuth the cell
-# sits at**. That independence is the whole point, and it is the one thing
-# ``arctos_probe`` does not do.
-#
-# ``arctos_probe.work_band_sweep()`` passes a single ``yaw`` to both the cell's
-# position *and* its tool rotation, which is harmless on that arm. Ported straight
-# across, it made this one report **0 of 84 top-down cells solved** at every height
-# and radius -- while the free-space alignment survey said the approach axis reaches
-# 1.000 down at every one of them. Measured, the two are not in conflict:
-#
-#     azimuth   0 deg: of 24 rolls tried, the only one that fails is   0 deg
-#     azimuth  45 deg: of 24 rolls tried, the only one that fails is  45 deg
-#     azimuth  90 deg: of 24 rolls tried, the only one that fails is  90 deg
-#
-# The single degenerate roll at each cell is exactly the roll that equals the
-# azimuth -- where the reference axis lies along the radial direction and the base
-# yaw and the flange roll line up -- and coupling the two demanded precisely that
-# roll at every cell in the sweep. 23 of 24 rolls solve; the sweep asked for the
-# 24th, 84 times, and reported that the arm could not do it at all.
-#
-# For a bare flange the roll about the approach axis has no physical meaning (there
-# are no jaws to line up), so a fixed fan over the circle is both the honest
-# measurement and the correct one. It is deliberately *not* offset from the azimuth
-# to dodge the degenerate roll: it is a fixed fan, and the degenerate roll is simply
-# one entry of it.
+# Tool rolls to try, independent of the cell's azimuth -- coupling them (as
+# ``arctos_probe`` does) made this arm report 0 of 84 top-down cells solved, when 23 of 24 rolls actually solve at each cell.
 GRASP_ROLLS = tuple(i * math.pi / 4 for i in range(8))
 
 # Alignment above which an axis counts as able to point straight down. 0.99 is
 # ~8 degrees off vertical.
 DOWN_ALIGNED = 0.99
 
-# Measured on the derived URDF at 400k samples, relative to base_link. Quoted to
-# the **bare flange**: the vendor's 0.400 m is "with the standard gripper", and
-# there is no gripper here, so this is the shorter figure and not a contradiction.
+# Measured on the derived URDF at 400k samples. Quoted to the bare flange, so
+# shorter than the vendor's 0.400 m "with the standard gripper" figure.
 MAX_RADIAL_REACH_M = 0.3565
 MAX_HEIGHT_ABOVE_BASE_M = 0.4721
 # Positive, and that is the headline: the flange never gets *down* to its own base
@@ -179,12 +86,7 @@ TCP_JOINT_NAME = "tool_tcp_joint"
 
 class FlangeFrame:
     """The bare flange's orthonormal axes, derived from the URDF.
-
-    Same interface as ``arctos_probe.GripperFrame`` so the grasp-pose builders and
-    the teleop heading below are structurally identical, but the axes come from
-    different evidence -- see this module's docstring. ``offset`` is 0.0: with no
-    tool, the tool point is the flange origin.
-    """
+    ``offset`` is always 0.0 here: with no tool, the tool point is the flange origin."""
 
     def __init__(self, approach: np.ndarray, spread: np.ndarray, offset: float = 0.0) -> None:
         self.approach = approach / np.linalg.norm(approach)
@@ -207,12 +109,7 @@ class FlangeFrame:
 
 def flange_frame(urdf_path: Path) -> FlangeFrame:
     """Derive the flange triad, cross-checking the approach axis two ways.
-
-    Returns axes in ``L6``'s own frame. Raises if the joint axis and the link's
-    mass distribution disagree about which way the flange faces -- a silent
-    disagreement there would put every grasp pose in this module 180 degrees out,
-    and nothing downstream would say so.
-    """
+    Raises if the joint axis and the link's mass distribution disagree about which way the flange faces."""
     robot = ElementTree.parse(urdf_path).getroot()
 
     joint = robot.find(f"./joint[@name='{FLANGE_JOINT_NAME}']")
@@ -256,18 +153,7 @@ def flange_frame(urdf_path: Path) -> FlangeFrame:
 
 def _tcp_offset(robot: ElementTree.Element, approach: np.ndarray) -> float:
     """Distance from the flange origin to the tool's own TCP frame, or 0.0 bare.
-
-    **Measured out of the description, not passed in**, so it cannot disagree with
-    the URDF the solver is built from -- the same reason the approach axis above is
-    derived twice and cross-checked rather than transcribed. With no tool grafted
-    there is no ``tool_tcp`` link and this is 0.0, which is the value this function
-    hard-coded while the branch had no gripper at all.
-
-    Raises if the TCP does not lie along the approach axis. It has no business
-    anywhere else: a sideways TCP would mean the fingers do not point where the
-    flange does, and every grasp pose built by ``topdown_rotation`` and
-    ``level_rotation`` assumes they do.
-    """
+    Raises if the TCP does not lie along the approach axis, which every grasp-pose builder here assumes."""
     joint = robot.find(f"./joint[@name='{TCP_JOINT_NAME}']")
     if joint is None:
         return 0.0
@@ -369,9 +255,7 @@ def topdown_rotation(roll: float, frame: FlangeFrame) -> np.ndarray:
 
 def level_rotation(roll: float, frame: FlangeFrame) -> np.ndarray:
     """Flange held flat, coming in level -- the B601's ``pinch_tool_rotation``.
-
-    The ``normal`` axis takes the vertical, so the approach axis stays horizontal.
-    """
+    The ``normal`` axis takes the vertical, so the approach axis stays horizontal."""
     return _frame_from(
         frame.normal,
         WORLD_DOWN,
@@ -392,21 +276,7 @@ def best_conditioned_grasp(
     target_sv: float = 0.10,
 ):
     """Best-conditioned IK solution for a grasp at ``local``, over a roll fan.
-
-    Returns ``(q, min_sv)``, or ``(None, -1.0)`` if nothing solved. ``local`` is
-    relative to the mount, because the Pinocchio model is rooted at the fixed
-    ``base_link``.
-
-    ``local`` is given independently of ``rolls``, so this one was never subject to
-    the position/roll coupling described against ``GRASP_ROLLS``. Roll is free by
-    default, and callers needing a *specific* heading -- the teleop homing pose,
-    whose roll fixes the initial stick mapping -- pass a single-entry ``rolls``,
-    because a fan returns whichever happened to be best conditioned and would leave
-    that mapping arbitrary. The **best-conditioned** solution is kept
-    rather than the first: ``CLAUDE.md`` records that taking the first dragged a
-    kitchen-sweep cell to ``min_sv`` 0.0010, under ``SINGULARITY_FLOOR``, while a
-    0.15 solution existed at the same cell.
-    """
+    Returns ``(q, min_sv)``, or ``(None, -1.0)`` if nothing solved; keeps the best-conditioned solve, not the first, since the first can land under ``SINGULARITY_FLOOR`` while a better one exists."""
     import pinocchio as pin
 
     rng = np.random.default_rng(seed)
@@ -439,14 +309,7 @@ def work_band_sweep(
     seed: int = 7,
 ) -> dict:
     """Solve a height x radius grid of grasp poses over the arm's work area.
-
-    Shaped like ``bench_reach.sweep()`` and ``arctos_probe.work_band_sweep()`` and
-    for the same purpose: a map of where the arm can work, not a pass/fail.
-
-    **One structural difference from the Arctos version, and it changes the answer
-    from 0% to 100%:** the tool roll is swept independently of the azimuth the cell
-    sits at, rather than being the same angle. See ``GRASP_ROLLS``.
-    """
+    Tool roll is swept independently of the cell's azimuth -- coupling them (the Arctos way) changes the answer from 100% to 0% solved; see ``GRASP_ROLLS``."""
     import pinocchio as pin
 
     lower, upper = ik.controlled_limits
@@ -541,16 +404,7 @@ def footprint_sweep(
     seed: int = 11,
 ) -> dict:
     """How much of the work surface can the arm reach, bolted at ``mount_x``?
-
-    The arm stands **on** the surface, so a grasp at ``grasp_height`` is that far
-    *above* its own base plane. ``keep_out`` excludes cells inside the arm's own
-    footprint, where the base casting is -- a cell there is not a task, it is a
-    collision. It is 0.10 rather than the Arctos's 0.12 because this is a smaller
-    arm on a smaller base.
-
-    The tool roll is free and swept independently of where the cell sits -- see
-    ``GRASP_ROLLS`` for what tying the two together cost.
-    """
+    ``keep_out`` excludes cells inside the arm's own footprint -- a cell there is a collision, not a task."""
     import pinocchio as pin
 
     lower, upper = ik.controlled_limits
@@ -576,10 +430,8 @@ def footprint_sweep(
             if radius < keep_out:
                 continue
             total += 1
-            # A cell further away than the arm can reach at *any* orientation is not
-            # a candidate, and burning 8 rolls x 9 seeds on each one is most of the
-            # runtime: this arm reaches 0.36 m and the table is 2.47 m long, so the
-            # overwhelming majority of cells are in this branch.
+            # Skip cells outside the reach envelope entirely -- most cells in this 2.47 m
+            # table land here, and 8 rolls x 9 seeds each would dominate the runtime.
             if radius > MAX_RADIAL_REACH_M:
                 continue
             best_sv = -1.0

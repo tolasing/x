@@ -20,23 +20,7 @@ from .state_file import StateFile
 # https://github.com/osrf/rocker
 def configure_x11(statefile: StateFile) -> dict[str, str]:
     """Configure X11 forwarding by creating and managing a temporary .xauth file.
-
-    If xauth is not installed, the function prints an error message and exits. The message
-    instructs the user to install xauth with 'apt install xauth'.
-
-    If the .xauth file does not exist, the function creates it and configures it with the necessary
-    xauth cookie.
-
-    Args:
-        statefile: An instance of the configuration file class.
-
-    Returns:
-        A dictionary with two key-value pairs:
-
-        - "__ISAACLAB_TMP_XAUTH": The path to the temporary .xauth file.
-        - "__ISAACLAB_TMP_DIR": The path to the directory where the temporary .xauth file is stored.
-
-    """
+    Exits if ``xauth`` is not installed; returns the ``__ISAACLAB_TMP_XAUTH``/``__ISAACLAB_TMP_DIR`` paths."""
     # check if xauth is installed
     if not shutil.which("xauth"):
         print("[INFO] xauth is not installed.")
@@ -63,22 +47,7 @@ def configure_x11(statefile: StateFile) -> dict[str, str]:
 
 def x11_check(statefile: StateFile) -> tuple[list[str], dict[str, str]] | None:
     """Check and configure X11 forwarding based on user input and existing state.
-
-    This function checks if X11 forwarding is enabled in the configuration file. If it is not configured,
-    the function prompts the user to enable or disable X11 forwarding. If X11 forwarding is enabled, the function
-    configures X11 forwarding by creating a temporary .xauth file.
-
-    Args:
-        statefile: An instance of the configuration file class.
-
-    Returns:
-        If X11 forwarding is enabled, the function returns a tuple containing the following:
-
-        - A list containing the x11.yaml file configuration option for docker-compose.
-        - A dictionary containing the environment variables for the container.
-
-        If X11 forwarding is disabled, the function returns None.
-    """
+    Prompts on first run if unconfigured; returns None if forwarding is disabled."""
     # set the namespace to X11 for the statefile
     statefile.namespace = "X11"
     # check if X11 forwarding is enabled
@@ -122,13 +91,7 @@ def x11_check(statefile: StateFile) -> tuple[list[str], dict[str, str]] | None:
 
 
 def x11_cleanup(statefile: StateFile):
-    """Clean up the temporary .xauth file used for X11 forwarding.
-
-    If the .xauth file exists, this function deletes it and remove the corresponding state variable.
-
-    Args:
-        statefile: An instance of the configuration file class.
-    """
+    """Clean up the temporary .xauth file used for X11 forwarding."""
     # set the namespace to X11 for the statefile
     statefile.namespace = "X11"
 
@@ -143,16 +106,7 @@ def x11_cleanup(statefile: StateFile):
 
 
 def create_x11_tmpfile(tmpfile: Path | None = None, tmpdir: Path | None = None) -> Path:
-    """Creates an .xauth file with an MIT-MAGIC-COOKIE derived from the current ``DISPLAY`` environment variable.
-
-    Args:
-        tmpfile: A Path to a file which will be filled with the correct .xauth info.
-        tmpdir: A Path to the directory where a random tmp file will be made.
-            This is used as an ``--tmpdir arg`` to ``mktemp`` bash command.
-
-    Returns:
-        The Path to the .xauth file.
-    """
+    """Creates an .xauth file with an MIT-MAGIC-COOKIE derived from the current ``DISPLAY`` environment variable."""
     if tmpfile is None:
         if tmpdir is None:
             add_tmpdir = ""
@@ -181,21 +135,7 @@ def create_x11_tmpfile(tmpfile: Path | None = None, tmpdir: Path | None = None) 
 
 def x11_refresh(statefile: StateFile):
     """Refresh the temporary .xauth file used for X11 forwarding.
-
-    If x11 is enabled, this function generates a new .xauth file with the current MIT-MAGIC-COOKIE-1.
-    The new file uses the same filename so that the bind-mount and ``XAUTHORITY`` var from build-time
-    still work.
-
-    As the envar ``DISPLAY` informs the contents of the MIT-MAGIC-COOKIE-1, that value within the container
-    will also need to be updated to the current value on the host. Currently, this done automatically in
-    :meth:`ContainerInterface.enter` method.
-
-    The function exits if X11 forwarding is enabled but the temporary .xauth file does not exist. In this case,
-    the user must rebuild the container.
-
-    Args:
-        statefile: An instance of the configuration file class.
-    """
+    Reuses the same filename so the bind-mount and ``XAUTHORITY`` stay valid; exits if enabled but the file is missing."""
     # set the namespace to X11 for the statefile
     statefile.namespace = "X11"
 

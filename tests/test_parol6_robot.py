@@ -1,10 +1,5 @@
 """Checks on the PAROL6 URDF repair.
-
-Pure Python with no Isaac Sim in the process, the same rule every other module in
-``tests/`` follows. The repair rewrites masses, joint types, joint *names* and mesh
-paths on a file this repo does not own, so each of the six defects
-``parol6_robot`` fixes has a test that fails if the fix is undone.
-"""
+Each of the six defects ``parol6_robot`` fixes has a test that fails if undone."""
 
 from __future__ import annotations
 
@@ -63,7 +58,7 @@ def upstream_root() -> ElementTree.Element:
     return ElementTree.parse(SOURCE_URDF).getroot()
 
 
-# --- the config guards its own inputs ---------------------------------------
+# the config guards its own inputs
 
 
 def test_config_rejects_unknown_joint() -> None:
@@ -130,20 +125,12 @@ def test_config_rejects_a_motor_that_is_not_in_the_bom() -> None:
         Parol6UrdfConfig(motor_assignment=assignment)
 
 
-# --- effort is derived from the published reductions, not guessed flat -------
+# effort is derived from the published reductions, not guessed flat
 
 
 def test_effort_comes_from_each_joint_s_own_bom_motor() -> None:
     """Motor x published reduction x that joint's own drivetrain, per joint.
-
-    **This assertion used to say something different and weaker**: that
-    ``effort / ratio`` was the same constant on all six joints, which is what one
-    invented motor torque across the whole arm produces. The BOM calls for three
-    different motors, so that constant-ratio property is now deliberately false --
-    if it ever comes back, the arm has been collapsed onto a single motor again.
-
-    Upstream authors a flat ``effort="300"``, so the non-flat check stays too.
-    """
+    A flat ``effort/ratio`` across all six would mean a single invented motor again."""
     config = Parol6UrdfConfig()
     derated = Parol6UrdfConfig(usable_torque_fraction=0.5)
     efforts = {name: config.effort_nm(name) for name in ARM_JOINT_NAMES}
@@ -158,12 +145,8 @@ def test_effort_comes_from_each_joint_s_own_bom_motor() -> None:
         assert math.isclose(
             efforts[name], stall * config.usable_torque_fraction, rel_tol=1e-12
         )
-        # **The shipped effort IS the stall figure now**, by explicit decision, so
-        # this no longer asserts a derate. What it asserts instead is that the
-        # derate still works, which is the property that actually matters: feeding
-        # stall torque in gave 8.5 kg of payload against a vendor claim of 1 kg,
-        # from entirely correct published inputs, so the escape hatch back to the
-        # conventional half-of-holding sizing has to keep functioning.
+        # Shipped effort is now the stall figure itself; this asserts the derate
+        # escape hatch (usable_torque_fraction) still works, not that it's applied.
         assert math.isclose(efforts[name], stall, rel_tol=1e-12)
         assert derated.effort_nm(name) < stall
         assert math.isclose(derated.effort_nm(name), 0.5 * stall, rel_tol=1e-12)
@@ -182,7 +165,7 @@ def test_effort_scales_with_the_assumed_scale_factor() -> None:
         assert math.isclose(doubled.effort_nm(name), 2.0 * base.effort_nm(name), rel_tol=1e-12)
 
 
-# --- defect 1: the continuous joint is bounded ------------------------------
+# defect 1: the continuous joint is bounded
 
 
 @requires_upstream
@@ -201,7 +184,7 @@ def test_no_continuous_joints_survive(derived_root: ElementTree.Element) -> None
         assert joint is not None and joint.get("type") == "revolute"
 
 
-# --- defect 2: joint and link names no longer collide -----------------------
+# defect 2: joint and link names no longer collide
 
 
 @requires_upstream
@@ -225,7 +208,7 @@ def test_derived_names_do_not_collide(derived_root: ElementTree.Element) -> None
     assert set(UPSTREAM_JOINT_NAMES) <= links
 
 
-# --- defect 3: effort reaches the file --------------------------------------
+# defect 3: effort reaches the file
 
 
 @requires_upstream
@@ -246,7 +229,7 @@ def test_derived_effort_and_velocity(derived_root: ElementTree.Element) -> None:
         assert math.isclose(float(limit.get("velocity")), config.max_velocity, rel_tol=1e-9)
 
 
-# --- defect 4: the mass correction ------------------------------------------
+# defect 4: the mass correction
 
 
 @requires_upstream
@@ -260,17 +243,10 @@ def test_upstream_mass_is_light(upstream_root: ElementTree.Element) -> None:
 @requires_upstream
 def test_derived_mass_matches_the_target(derived_root: ElementTree.Element) -> None:
     """The rescale hits the arm's 5.5 kg and the tool's own mass rides on top.
-
-    Two figures, deliberately separate: the factor is derived from the arm's links
-    against the vendor's 5.5 kg, while the gripper's 400 g is the vendor's own
-    published number for a different product and must not be rescaled by it. That is
-    why the graft runs *after* the rescale, and this asserts both halves.
-    """
+    The gripper's 400 g is a separate vendor figure and must not be rescaled by it."""
     config = Parol6UrdfConfig()
-    # Against physx_total_mass_kg, not total_mass_kg. The carriage is a third thing
-    # again: scene hardware bolted under the robot, not part of the arm's published
-    # 5.5 kg and not part of the tool's 400 g. Folding it into either would turn a
-    # figure that can be checked against a vendor into one that cannot.
+    # Against physx_total_mass_kg: the carriage is a third mass, neither the arm's
+    # 5.5 kg nor the tool's 400 g, and folding it into either breaks the vendor check.
     assert math.isclose(
         measured_total_mass(derived_root), config.physx_total_mass_kg, rel_tol=1e-9
     )
@@ -323,7 +299,7 @@ def test_centres_of_mass_are_untouched(
         assert before.get("xyz") == after.get("xyz")
 
 
-# --- defect 5: the world link is gone ---------------------------------------
+# defect 5: the world link is gone
 
 
 @requires_upstream
@@ -335,13 +311,7 @@ def test_upstream_has_a_world_link(upstream_root: ElementTree.Element) -> None:
 @requires_upstream
 def test_derived_root_is_the_rail_carriage(derived_root: ElementTree.Element) -> None:
     """``rail_base``, not ``base_link``, and that is what makes the rail a DOF.
-
-    ``fix_base=True`` pins the URDF root. With ``rail_base`` there and ``base_link``
-    hanging off a prismatic joint below it, the carriage is the anchor and the whole
-    robot rides the slide. Pinning ``base_link`` instead is precisely the failure
-    ``bench_robot.py``'s docstring records: the DOF exists, its drive tracks its
-    target perfectly, and the *anchor* slides while the robot stays put.
-    """
+    Pinning ``base_link`` instead lets the anchor slide while the robot stays put."""
     assert derived_root.find(f"./link[@name='{WORLD_LINK_NAME}']") is None
     assert derived_root.find(f"./joint[@name='{WORLD_JOINT_NAME}']") is None
     children = {joint.find("child").get("link") for joint in derived_root.findall("joint")}
@@ -352,9 +322,8 @@ def test_derived_root_is_the_rail_carriage(derived_root: ElementTree.Element) ->
     assert rail is not None and rail.get("type") == "prismatic"
     assert rail.find("parent").get("link") == RAIL_LINK_NAME
     assert rail.find("child").get("link") == BASE_LINK_NAME
-    # The axis is the module's own constant, so the URDF and the controller cannot
-    # disagree about which way the carriage goes -- a disagreement that would be
-    # silent, the arm simply sliding the wrong way with every joint looking healthy.
+    # The module's own constant, so the URDF and controller cannot silently
+    # disagree about which way the carriage goes.
     assert tuple(float(v) for v in rail.find("axis").get("xyz").split()) == RAIL_AXIS_LOCAL
     # The travel is the SCENE's number. CLAUDE.md: the limit the solver obeys lives
     # in the URDF, and a travel raised in the config alone changes nothing at all.
@@ -379,7 +348,7 @@ def test_the_rail_can_be_left_out(tmp_path: Path) -> None:
     build_parol6_urdf(Parol6UrdfConfig())  # restore the shipped artifact
 
 
-# --- defect 6: materials are named and defined ------------------------------
+# defect 6: materials are named and defined
 
 
 @requires_upstream
@@ -419,17 +388,13 @@ def test_zero_alpha_material_raises() -> None:
         _check_materials_are_defined(robot)
 
 
-# --- the published limits, and the guard against them moving ----------------
+# the published limits, and the guard against them moving
 
 
 @requires_upstream
 def test_transcribed_limits_match_upstream(upstream_root: ElementTree.Element) -> None:
     """The honest claim on this branch is "upstream publishes these". Check it.
-
-    ``UPSTREAM_JOINT_LIMITS_RAD`` is a transcription, and a transcription that has
-    drifted from its source is worse than no transcription: it would let this branch
-    keep saying "published" about numbers that are no longer published.
-    """
+    A drifted transcription would let it keep claiming numbers no longer published."""
     for upstream_name, derived_name in zip(UPSTREAM_JOINT_NAMES, ARM_JOINT_NAMES):
         limit = upstream_root.find(f"./joint[@name='{upstream_name}']/limit")
         assert limit is not None
@@ -449,11 +414,7 @@ def test_derived_limits_are_the_configured_ones(derived_root: ElementTree.Elemen
 
 def test_limits_are_asymmetric() -> None:
     """Worth asserting, because it is the whole difference from the Arctos.
-
-    ``arctos_robot.JOINT_LIMITS_DEG`` is six invented symmetric ranges. These are
-    upstream's, and three of them are not symmetric -- which is what a real
-    mechanism looks like and what a guess does not.
-    """
+    Three of the six upstream limits are not symmetric, unlike an invented range."""
     asymmetric = [
         name
         for name, (lower, upper) in UPSTREAM_JOINT_LIMITS_RAD.items()
@@ -462,7 +423,7 @@ def test_limits_are_asymmetric() -> None:
     assert sorted(asymmetric) == ["joint2", "joint3"]
 
 
-# --- structure and paths ----------------------------------------------------
+# structure and paths
 
 
 @requires_upstream
@@ -487,10 +448,7 @@ def test_derived_counts_and_required_links(derived_root: ElementTree.Element) ->
 @requires_upstream
 def test_the_bare_flange_build_adds_no_tool() -> None:
     """``--tool none`` stays a supported build, and is what the old numbers used.
-
-    Every figure this branch measured before the gripper existed was taken on that
-    build, so it has to remain reproducible rather than becoming unreachable.
-    """
+    Every figure measured before the gripper existed was taken on that build."""
     config = Parol6UrdfConfig(tool="none")
     root = ElementTree.parse(build_parol6_urdf(config)).getroot()
     links = {link.get("name") for link in root.findall("link")}
@@ -521,12 +479,8 @@ def test_mesh_uris_are_absolute_and_exist(derived_root: ElementTree.Element) -> 
         path = Path(filename)
         assert path.is_absolute()
         assert path.is_file(), filename
-        # Upstream answers `package://parol6/meshes/` with TWO directories, each
-        # holding only half the files: the committed colcon install tree carries the
-        # arm meshes, the source package carries the tool meshes. One rewrite cannot
-        # serve both, and getting it wrong fails by silently missing meshes rather
-        # than by an error -- so assert which root each came from, not just that it
-        # exists. See parol6_asset.TOOL_MESH_ROOT_TRAP.
+        # Upstream splits meshes across TWO directories (arm vs. tool); getting the
+        # rewrite wrong fails by silently missing meshes, not by an error.
         if SOURCE_MESH_DIR in path.parents:
             arm_meshes += 1
         elif SOURCE_TOOL_MESH_DIR in path.parents:

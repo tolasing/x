@@ -1,9 +1,5 @@
 """Pure math and input shaping for the reBot Cartesian gamepad controller.
-
-The Isaac Sim entrypoint owns USD/physics and gamepad subscriptions.  Keeping
-these operations side-effect free makes the safety limits and DLS solve easy
-to test without starting Kit.
-"""
+Side-effect free, so the safety limits and DLS solve are testable without starting Kit."""
 
 from __future__ import annotations
 
@@ -90,18 +86,7 @@ def _skew(vector: np.ndarray) -> np.ndarray:
 
 def shift_jacobian_reference_point(jacobian: np.ndarray, offset: np.ndarray) -> np.ndarray:
     """Move a geometric Jacobian's reference point by ``offset``.
-
-    PhysX reports an articulation Jacobian about each link's **centre of mass**,
-    while this project targets and measures the link **origin**. On the B601 the
-    gripper_link COM sits 0.114 m inboard of the link origin, so an uncorrected
-    Jacobian describes a point partway up the wrist: commands land short and the
-    arm reconfigures around a tool frame that is not the tool.
-
-    With ``r = p_new - p_old``, rigid-body kinematics give
-    ``v_new = v_old + omega x r``, and ``omega x r = -skew(r) omega``, so the
-    linear block picks up ``-skew(r)`` times the angular block. The angular block
-    is unchanged: every point on a rigid body shares its angular velocity.
-    """
+    PhysX reports the Jacobian about each link's centre of mass, not the origin this project targets."""
     jacobian = np.asarray(jacobian, dtype=np.float64)
     if jacobian.ndim != 2 or jacobian.shape[0] != 6:
         raise ValueError(f"Expected Jacobian shape (6, N), got {jacobian.shape}")
@@ -115,11 +100,7 @@ def shift_jacobian_reference_point(jacobian: np.ndarray, offset: np.ndarray) -> 
 
 def local_frame_jacobian(world_jacobian: np.ndarray, current_rotation: np.ndarray) -> np.ndarray:
     """Express a world geometric Jacobian in the current end-effector frame.
-
-    This is the ``pin.ReferenceFrame.LOCAL`` convention used by
-    ``vectorBH6/reBotArm_control_py``: both the linear and angular rows are
-    rotated by ``R_current.T`` while the joint columns are unchanged.
-    """
+    The ``pin.ReferenceFrame.LOCAL`` convention used by ``vectorBH6/reBotArm_control_py``."""
     world_jacobian = np.asarray(world_jacobian, dtype=np.float64)
     current_rotation = np.asarray(current_rotation, dtype=np.float64)
     if world_jacobian.ndim != 2 or world_jacobian.shape[0] != 6:
@@ -139,11 +120,7 @@ def se3_error_local(
     target_orientation: np.ndarray,
 ) -> np.ndarray:
     """Return ``log6(T_current.inverse() * T_target)`` as ``[rho, phi]``.
-
-    The result matches the LOCAL error used by the linked reBotArm controller.
-    ``rho`` includes the inverse SO(3) left-Jacobian term, which matters when
-    the target orientation is not close to identity.
-    """
+    ``rho`` includes the inverse SO(3) left-Jacobian term, which matters away from identity orientation."""
     current_position = np.asarray(current_position, dtype=np.float64)
     target_position = np.asarray(target_position, dtype=np.float64)
     if current_position.shape != (3,) or target_position.shape != (3,):
@@ -203,12 +180,7 @@ def damped_least_squares_step(
     adaptive_damping: bool = False,
 ) -> np.ndarray:
     """Map a Cartesian pose error to a bounded joint step.
-
-    ``jacobian`` is a world-frame ``(6, N)`` geometric Jacobian with linear
-    rows first and angular rows second.  The damped solve remains finite near
-    singular configurations and the per-joint bound prevents abrupt gamepad
-    commands from destabilizing the contact simulation.
-    """
+    ``jacobian`` is world-frame ``(6, N)``, linear rows first; damping keeps the solve finite near singularities."""
     jacobian = np.asarray(jacobian, dtype=np.float64)
     twist_error = np.asarray(twist_error, dtype=np.float64)
     if jacobian.ndim != 2 or jacobian.shape[0] != 6:
@@ -246,28 +218,7 @@ def levenberg_marquardt_ik_step(
     convergence_threshold: float = 1e-4,
 ) -> np.ndarray:
     """Multi-iteration Levenberg-Marquardt IK: converge within one call.
-
-    Runs up to ``max_iters`` damped least-squares iterations against a single
-    Jacobian read, re-linearizing against a running pose estimate between
-    iterations (``position``/``orientation`` updated from ``jacobian @ dq``,
-    not re-read from physics) instead of taking one single-step DLS solve per
-    caller step. Ported from NVIDIA's ``isaacsim.replicator.teleop``
-    ``LMIKController`` algorithm (same per-iteration damped least-squares
-    structure and joint-limit clamping), adapted to this project's wxyz
-    quaternion convention and kept Isaac-Sim-free so it stays testable on a
-    plain Python runtime like the rest of this module.
-
-    ``jacobian`` must already be sliced to just the controlled arm joints in
-    a consistent world/root frame -- NVIDIA's bundled controllers assume a
-    fixed-base robot (Jacobian columns 0..N are the arm) and don't handle a
-    floating-base articulation's extra six free-root columns, which this
-    project's B601 has; the caller is expected to have already produced a
-    correctly-sliced Jacobian the same way position/orientation error is
-    already computed elsewhere in this module.
-
-    Returns the final **absolute** joint positions (already clamped to
-    ``[joint_lower, joint_upper]``), not a delta.
-    """
+    Returns the final absolute joint positions (already clamped to ``[joint_lower, joint_upper]``), not a delta."""
     jacobian = np.asarray(jacobian, dtype=np.float64)
     if jacobian.ndim != 2 or jacobian.shape[0] != 6:
         raise ValueError(f"Expected Jacobian shape (6, N), got {jacobian.shape}")
@@ -285,9 +236,8 @@ def levenberg_marquardt_ik_step(
     target_position = np.asarray(target_position, dtype=np.float64)
     target_orientation = quat_normalize(target_orientation)
     regularization = float(damping) ** 2
-    # ``jacobian @ jacobian.T`` is always 6x6 regardless of the joint count, so
-    # the Tikhonov term must be 6x6 too. Sizing it from ``n`` only happened to
-    # work while every caller passed a 6-column arm Jacobian.
+    # ``jacobian @ jacobian.T`` is always 6x6 regardless of joint count, so the
+    # Tikhonov term must be too; sizing it from ``n`` only happened to work before.
     eye_6 = np.eye(6)
 
     for _ in range(max(1, int(max_iters))):
@@ -299,12 +249,8 @@ def levenberg_marquardt_ik_step(
         gram = jacobian @ jacobian.T + regularization * eye_6
         dq = jacobian.T @ np.linalg.solve(gram, error)
         clamped = np.clip(q + dq, joint_lower, joint_upper)
-        # Advance the running pose estimate by the delta that was actually
-        # applied, not the raw solve. When a joint saturates, `dq` contains
-        # motion that never happened, and using it lets the estimate drift away
-        # from the real arm -- every later iteration then solves against a pose
-        # the robot is not in. The B601's joint2/joint3 are both capped at an
-        # upper bound of 0, so an inverted mount rides those limits constantly.
+        # Advance by the applied delta, not the raw solve -- a saturated joint's
+        # raw `dq` would drift the estimate away from the real arm.
         applied = clamped - q
         q = clamped
         step = jacobian @ applied
@@ -338,13 +284,7 @@ class GamepadCommand:
 
     def twist(self, *, translation_speed: float, rotation_speed: float, deadzone: float = 0.12) -> np.ndarray:
         """Return a bounded Cartesian velocity in the fixed B601-base frame.
-
-        The Isaac Sim entrypoint rotates this command through the robot base
-        orientation before applying it to the world-frame Cartesian target.
-        Keeping the raw command in base coordinates makes the gamepad
-        directions independent of both the viewport camera and the kitchen
-        scene's placement of the robot.
-        """
+        Kept in base coordinates so gamepad directions stay independent of the viewport camera and robot placement."""
         def axis(positive: float, negative: float) -> float:
             return apply_deadzone(float(positive) - float(negative), deadzone)
 

@@ -1,79 +1,5 @@
 """The floor rail the PAROL6 stands on, in front of the kitchen counter.
-
-The arm used to be bolted to the countertop itself. That works, but it spends the
-counter's own depth standing on it: the arm reaches 0.3565 m to a bare flange, so
-an arm *on* the counter has its own base inside the area it is meant to work.
-Standing it on a rail **in front** of the counter -- where a person stands -- gets
-the base off the work surface entirely and lets the whole reachable half-annulus
-fall on it.
-
-This module authors only the **static** hardware -- the beam, its two floor posts
-and their feet, and the carriage plate -- and reports where the arm mounts.
-``parol6_scene.build_parol6_cell()`` does the mounting. The sliding DOF is
-deliberately **not** here: on the B601 the rail is a real articulation DOF baked
-into a derived URDF by ``bench_robot.py`` (see that module for why bolting a joint
-onto composed USD cannot work), and doing the same here is the next stage. For now
-``carriage_y`` is a fixed position that the arm is placed at.
-
-## Which side is the front, and it was measured
-
-The counter runs along world Y, 3.0226 m long, with its top at z = 0.9271.
-Profiling its meshes by height (``UsdGeom`` points, per 0.05 m band) settles which
-face is which: the x = -0.3392 side is flat at every height -- that is the back,
-against the wall -- while the +X side steps in and out with doors, drawer fronts
-and handles, and recesses to +0.2304 below z = 0.05, which is a toe kick. So
-**+X is the front**, the cabinet body reaches +0.3085 and the handles +0.3405.
-
-``rail_x`` = 0.40 puts the beam's front face at 0.37, clearing the handles by
-29.5 mm. Nothing on the counter is above its own top surface, so the arm and its
-carriage -- which sit at z >= 0.968 -- are clear of it in every configuration; the
-only parts of this cell that have to dodge the cabinet are the beam, the posts and
-the feet, all of which are below it.
-
-## The mount height is measured, and it is a band with a cliff at both ends
-
-The arm faces the counter, so it is yawed 180 degrees: its reachable half-annulus
-faces its own +X and ``joint1`` cannot turn it past +-97.4 degrees. Solving
-top-down grasps with ``PinocchioArmIK`` on a 0.06 m grid of the countertop, TCP
-60 mm above the surface, at ``rail_x`` = 0.40:
-
-| mount z | vs counter top | cells solved | counter depth reached | median ``min_sv`` |
-|---------|----------------|--------------|-----------------------|-------------------|
-| 0.72    | -0.207         | **0/168**    | --                    | --                |
-| 0.76    | -0.167         | 11/168       | +0.20 .. +0.34        | 0.0622            |
-| 0.86    | -0.067         | 36/168       | +0.08 .. +0.34        | 0.0795            |
-| 0.92    | -0.007         | 46/168       | +0.08 .. +0.34        | 0.0893            |
-| **0.98**| **+0.053**     | **46/168**   | **+0.08 .. +0.34**    | **0.0986**        |
-| 1.04    | +0.113         | 38/168       | +0.08 .. +0.34        | 0.1034            |
-| 1.10    | +0.173         | 26/168       | +0.14 .. +0.34        | 0.0899            |
-| 1.14    | +0.213         | 6/168        | +0.20 .. +0.34        | 0.1095            |
-| 1.16    | +0.233         | **0/168**    | --                    | --                |
-
-A cliff at each end rather than a falloff, the same shape ``BenchRailConfig``
-records for the B601 -- and the same reason to gate on it: between the last
-working height and the raw reach envelope everything composes, nothing errors and
-no cell ever solves. ``__post_init__`` rejects anything outside the measured band.
-
-0.98 is shipped: mid-band, the joint peak of coverage and conditioning, and 53 mm
-above the counter so the whole arm works above the surface rather than across its
-edge. Every solved cell is far above ``SINGULARITY_FLOOR`` (worst 0.0557).
-
-## What this cannot do, and it is the arm rather than the mount
-
-**It reaches about 0.28 m into a 0.68 m counter** -- world x +0.06 to +0.34 at the
-shipped mount, against a counter spanning -0.339 to +0.341. Sliding the rail
-closer does not fix it (the beam is already 29.5 mm off the handles) and neither
-does height; the arm reaches 0.3565 m and a chunk of that is spent on the standoff.
-So this cell works a **band along the counter's front edge**, the rail giving it
-the length. The far half of the counter, the sink at x = -0.017 and the bowl at
-x = +0.037 are outside it. ``CLAUDE.md`` already reaches the same conclusion from
-the other direction ("a kitchen counter is 600-650 mm deep and this covers ~300 mm
-in front of itself"); this is that number measured in the composed geometry.
-
-USD imports are function-local so ``Parol6RailConfig`` can be read and unit-tested
-before a ``SimulationApp`` exists, the rule every scene module here follows.
-Everything authored must land before ``World()``/``world.reset()``.
-"""
+Standing it on the rail, rather than bolting it to the counter, gets its base off the work surface entirely."""
 
 from __future__ import annotations
 
@@ -81,16 +7,14 @@ from dataclasses import dataclass
 
 from parol6.kitchen_scene import COUNTER_TOP_Z
 
-# Counter footprint, measured with UsdGeom.BBoxCache on the composed scene file.
-# The front face is the handle line, not the cabinet body -- the handles are what
-# the beam has to clear.
+# Measured with UsdGeom.BBoxCache on the composed scene file; front face is the
+# handle line, not the cabinet body.
 COUNTER_FRONT_X = 0.3405
 COUNTER_BACK_X = -0.3392
 COUNTER_HALF_LENGTH_Y = 1.5113
 
-# The measured working band for the mounting plane, as an offset from the counter
-# top. See the module docstring's table: 0.76 works and 0.72 does not, 1.14 works
-# and 1.16 does not. Gated on the *grasp-pose* band, never on the reach envelope.
+# Measured working band for the mounting plane, offset from the counter top;
+# gated on the grasp-pose band, never the raw reach envelope.
 MIN_WORKING_MOUNT_OFFSET_M = -0.167
 MAX_WORKING_MOUNT_OFFSET_M = +0.213
 
@@ -101,27 +25,15 @@ MOUNT_YAW_DEG = 180.0
 PAROL6_RAIL_ROOT = "/World/Parol6Rail"
 ALUMINIUM_MATERIAL_PATH = "/World/Parol6RailAluminium"
 
-# 0.375, not the 0.40 first shipped: 25 mm nearer the counter, which buys 25 mm of
-# working depth on it. That is as close as the beam goes -- its front face then sits
-# 4.5 mm off the drawer handles at 0.3405, and __post_init__ rejects anything closer.
+# 25 mm nearer the counter than first shipped, as close as the beam goes before
+# __post_init__ rejects it for crowding the drawer handles.
 DEFAULT_RAIL_X = 0.375
-# Level with the counter top rather than 53 mm above it. Mid-band on the measured
-# ladder either way (0.92 and 0.98 solve the same cells), and it puts the arm's base
-# plane exactly on the work surface, which is where a person's hands work from.
+# Level with the counter top: mid-band on the measured ladder, and puts the arm's
+# base plane on the work surface, where a person's hands work from.
 DEFAULT_MOUNT_Z = COUNTER_TOP_Z
 
-# The beam is exactly as long as the counter it serves, so the two end flush and
-# the rail cannot drift from the counter if either measurement is re-taken.
-# ``beam_length`` is ``2 * travel + 4 * post_section``, so the travel is what is
-# left inside the posts: +-1.3713 m, reaching to within 0.14 m of each end.
-#
-# **This number is load-bearing twice.** It is the visual beam here, and it is the
-# ``rail_joint`` limit ``parol6_robot`` bakes into the derived URDF -- which is
-# what ``PinocchioArmIK`` actually solves against. Raising it here alone changes
-# nothing at all and the failure is silent: the solver simply never uses the
-# travel it was told about. ``bench_rail.DEFAULT_RAIL_TRAVEL`` carries the same
-# warning for the B601, where it was found by a sweep that stayed at 93.1% while
-# reporting a rail excursion pinned at exactly the old limit.
+# Also the rail_joint limit baked into the derived URDF -- PinocchioArmIK solves
+# against that, not this, so raising it here alone silently changes nothing.
 DEFAULT_POST_SECTION = 0.07
 DEFAULT_TRAVEL = COUNTER_HALF_LENGTH_Y - 2.0 * DEFAULT_POST_SECTION
 
@@ -153,9 +65,8 @@ class Parol6RailConfig:
             raise ValueError(
                 f"carriage_y {self.carriage_y} is past the rail's +-{self.travel} m travel"
             )
-        # The cliff gate. Between the last working height and the arm's raw reach
-        # envelope everything composes and nothing solves, which is exactly the
-        # failure mode BenchRailConfig.MAX_WORKING_DROP_M exists to reject.
+        # The cliff gate: between the last working height and the raw reach envelope,
+        # everything composes and nothing solves.
         offset = self.mount_z - self.counter_top_z
         if not MIN_WORKING_MOUNT_OFFSET_M <= offset <= MAX_WORKING_MOUNT_OFFSET_M:
             raise ValueError(
@@ -228,8 +139,7 @@ def _define_box(
     material: object,
 ) -> None:
     """One frame member. CollisionAPI but never RigidBodyAPI, so PhysX treats it as
-    static world geometry: the rail then needs no anchoring joint and does not care
-    that this scene has no ground plane of its own."""
+    static world geometry needing no anchoring joint."""
     from pxr import Gf, Sdf, UsdGeom, UsdPhysics, UsdShade
 
     cube = UsdGeom.Cube.Define(stage, Sdf.Path(path))
@@ -279,13 +189,8 @@ def build_parol6_rail(
             (foot_x, foot_y, foot_z),
             material,
         )
-    # **No carriage plate here.** ``parol6_robot._add_carriage_visual`` draws it on
-    # ``base_link`` instead, so it rides the carriage it represents rather than
-    # sitting at rail centre while the arm slides 1.37 m away from it. This module's
-    # own docstring and CLAUDE.md both already said the base_link one "replaces" the
-    # static one -- but the static one was still being drawn, so the scene carried
-    # two, and this one had a COLLIDER 21.5 mm inside the counter's front face.
-    # ``plate_thickness`` stays: ``beam_z`` is derived from it.
+    # No carriage plate here: parol6_robot._add_carriage_visual draws it on base_link
+    # instead, so it rides the carriage rather than sitting fixed at rail centre.
     print(
         f"[parol6_rail] rail at x={config.rail_x:.3f} (beam front {config.beam_front_x:.4f}, "
         f"{config.counter_clearance * 1000:.1f} mm off the counter's {config.counter_front_x:.4f} "

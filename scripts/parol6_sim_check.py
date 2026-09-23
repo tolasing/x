@@ -1,27 +1,5 @@
 """Stage-C smoke test: does the repaired PAROL6 work as an Isaac Sim articulation?
-
-Headless. The arm is imported with ``fix_base=True`` onto an otherwise empty stage;
-``--scene`` adds the work cell (table + catch floor) and checks the arm reaches into
-it.
-
-Everything here asserts from **measured physics state**, not from the absence of an
-exception, because this project has now found six separate cases where authored
-appearance or physics silently never reached the runtime (``CLAUDE.md``). Three of
-the six repairs ``parol6_robot`` makes are exactly that shape -- a rewritten joint
-type, a rescaled mass, and a *renamed joint* -- so all three are read back off the
-live articulation rather than trusted.
-
-**``--payload`` is the check this branch has that the Arctos's does not.** The
-efforts in the derived URDF are not a guess: they are derived from the vendor's
-published reduction ratios, which makes them falsifiable. The vendor also publishes
-what the arm should manage -- **1 kg near the base, 0.5 kg across the workspace** --
-so hanging a known mass on the flange and reading the sag at several radii tests
-the derivation against a number nobody here chose. See ``_payload_sweep``.
-
-    /isaac-sim/python.sh scripts/parol6_sim_check.py --headless --no-render
-    /isaac-sim/python.sh scripts/parol6_sim_check.py --scene --headless --no-render
-    /isaac-sim/python.sh scripts/parol6_sim_check.py --scene --payload --headless --no-render
-"""
+Every check asserts from measured physics state, not from the absence of an exception."""
 
 from __future__ import annotations
 
@@ -33,9 +11,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-# Imported before SimulationApp on purpose: --tool's choices come from the config,
-# and parol6_robot's whole import chain (parol6_asset, parol6_gripper, stl_normals)
-# is pure Python with no Isaac Sim in it.
+# Imported before SimulationApp on purpose: parol6_robot's whole import chain is
+# pure Python, no Isaac Sim in it.
 from parol6.robot import TOOL_CHOICES  # noqa: E402
 
 
@@ -251,15 +228,7 @@ def authored_efforts(urdf_path: Path) -> dict[str, float]:
 
 def _build_payload(stage, tool_link_path: str, mass_kg: float) -> None:
     """Hang a rigid mass off the flange with a fixed joint.
-
-    Authored **before** ``World()``/``world.reset()``, like everything else physical
-    on this stage: a tensor view created after PhysX initializes them is invalidated.
-
-    A separate rigid body on a fixed joint rather than extra mass on ``L6``: the
-    point of the exercise is the moment the payload applies about ``joint2``, and
-    that depends on where the mass actually is. Piling it onto the link would put it
-    at the link's own centre of mass instead.
-    """
+    A separate rigid body, not extra mass on ``L6``: the moment about joint2 depends on where the mass sits."""
     from pxr import Gf, Sdf, UsdGeom, UsdPhysics
 
     half = 0.02
@@ -279,17 +248,7 @@ def _build_payload(stage, tool_link_path: str, mass_kg: float) -> None:
 
 def _payload_sweep(world, robot, tool, solver, frame, mount, dof_names, render, urdf_path) -> None:
     """Does the derived effort table reproduce the vendor's published payload split?
-
-    The efforts in the derived URDF are the vendor's published reduction ratios
-    times one assumed motor torque -- so the *shape* of the table is fact and only
-    its scale is a guess. That makes a prediction: ``joint2`` at ~8 N m should hold
-    about 1 kg close in and give up further out, which is exactly the vendor's own
-    "1 kg near the base, 0.5 kg across the workspace".
-
-    Reported, never asserted. A disagreement here is information about the assumed
-    motor torque, not a broken build, and quietly retuning the torque until the
-    table matched would destroy the only independent check this branch has.
-    """
+    Reported, never asserted: retuning the torque to match would destroy the only independent check here."""
     efforts = authored_efforts(urdf_path)
     base = np.array(mount.root_position, dtype=np.float64)
     print()
@@ -331,18 +290,7 @@ def _payload_sweep(world, robot, tool, solver, frame, mount, dof_names, render, 
 
 def _clearance_sweep(world, robot, tool, solver, frame, mount, dof_names, render) -> None:
     """Where does the arm stop tracking as the commanded pose approaches the bench?
-
-    The same experiment ``CLAUDE.md`` records for the B601 (0.040 m) and the Arctos
-    (0.080 / 0.070 m). **It measures the TCP, and that is a change**: the earlier
-    version of this function commanded the bare flange and said so ("there is no
-    gripper"), which was true then. With the SSG-48 fitted the lowest point of the
-    tool is the fingertip plane -- ``tool_tcp`` -- 0.181 m below the flange, and it
-    is what the sticks drive and what would hit the counter. A flange floor of
-    0.080 m puts those fingertips 0.101 m *below* the work surface.
-
-    So the ladder below is a **gripper clearance**, comparable with the other two
-    arms' numbers for the first time on this branch.
-    """
+    Measures the TCP, not the bare flange: the SSG-48's fingertip plane is what would hit the counter."""
     base = np.array(mount.root_position, dtype=np.float64)
     mount_rotation = np.array(mount.rotation_matrix, dtype=np.float64)
     tcp_offset = tcp_offset_vector(frame)
@@ -393,29 +341,7 @@ def _check_rail(
     world, robot, cell, config, dof_names, render, failures
 ) -> None:
     """Drive the carriage to both stops and read back where the arm actually went.
-
-    Four claims, none of them safe to assume, and the whole point is that each can
-    fail while the others pass.
-
-    **The DOF exists at all.** ``bench_robot.py``'s docstring records three ways to
-    author this joint that compose cleanly and produce nothing: a world-to-link
-    joint whose type PhysX ignores outright, an intermediate anchor whose DOF
-    tracks its target perfectly while ``omni.physx`` pins ``base_link`` and slides
-    the *anchor* instead, and runtime USD writes that never reach PhysX at all.
-
-    **The limits reached PhysX.** ``CLAUDE.md``: the travel the solver obeys lives
-    in the URDF, and a travel raised in the config alone changes nothing -- silently,
-    because the sweep simply never uses the travel it was told about. This reads the
-    stops off the live articulation.
-
-    **The direction.** The prim carries a 180 degree yaw, so the URDF's local -Y
-    axis has to come out as world +Y. Reasoning that out is how the SSG-48's jaws
-    ended up both driving the same way while every joint position looked healthy;
-    this measures it instead.
-
-    **Only that direction.** Off-axis drift catches a leaked rotation in the joint
-    origin, which would tilt the whole rail and be invisible at rail centre.
-    """
+    Four independent claims (DOF exists, limits, direction, off-axis drift); any one can fail alone."""
     from isaacsim.core.experimental.prims import RigidPrim
 
     if cell is None or not config.rail:
@@ -503,28 +429,7 @@ def _check_rail(
 
 def _check_jaws(world, robot, articulation_path, dof_names, render, failures) -> None:
     """Drive the jaws to both endpoints and confirm they CLOSE rather than slide.
-
-    Two separate claims, and the second is the one that needed measuring.
-
-    **The endpoints.** Both are read back off the live articulation, because a
-    never-before-driven prismatic pair is exactly the shape of the cases this
-    project has found of authored physics never reaching PhysX -- and upstream
-    authors these two joints as ``fixed``, so what is being verified is a rewritten
-    joint type, not a tuned number. The Arctos branch does the same for the same
-    reason.
-
-    **The direction.** Upstream gives both jaws an identical identity origin and a
-    single shared ``jaw_axis`` property, so a naive conversion drives them the same
-    way and the gripper translates sideways instead of closing. Joint positions look
-    perfect either way, which is what makes it worth a real check. The two jaw link
-    *origins* coincide at the open endpoint and separate by twice the travel when
-    correctly opposed -- so measuring the distance between them distinguishes the two
-    cases cleanly: 0 -> 2 x travel if opposed, 0 -> 0 if not.
-
-    Note the link origins move *apart* as the jaws close, which reads backwards until
-    you remember the meshes start offset to either side; the fingertip gap is
-    ``MEASURED_TIP_GAP_M - 2 q`` and is reported alongside.
-    """
+    Joint positions look identical either way; only link-origin separation (0->2x travel) tells them apart."""
     from isaacsim.core.experimental.prims import RigidPrim
 
     jaw_indices = [dof_names.index(name) for name in JAW_JOINT_NAMES]
@@ -670,7 +575,7 @@ def main() -> int:
 
     failures: list[str] = []
 
-    # --- 1. the articulation is the robot we authored -----------------------
+    # 1. the articulation is the robot we authored
     dof_names = list(robot.dof_names)
     print(f"[parol6] dof_names: {dof_names}")
     missing = [name for name in expected_dofs if name not in dof_names]
@@ -680,11 +585,8 @@ def main() -> int:
             f"got {len(dof_names)} {dof_names} (missing {missing})"
         )
     else:
-        # This doubles as the read-back for two separate repairs. Upstream names the
-        # arm joints L1..L6, colliding with its link names, and the rename has to
-        # reach PhysX for every resolve-by-name in this branch to mean anything. And
-        # upstream authors both jaw joints as `fixed`, which PhysX would consume as
-        # no DOF at all -- so the jaws appearing here at all is repair (1) landing.
+        # Doubles as the read-back for two repairs: the L1..L6 rename, and the jaw
+        # joints becoming prismatic instead of fixed.
         print(
             f"PASS: parol6 import ({len(dof_names)} DOFs, all resolved by name; "
             "upstream's L1..L6 joint names were renamed, its fixed jaw joints became "
@@ -693,7 +595,7 @@ def main() -> int:
 
     arm_indices = [dof_names.index(name) for name in ARM_JOINT_NAMES if name in dof_names]
 
-    # --- 2. did the joint limits reach PhysX? -------------------------------
+    # 2. did the joint limits reach PhysX?
     expected_limits = authored_limits(urdf_path)
     measured_limits = robot.get_dof_limits()
     lower = _as_numpy(measured_limits[0] if isinstance(measured_limits, tuple) else measured_limits)
@@ -721,15 +623,12 @@ def main() -> int:
             "L6 was continuous and its jaw joints had no limits at all)"
         )
 
-    # --- 3. did the 1.735x mass correction reach PhysX? ---------------------
+    # 3. did the 1.735x mass correction reach PhysX?
     masses = _as_numpy(robot.get_link_masses())
     total_mass = float(masses.sum())
     print(f"[parol6] PhysX link masses sum to {total_mass:.4f} kg")
-    # Three terms, reported separately and never summed into one claim. The arm's
-    # 5.5 kg is the vendor's and can be checked against them; the tool's 400 g is a
-    # different vendor's for a different product; the carriage is this repo's own
-    # scene hardware. Folding any of them together turns a checkable figure into an
-    # unfalsifiable one.
+    # Three terms, reported separately and never summed: folding them together would
+    # turn a checkable figure into an unfalsifiable one.
     carriage = config.carriage_mass if config.rail else 0.0
     split = (
         f"{config.target_total_mass_kg:.2f} arm + "
@@ -748,7 +647,7 @@ def main() -> int:
             f"PASS: parol6 mass correction reached PhysX ({total_mass:.4f} kg = {split})"
         )
 
-    # --- 4. the base is pinned and the arm holds itself up ------------------
+    # 4. the base is pinned and the arm holds itself up
     home = np.zeros(len(dof_names), dtype=np.float32)
     robot.set_dof_position_targets(home)
     base_start = _as_numpy(robot.get_world_poses()[0])
@@ -774,7 +673,7 @@ def main() -> int:
             f"sag {sag:.4f} rad)"
         )
 
-    # --- 5. the drives actually track a commanded pose ----------------------
+    # 5. the drives actually track a commanded pose
     target = np.zeros(len(dof_names), dtype=np.float32)
     # Inside upstream's published limits, which are asymmetric: joint2 is
     # -0.98..1.0 and joint3 -2.0..1.3, so the Arctos's command set would clip.
@@ -814,14 +713,14 @@ def main() -> int:
     else:
         print(f"PASS: parol6 drives track (worst {worst_name} {worst:.4f} rad)")
 
-    # --- 5b. do the jaws actually close, and in opposite directions? ---------
+    # 5b. do the jaws actually close, and in opposite directions?
     if config.has_tool:
         _check_jaws(world, robot, articulation_path, dof_names, render, failures)
 
-    # --- 5c. is the rail a real DOF, and does it go the right way? -----------
+    # 5c. is the rail a real DOF, and does it go the right way?
     _check_rail(world, robot, cell, config, dof_names, render, failures)
 
-    # --- 6. work-cell checks -------------------------------------------------
+    # 6. work-cell checks
     if cell is not None:
         from isaacsim.core.experimental.prims import RigidPrim
 
@@ -844,11 +743,8 @@ def main() -> int:
             ARGS.grasp_height if ARGS.grasp_height is not None else WORK_ZONE_GRASP_HEIGHT_M
         )
         grasp_z = mount.surface_z + standoff
-        # **The grasp height is the TCP's, not the flange's.** With the SSG-48 fitted
-        # the fingertip plane sits 0.105 m along the approach axis, so commanding the
-        # *flange* to a 0.100 m grasp height puts the jaws 5 mm THROUGH the bench --
-        # measured, as a 278 mm reach error, when this check was first run with a tool
-        # on. The flange target is therefore one TCP offset back along the approach.
+        # The grasp height is the TCP's, not the flange's: commanding the flange
+        # straight to it drove the jaws through the bench (measured, 278 mm reach error).
         tcp_offset = tcp_offset_vector(frame)
         print(
             f"[parol6] {ARGS.approach} grasp at {standoff:.3f} m above the surface, "
@@ -856,16 +752,8 @@ def main() -> int:
             f"(tool offset {float(np.linalg.norm(tcp_offset)):.4f} m; the flange's own "
             f"floor is {0.0261:.4f} m above the base plane)"
         )
-        # Points inside the measured half-annulus, laid out in **polar** terms about
-        # the mount rather than as corners of the bounding box. That is not a
-        # stylistic choice: the working set here is an annulus of radius 0.10..0.31
-        # spanning +-80 deg of azimuth, so the box's own x-minimum (-0.11) sits
-        # 0.01 m from the arm's axis, inside the base casting and at an azimuth of
-        # 180 deg. Taking it as a target asks the arm to reach a point inside
-        # itself, from behind. The first version of this list did exactly that, and
-        # the in_work_zone() guard below is what caught it.
-        # Through mount.to_world(): the arm is yawed to face the counter, so a polar
-        # offset taken about world axes would land behind it.
+        # Points laid out in polar terms about the mount, not as bounding-box corners:
+        # the box's own corners sit inside the base casting, behind the arm.
         targets = [
             mount.to_world(radius * math.cos(azimuth), radius * math.sin(azimuth))
             for radius, azimuth in (
@@ -887,17 +775,11 @@ def main() -> int:
         for world_x, world_y in targets:
             tcp_target = np.array([world_x, world_y, grasp_z], dtype=np.float64)
             rotation_fn = level_rotation if ARGS.approach == "level" else topdown_rotation
-            # One roll at a time, because each roll implies a different flange target:
-            # the offset is R @ approach, and R varies over the fan. In a top-down pose
-            # that happens to come out roll-invariant (approach maps to world down
-            # whatever the roll), but in a level one it does not, and solving the fan
-            # against a single flange target would quietly mis-place every level cell.
+            # One roll at a time: each implies a different flange target, and unlike
+            # top-down, a level approach is not roll-invariant.
             best_q, best_sv, world_target = None, -1.0, None
-            # The solver is rooted at base_link, which is YAWED to face the counter,
-            # so both halves of the pose are carried into that frame: the position
-            # through mount_rotation.T, and the grasp rotation with it. Passing a
-            # world rotation through unchanged asks for a pose the arm cannot make,
-            # and the solver reports it as "no IK solution", not as a frame error.
+            # The solver is rooted at base_link, which is YAWED to face the counter, so
+            # both halves of the pose must be carried into that frame first.
             def local_rotation_fn(roll, flange, _fn=rotation_fn):
                 return mount_rotation.T @ _fn(roll, flange)
 
@@ -927,37 +809,28 @@ def main() -> int:
             measured = _as_numpy(tool.get_world_poses()[0])[0]
             error = float(np.linalg.norm(measured - world_target))
             errors.append(error)
-            # Three separate errors, always. CLAUDE.md records that on the Arctos
-            # any one of them alone pointed at the wrong culprit: joint error is
-            # how far the drives fell short, fk error is how far the solver's own
-            # FK sits from the target, tool error is what actually happened.
+            # Three separate errors, always: any one alone has pointed at the wrong
+            # culprit before.
             reached_q = _as_numpy(robot.get_dof_positions())[0]
             joint_error = float(
                 np.abs(
                     np.array([reached_q[dof_names.index(n)] for n in ARM_JOINT_NAMES]) - best_q
                 ).max()
             )
-            # The carriage, reported alongside. The solver here controls the six arm
-            # joints and holds the rail at the model's neutral 0, so a carriage that
-            # is anywhere else makes solver FK and the composed robot disagree by
-            # exactly its excursion -- with the joint error still reading ~0, because
-            # the ARM did reach what it was told. A constant error across cells that
-            # the joint and FK columns cannot explain is this.
+            # The carriage, reported alongside: the solver holds the rail at neutral 0,
+            # so a carriage anywhere else shows up as error the joint/FK columns can't explain.
             rail_at = 0.0
             rail_load = 0.0
             if RAIL_JOINT_NAME in dof_names:
                 rail_index = dof_names.index(RAIL_JOINT_NAME)
                 rail_at = float(reached_q[rail_index])
-                # The force the drive is actually applying. A carriage sitting off
-                # its commanded position with the drive AT ITS CEILING is being
-                # pushed by something; one sitting off with the drive slack is a
-                # gain problem. The two look identical in the position column alone.
+                # The force the drive is applying: pinned at its ceiling means something
+                # is pushing it, slack means a gain problem -- identical in position alone.
                 forces = np.atleast_2d(_as_numpy(robot.get_dof_projected_joint_forces()))[0]
                 rail_load = float(forces[rail_index])
             fk_error = float(np.linalg.norm(solver.forward(best_q).translation - local))
-            # The TCP is what the grasp cares about, and it is what the operator sees;
-            # the flange error is what the drives were actually asked for. Report both,
-            # for the same reason the three error terms below are kept apart.
+            # The TCP is what the grasp cares about; the flange error is what the drives
+            # were actually asked for. Report both.
             measured_rotation = _quat_to_matrix(_as_numpy(tool.get_world_poses()[1])[0])
             tcp_error = float(
                 np.linalg.norm(
@@ -998,28 +871,8 @@ if __name__ == "__main__":
     except BaseException:
         traceback.print_exc()
         code = 1
-    # Flush, then exit **without** calling ``simulation_app.close()``, and both
-    # halves of that are load-bearing. Measured on this script:
-    #
-    #   raise SystemExit(1) after close()  -> process exits 0
-    #   os._exit(1)         after close()  -> process exits 0
-    #   os._exit(1)         before close() -> process exits 1
-    #
-    # ``simulation_app.close()`` does not return: Kit tears the process down from
-    # inside it and sets the status itself, so anything after it is dead code and
-    # the check's own verdict was being discarded. A run printing
-    # "FAIL: ... 1 check(s) failed" still exited 0, which means this script could
-    # not gate anything that reads an exit status -- and ``arctos_sim_check.py``,
-    # which CLAUDE.md lists as canonical, had the same bug.
-    #
-    # ``CLAUDE.md`` records the neighbouring trap, that ``simulation_app.close()``
-    # turns a *raised exception* into exit 0. It is broader than that: it does the
-    # same to an ordinary non-zero return. Hence also the explicit ``except``
-    # above, so an exception cannot leave ``code`` unset.
-    #
-    # The flush is the other half, and CLAUDE.md records why: closing the app can
-    # drop buffered stdout, which once swallowed every PASS line of a completed
-    # run. ``os._exit`` skips atexit handlers too, so nothing else will flush.
+    # Flush, then exit WITHOUT calling simulation_app.close(): it does not return, so
+    # anything after it -- including the exit code -- is dead code; os._exit skips atexit too.
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(code)

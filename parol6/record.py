@@ -1,36 +1,5 @@
 """Demonstration recording for the PAROL6 cleaning task, in robomimic's HDF5 layout.
-
-Written for the imitation-learning work ``CLAUDE.md`` says this branch is heading
-for, and it fixes the two things that decide whether a dataset is usable later.
-
-## The action is the articulation's own vector, and that was decided already
-
-``CLAUDE.md``, on why the rail is a driven DOF rather than an external axis:
-
-    The action vector is the articulation's own -- ``rail_joint``, six arm joints,
-    two jaws -- which is what the imitation-learning work this project is heading
-    for needs: a policy predicts that vector, and a rail outside it would leave
-    demonstrations bifurcated.
-
-So that is exactly what is recorded: **9 joint position targets**, in the
-articulation's own DOF order, resolved by name. Not end-effector deltas, not stick
-values. A policy trained on this drives the robot the same way the teleoperator did,
-through the same drives, and the same file works whether the demo came from a
-gamepad or a headset -- which is the whole reason to record at this level.
-
-## Observations are split into what a policy may see and what it may not
-
-``obs/`` is what a policy is allowed to condition on: proprioception plus the tool
-pose. ``privileged/`` is everything that exists only because this is a simulator --
-the particle-derived scores, the sponge's true pose. It is recorded because it is
-free and because it is what a *reward* is computed from, but it is kept out of
-``obs/`` so that a policy cannot quietly learn to read the answer off a channel no
-real robot has. Mixing them is the standard way a sim result fails to transfer, and
-the split has to be made at recording time -- it cannot be undone afterwards.
-
-``h5py`` and ``numpy`` only, no Isaac Sim at module scope, so the writer can be
-driven and checked on a plain interpreter.
-"""
+Records the articulation's own 9-DOF joint targets by name; observations split into ``obs/`` vs ``privileged/``."""
 
 from __future__ import annotations
 
@@ -41,9 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
-# robomimic reads `data/demo_N/{obs,next_obs,actions,rewards,dones}` and the
-# `num_samples` attribute on each demo. Written to match rather than to a format of
-# our own, so `robomimic.scripts.train` can consume it with no conversion step.
+# Matches robomimic's `data/demo_N/{obs,next_obs,actions,rewards,dones}` layout so
+# `robomimic.scripts.train` needs no conversion step.
 ROBOMIMIC_VERSION = "0.4.0"
 
 
@@ -72,13 +40,7 @@ class EpisodeBuffer:
 
 class DemoRecorder:
     """Accumulates episodes and writes them out as one robomimic HDF5 file.
-
-    Episodes are held in memory and only written when they are **ended
-    explicitly**, so an operator who fumbles a demo can drop it rather than
-    poisoning the dataset -- which matters more than it sounds, because behaviour
-    cloning has no mechanism for ignoring a bad demonstration and will happily learn
-    the fumble.
-    """
+    Episodes are written only when ended explicitly, so a fumbled demo can be dropped instead of poisoning it."""
 
     def __init__(self, path: "str | Path", env_meta: dict | None = None, *, min_steps: int = 20):
         self.path = Path(path)
@@ -89,7 +51,7 @@ class DemoRecorder:
         self.dropped = 0
         self._file = None
 
-    # -- episode control ---------------------------------------------------
+    # episode control
 
     def start(self) -> None:
         if self.episode is not None and len(self.episode):
@@ -124,7 +86,7 @@ class DemoRecorder:
         )
         return True
 
-    # -- the file ----------------------------------------------------------
+    # the file
 
     def _ensure_file(self):
         import h5py
@@ -152,9 +114,8 @@ class DemoRecorder:
         for key, values in episode.obs.items():
             stacked = np.stack(values)
             obs_group.create_dataset(key, data=stacked)
-            # next_obs is obs shifted by one, with the last row repeated. robomimic
-            # expects it present; for BC it is unused, and for anything that does use
-            # it the repeat is the standard terminal convention.
+            # next_obs is obs shifted by one with the last row repeated; robomimic
+            # expects it present though BC itself doesn't use it.
             next_group.create_dataset(key, data=np.vstack([stacked[1:], stacked[-1:]]))
         privileged_group = group.create_group("privileged")
         for key, values in episode.privileged.items():
@@ -184,11 +145,7 @@ class DemoRecorder:
 
 def observation(dof_names, joint_positions, joint_velocities, tool_position, tool_quat_wxyz, rail) -> dict:
     """What a policy is allowed to see. Proprioception plus the tool pose.
-
-    Deliberately **not** the spill state: nothing here is something a real PAROL6
-    could not read off its own encoders and forward kinematics. The scores live in
-    ``privileged`` for exactly that reason.
-    """
+    Deliberately not the spill state -- nothing here is something a real PAROL6 couldn't read off its own encoders."""
     return {
         "joint_pos": np.asarray(joint_positions, dtype=np.float32),
         "joint_vel": np.asarray(joint_velocities, dtype=np.float32),
@@ -200,11 +157,7 @@ def observation(dof_names, joint_positions, joint_velocities, tool_position, too
 
 def action_vector(dof_names: list[str], targets: dict[str, float]) -> np.ndarray:
     """The articulation's own DOF vector, filled by name.
-
-    By name and never by index: ``CLAUDE.md``'s first convention, and the rail lands
-    at DOF 0 ahead of every arm joint, so any index hardcoded here moved the day the
-    rail arrived.
-    """
+    Never by index: the rail lands at DOF 0 ahead of every arm joint, so any hardcoded index already moved once."""
     return np.asarray([float(targets.get(name, 0.0)) for name in dof_names], dtype=np.float32)
 
 

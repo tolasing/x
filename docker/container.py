@@ -13,14 +13,7 @@ from utils import ContainerInterface, x11_utils
 
 
 def parse_cli_args() -> argparse.Namespace:
-    """Parse command line arguments.
-
-    This function creates a parser object and adds subparsers for each command. The function then parses the
-    command line arguments and returns the parsed arguments.
-
-    Returns:
-        The parsed command line arguments.
-    """
+    """Parse command line arguments."""
     parser = argparse.ArgumentParser(description="Utility for using Docker with Isaac Lab.")
 
     # We have to create separate parent parsers for common options to our subparsers

@@ -1,33 +1,5 @@
-"""Stage 1: can a sponge push a spill into the sink? **With no robot in the scene.**
-
-This is deliberately the first thing built and the first thing run. The arm is the
-expensive, slow, historically fragile half of the problem, and every question this
-check answers is upstream of it:
-
-* does a PBD puddle authored in **metres** actually rest on the kitchen counter, or
-  does it sink through the counter's static triangle-mesh collider? That failure is
-  completely silent, and it is the same shape as the discarded-collider trap
-  ``CLAUDE.md`` records -- composes cleanly, reports as simulated, ends up far below;
-* do particle positions reach USD at all, so the score can be read back? Upstream's
-  own particle demo constructs with Fabric explicitly disabled, which is a hint that
-  wants confirming rather than assuming;
-* and then the actual question: dragged at the height this gripper can hold it, does
-  a rigid sponge carry liquid and crumbs over the sink lip?
-
-So the sponge here is **kinematic** and scripted along a stroke. It still collides and
-still pushes; it just is not pushed back, and no IK, no URDF build and no articulation
-is involved. If this cannot pass, no amount of teleoperation makes it pass.
-
-The success metric is ``kitchen_spill.sink_score`` and it is physics, not a model:
-a body counts as cleaned when it is below the counter top and over the basin.
-
-    /isaac-sim/python.sh scripts/kitchen_spill_check.py --headless --no-render
-    /isaac-sim/python.sh scripts/kitchen_spill_check.py --headless --no-render --dry-run
-
-``--dry-run`` sweeps the same stroke displaced sideways so it misses the spill
-entirely, and asserts nothing reaches the sink. Without that control, a puddle that
-merely slid off the worktop on its own would read as a successful wipe.
-"""
+"""Stage 1: can a sponge push a spill into the sink? With no robot in the scene.
+Success is physics, not a model: cleaned means below the counter and over the basin (``sink_score``)."""
 
 from __future__ import annotations
 
@@ -163,9 +135,7 @@ def _parse_args() -> argparse.Namespace:
 
 ARGS = _parse_args()
 
-# simulation_app.close() can tear the process down hard enough to drop buffered
-# stdout, which has already turned a completed run on this project into a silent
-# exit-0 that looked like an early return.
+# simulation_app.close() can drop buffered stdout when it tears the process down.
 sys.stdout.reconfigure(line_buffering=True)
 
 from isaacsim import SimulationApp  # noqa: E402
@@ -235,9 +205,7 @@ def _spill_config() -> SpillConfig:
         if ARGS.isosurface:
             overrides["isosurface"] = True
         if ARGS.particles is not None:
-            # Coarsen rather than shrink: the footprint is what the stroke is sized
-            # against, so a smaller budget buys bigger particles, not a smaller spill.
-            # count scales as offset**-2 over a fixed footprint at a fixed layer count.
+            # Coarsen rather than shrink: a smaller budget buys bigger particles, not a smaller spill.
             scale = (defaults.particle_count / max(1, ARGS.particles)) ** 0.5
             overrides["particle_contact_offset"] = defaults.particle_contact_offset * scale
         return SpillConfig(**overrides)
@@ -247,11 +215,7 @@ def _spill_config() -> SpillConfig:
 
 def _stroke(mount: Parol6MountConfig, spill: SpillConfig, sponge: SpongeConfig):
     """This run's stroke, from ``kitchen_spill.stroke_for`` plus the flags.
-
-    The derivation lives in ``kitchen_spill`` so the arm-driven wipe uses the same
-    one; a second copy of a *derived* stroke would drift from this one silently.
-    Only the two flag values are decided here.
-    """
+    The derivation lives in ``kitchen_spill`` so the arm-driven wipe uses the same one."""
     return stroke_for(
         mount,
         spill,
@@ -263,12 +227,7 @@ def _stroke(mount: Parol6MountConfig, spill: SpillConfig, sponge: SpongeConfig):
 
 def _drive(prim, world, position, render: bool) -> None:
     """Put the kinematic sponge at a world position and step once.
-
-    Through the physics tensor API, not the USD xform: runtime USD writes never reach
-    PhysX, which is a rule this project has already paid for. For a kinematic body
-    this sets the kinematic target, which is what makes it shove rather than teleport
-    through what it is shoving.
-    """
+    Through the physics tensor API, not the USD xform: runtime USD writes never reach PhysX."""
     prim.set_world_poses(
         positions=np.asarray([position], dtype=np.float32),
         orientations=np.asarray([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
@@ -331,11 +290,8 @@ def main() -> int:
     physics_scene.CreateGravityDirectionAttr().Set(Gf.Vec3f(0.0, 0.0, -1.0))
     physics_scene.CreateGravityMagnitudeAttr().Set(9.81)
 
-    # **PBD runs on the GPU or not at all**, and omni.physx will switch the scene over
-    # by itself when it finds a particle system. Authored explicitly anyway, and read
-    # back below: this project does not rely on unstated defaults for physics that has
-    # to reach PhysX, and "the fluid silently did nothing" is not a failure mode worth
-    # discovering downstream of three other checks.
+    # PBD runs on the GPU or not at all; authored explicitly here and read back below
+    # rather than relying on omni.physx's own auto-switch.
     physx_scene = PhysxSchema.PhysxSceneAPI.Apply(physics_scene.GetPrim())
     physx_scene.CreateEnableGPUDynamicsAttr().Set(True)
     physx_scene.CreateBroadphaseTypeAttr().Set("GPU")
@@ -362,28 +318,14 @@ def main() -> int:
     for _ in range(8):
         simulation_app.update()
 
-    # **device="cuda", and it is not optional.** PBD particles run on the GPU or not
-    # at all, and Isaac's World writes the physics device's own broadphase and GPU
-    # dynamics flags over whatever the stage authored -- measured here: the explicit
-    # enableGPUDynamics above read back False after World() with the default device,
-    # and PhysX logged "Particles feature is only supported on GPU" among the startup
-    # spam while the scene composed perfectly and the puddle sat frozen at its seed.
+    # device="cuda" is not optional: World() overwrites the stage's own GPU dynamics
+    # flag from the physics device, and PBD only runs on GPU.
     world = World(device="cuda")
-    # **And then Fabric back off, which the GPU device just turned on.** Measured:
-    # with Fabric on, the puddle simulates perfectly on the GPU and the UsdGeom.Points
-    # `points` attribute keeps its authored value forever -- 392 particles that had not
-    # moved 7.3e-09 m after 240 settling steps. Nothing errors, because nothing is
-    # wrong: the simulation is simply running somewhere this reads cannot see.
-    # Upstream's own ParticleSamplerDemo constructs with fabric_compatible=False, which
-    # is the same fact stated as a constructor argument.
+    # Fabric back off: with it on, the puddle simulates on the GPU but UsdGeom.Points
+    # never updates, so the read-back looks frozen even though nothing is wrong.
     SimulationManager.enable_fabric(False)
-    # **And the readback, which is the one that actually did it.** Isaac's
-    # ``set_device("cuda")`` also sets ``/physics/suppressReadback = True`` -- "do not
-    # write simulation results back to USD". So enabling the only device PBD runs on
-    # is precisely what stops the results being readable. Two coupled settings pulling
-    # opposite ways, neither of them wrong on its own, and the symptom is a puddle
-    # that simulates perfectly and reads back frozen at its seed. Turning Fabric off
-    # is NOT enough on its own; measured, that left the particles just as still.
+    # Isaac's set_device("cuda") also sets suppressReadback=True, so the one device PBD
+    # needs is precisely what stops results reaching USD; Fabric off alone isn't enough.
     carb.settings.get_settings().set_bool(_SUPPRESS_READBACK, False)
     sponge_prim = RigidPrim(sponge_info.prim_path, reset_xform_op_properties=False)
     dirt_prim = (
@@ -424,7 +366,7 @@ def main() -> int:
             "positions back to USD and the puddle cannot be measured at all"
         )
 
-    # --- 1. did any of it reach PhysX, and is it resting on the counter? -------
+    # 1. did any of it reach PhysX, and is it resting on the counter?
     for _ in range(max(1, ARGS.settle_steps)):
         world.step(render=render)
 
@@ -438,9 +380,7 @@ def main() -> int:
             flush=True,
         )
     elif spill_info is not None:
-        # Liveness FIRST. A frozen puddle passes every geometric check below -- it is
-        # sitting exactly where it was authored, which is precisely what "settled
-        # correctly" looks like.
+        # Liveness FIRST: a frozen puddle would pass every geometric check below too.
         try:
             seeded = spill_config.particle_positions(mount, mount.surface_z)
             print(verify_particles_are_live(seeded, liquid), flush=True)
@@ -479,7 +419,7 @@ def main() -> int:
     print(f"[spill_check] before wiping: liquid {before_liquid}", flush=True)
     print(f"[spill_check] before wiping: dirt   {before_dirt}", flush=True)
 
-    # --- 2. the stroke ---------------------------------------------------------
+    # 2. the stroke
     x, start_y, end_y, press_z = _stroke(mount, spill_config, sponge_config)
     travel = abs(start_y - end_y)
     physics_dt = float(world.get_physics_dt())
@@ -495,10 +435,8 @@ def main() -> int:
         + ("  [DRY RUN: displaced sideways to miss the spill]" if ARGS.dry_run else ""),
         flush=True,
     )
-    # **The SPONGE's whole band has to fit inside the basin, not just its centreline.**
-    # Material migrates along the pushing face and leaves at its ends, so an end that
-    # overhangs the basin's edge deposits onto solid worktop instead. Measured, a 6 mm
-    # overhang on one end alone cost most of the spill.
+    # The sponge's whole band has to fit inside the basin, not just its centreline:
+    # material leaves at the ends, so an overhanging end deposits onto solid worktop.
     band = (x - 0.5 * sponge_config.length, x + 0.5 * sponge_config.length)
     if not ARGS.dry_run and not (
         SINK_OPENING_X[0] <= band[0] and band[1] <= SINK_OPENING_X[1]
@@ -518,12 +456,8 @@ def main() -> int:
         )
 
     high = np.array([x, start_y, press_z + LIFT_M])
-    # **Where the sponge actually got to, read off PhysX.** Added after the first run,
-    # where nothing moved and there was no way to tell "the sponge swept and the spill
-    # did not care" from "the sponge never moved at all". A kinematic body driven
-    # through the tensor API is exactly the shape of the silent-authoring failures this
-    # project keeps finding, and a stroke that never happened must not read as a wipe
-    # that did not work.
+    # Where the sponge actually got to, read off PhysX: distinguishes "swept and the
+    # spill did not care" from "never moved at all".
     worst_drive_error = 0.0
     for stroke in range(max(1, ARGS.strokes)):
         _drive(sponge_prim, world, high, render)
@@ -564,7 +498,7 @@ def main() -> int:
             "line is a statement about wiping"
         )
 
-    # --- 3. let what went over the lip actually fall ---------------------------
+    # 3. let what went over the lip actually fall
     for _ in range(max(1, ARGS.settle_steps)):
         world.step(render=render)
 
@@ -600,7 +534,7 @@ def main() -> int:
         flush=True,
     )
 
-    # --- 4. what it means ------------------------------------------------------
+    # 4. what it means
     if ARGS.dry_run:
         # The control. A stroke that never touches the spill must not clean it, and
         # anything that reaches the sink here is something that got there on its own.
@@ -665,10 +599,8 @@ if __name__ == "__main__":
         # simulation_app.close() and the run ends silently at exit 0.
         traceback.print_exc()
         code = 1
-    # Flush, then exit WITHOUT calling simulation_app.close(). Measured on
-    # parol6_sim_check.py: close() does not return -- Kit tears the process down from
-    # inside it and sets the status itself -- so it discards the exit code, not just
-    # exceptions, and anything after it is dead code.
+    # Flush, then exit WITHOUT calling simulation_app.close(): it does not return, and
+    # discards the exit code along with anything after it.
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(code)

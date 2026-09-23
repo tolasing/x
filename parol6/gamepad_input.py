@@ -1,15 +1,5 @@
 """Shared carb.input gamepad adapter for the reBot teleoperation entrypoints.
-
-Extracted verbatim from ``rebot_gamepad_teleop.py`` so the VR/gantry entrypoint
-can drive its own controller from the same device handling rather than growing a
-second copy. The only behavioural change is that ``debug_input`` is now a
-constructor argument instead of a read of the owning script's module-level
-``ARGS``, which is what previously made this class impossible to import.
-
-``carb``/``omni.appwindow`` are imported inside the constructor, not at module
-scope, so this module can be imported before ``SimulationApp`` exists -- the
-teleop entrypoints build their argument parsers before starting Kit.
-"""
+``carb``/``omni.appwindow`` are imported inside the constructor, not at module scope, so this module can be imported before ``SimulationApp`` exists."""
 
 from __future__ import annotations
 
@@ -97,11 +87,7 @@ class GamepadInput:
 
     def _poll(self) -> None:
         """Refresh values directly from Kit's device state.
-
-        Some GLFW gamepad backends enumerate correctly but do not deliver
-        buffered callbacks consistently. Polling also handles axes that are
-        already non-zero when the subscription is created.
-        """
+        Some GLFW gamepad backends enumerate correctly but don't deliver buffered callbacks consistently."""
         for gamepad_input in self._state:
             self._state[gamepad_input] = float(self._input.get_gamepad_value(self._gamepad, gamepad_input))
 

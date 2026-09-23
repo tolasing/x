@@ -1,13 +1,5 @@
 """Checks on the PAROL6 work cell's geometry.
-
-Pure Python: ``parol6_scene`` keeps its USD imports function-local precisely so
-``Parol6MountConfig`` can be constructed and checked with no ``SimulationApp`` in
-the process.
-
-The work zone here is a **half-annulus**, not the Arctos's annulus, and most of what
-follows exists to hold that shape in place. A membership test that drops any one of
-its four conditions hands out points this arm cannot reach.
-"""
+The work zone is a half-annulus; dropping any of its four membership conditions hands out points this arm cannot reach."""
 
 from __future__ import annotations
 
@@ -41,18 +33,12 @@ from parol6.scene import (  # noqa: E402
     link_path,
 )
 
-# --- the mount ---------------------------------------------------------------
+# the mount
 
 
 def test_the_mount_is_on_the_rail_not_on_the_work_surface() -> None:
     """The arm stands in FRONT of the counter, not on it.
-
-    ``mount_z`` and ``surface_z`` are separate fields even though the shipped rail
-    happens to set them equal -- the mount is level with the counter top, which is
-    a choice, not an identity. They were one number while the arm was bolted to the
-    surface it worked, and conflating them again is what put a tool floor 101 mm
-    through the counter. What makes them independent is checked directly.
-    """
+    Separate on purpose: conflating ``mount_z``/``surface_z`` once put a tool floor 101 mm through the counter."""
     config = Parol6MountConfig()
     rail = Parol6RailConfig()
     assert config.mount_position == (DEFAULT_MOUNT_X, DEFAULT_MOUNT_Y, DEFAULT_MOUNT_Z)
@@ -86,11 +72,7 @@ def test_the_mount_rotation_is_a_pure_yaw() -> None:
 
 def test_the_default_mount_cannot_cover_the_counter_depth_and_says_so() -> None:
     """The headline limitation, asserted rather than left as prose.
-
-    The Arctos's equivalent test *passes* on that arm. Here the opposite is true at
-    every mount, which is why ``Parol6MountConfig`` does not carry the Arctos's
-    ``reach_margin_x >= 0`` assertion: it would reject every valid configuration.
-    """
+    True at every mount, so this config carries no reach-margin assertion."""
     config = Parol6MountConfig()
     assert not config.covers_full_counter_depth
     assert 0.0 < config.counter_depth_covered < COUNTER_DEPTH
@@ -111,11 +93,8 @@ def test_no_mount_in_front_of_the_counter_covers_its_depth() -> None:
 
 
 def test_a_mount_that_cannot_reach_the_counter_at_all_is_rejected() -> None:
-    """The check that replaces the Arctos's reach-margin assertion.
-
-    Note what it does NOT assert: that the mount is on the work surface. It
-    deliberately is not -- the arm stands in front of the counter, off it.
-    """
+    """Rejects a mount that cannot reach the counter at all.
+    Does not assert the mount is on the work surface -- it deliberately is not."""
     with pytest.raises(ValueError, match="off the counter"):
         Parol6MountConfig(mount_x=2.0)
 
@@ -136,7 +115,7 @@ def test_an_out_of_range_keep_out_is_rejected(keep_out: float) -> None:
         Parol6MountConfig(keep_out_radius=keep_out)
 
 
-# --- the work zone is a half-annulus -----------------------------------------
+# the work zone is a half-annulus
 
 
 def test_work_zone_excludes_the_arm_s_own_footprint() -> None:
@@ -146,19 +125,8 @@ def test_work_zone_excludes_the_arm_s_own_footprint() -> None:
 
 
 def test_work_zone_bounding_box_corners_are_not_reachable() -> None:
-    """A box test alone hands out its own corners -- and here for two reasons.
-
-    On the Arctos every corner is rejected by the radius. On this arm they split,
-    and that split is the argument for keeping both conditions:
-
-        (-0.11, -0.31)  radius 0.310  azimuth -91.8 deg  -> azimuth rejects it
-        (-0.11, +0.29)  radius 0.290  azimuth +92.0 deg  -> azimuth rejects it
-        (+0.19, -0.31)  radius 0.421  azimuth -46.9 deg  -> radius rejects it
-        (+0.19, +0.29)  radius 0.404  azimuth +44.2 deg  -> radius rejects it
-
-    A radius-only test would hand out the two behind the arm; an azimuth-only test
-    would hand out the two beyond its reach. Both corners of the failure matter.
-    """
+    """A box test alone hands out its own corners.
+    The four corners split between radius and azimuth rejection; neither alone rejects all four."""
     config = Parol6MountConfig()
     rejected_by_radius = 0
     rejected_by_azimuth = 0
@@ -179,11 +147,7 @@ def test_work_zone_bounding_box_corners_are_not_reachable() -> None:
 
 def test_everything_behind_the_arm_is_rejected() -> None:
     """The cut a box-plus-radius test misses, and it is half the annulus.
-
-    ``joint1`` stops at +-97.4 degrees, so the arm cannot turn to face anything
-    behind itself. These points sit at a perfectly good radius and are unreachable
-    at any orientation -- measured: at azimuth 180 degrees all 24 rolls fail.
-    """
+    ``joint1`` stops at +-97.4 degrees, so these good-radius points are unreachable at any orientation."""
     config = Parol6MountConfig()
     good_radius = 0.5 * (WORK_ZONE_KEEP_OUT_M + WORK_ZONE_RADIUS_M)
     for azimuth_deg in (100.0, 135.0, 180.0, -135.0, -100.0):
@@ -228,15 +192,12 @@ def test_the_work_zone_slides_with_the_mount() -> None:
     assert shifted.in_work_zone(ahead[0], ahead[1] + 0.30)
 
 
-# --- the vertical band -------------------------------------------------------
+# the vertical band
 
 
 def test_the_arm_cannot_reach_its_own_base_plane() -> None:
-    """Positive, and that is the point. The Arctos manages -0.140, the B601 -0.363.
-
-    Its sign is what rules this arm out of the B601's rail-carriage geometry, where
-    the mount sits 57 mm above the work surface and the arm reaches down past it.
-    """
+    """Positive, and that is the point.
+    Its sign rules this arm out of the B601's rail-carriage geometry."""
     assert MIN_HEIGHT_ABOVE_BASE_M > 0.0
 
 
@@ -244,17 +205,12 @@ def test_the_shipped_grasp_height_clears_the_kinematic_floor() -> None:
     assert WORK_ZONE_GRASP_HEIGHT_M > MIN_HEIGHT_ABOVE_BASE_M
 
 
-# --- prim paths --------------------------------------------------------------
+# prim paths
 
 
 def test_link_path_walks_the_importer_nesting() -> None:
     """Read off the composed stage, not reasoned about.
-
-    ``rail_base`` became the URDF root and the importer nests by kinematic parent,
-    so every path below it moved down a level. A helper that had hardcoded the old
-    nesting would have gone on returning paths that simply do not exist, and
-    ``RigidPrim`` on a non-existent path is not a loud failure.
-    """
+    ``rail_base`` became the URDF root, so every path below it moved down a level."""
     root = "/World/Parol6/Geometry"
     assert link_path(root, "rail_base") == f"{root}/rail_base"
     assert link_path(root, "base_link") == f"{root}/rail_base/base_link"

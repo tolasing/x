@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
 """Run ``parol6.probe`` -- kinematic feasibility sweeps, with no Isaac Sim.
-
-A runner, not an implementation. Everything this does lives in
-``parol6/probe.py``, which is a library first: the modules that import it
-never want its command line. This file exists so the module stays runnable from
-the repo root the way every other entrypoint is, and so ``scripts/`` lists what
-can be run rather than what can be imported.
-"""
+A thin runner: the implementation lives in ``parol6/probe.py``."""
 
 import sys
 from pathlib import Path

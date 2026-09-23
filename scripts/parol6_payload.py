@@ -1,86 +1,5 @@
-"""Can the PAROL6 hold 1 kg? Static joint torque against the derived effort table.
-
-No ``SimulationApp``: like ``parol6/probe.py`` this needs only numpy and pinocchio,
-which is the point -- **the answer to the payload question lives here, not in
-PhysX.** ``parol6_sim_check.py --scene --payload`` corroborates these numbers
-against the actual drives; it does not produce them.
-
-## Why hanging a mass in the simulator does not answer the question
-
-The only thing in the model that limits payload is the effort table. Hanging 1 kg
-on the flange and finding the drives hold it proves only that the effort table is
-self-consistent with itself, which is circular, and no amount of simulator fidelity
-makes it less so.
-
-So the question is **inverted** here. "Can it hold 1 kg at radius r" is a statics
-question, and the required torque is a fact of the geometry rather than an
-assumption. What this module reports is the **motor holding torque the vendor's
-claim implies**, which a datasheet can refute and a simulator cannot.
-
-That output got considerably sharper when the effort table stopped resting on one
-invented motor torque. It used to be ``motor_holding_torque_nm = 0.50`` times a flat
-``drivetrain_efficiency = 0.80`` on all six joints, so "this pose implies 0.55 N m"
-could only be compared against a figure this project had made up. Each joint now
-carries **its own BOM motor** -- ``17HS08-1004S`` at 0.16 N m, ``17HS16-2004S1`` at
-0.45, ``17HS24-2104S`` at 0.65, all published -- through its own published
-reduction, so the same result reads as a **fraction of a named part's datasheet
-rating**. Over 1.0 means the vendor's claim needs more than the motor they specify.
-See ``JointLoad.implied_motor_fraction``.
-
-What is still assumed and must stay labelled: which motor sits on which joint
-(``parol6_robot.ASSUMED_MOTOR_ASSIGNMENT`` -- nobody publishes it), the two
-efficiency values, and ``motor_torque_scale``.
-
-Consequently ``motor_torque_scale`` must **never** be retuned to make these tables
-agree with the vendor. That would convert the branch's one independent check into a
-tautology. ``parol6_sim_check._payload_sweep``'s docstring already says this about
-its own output; it applies with more force here, where the comparison is sharp
-enough to be tempting.
-
-## The two torque columns are reported separately, and must stay that way
-
-* The **payload** term is exact. It is mass times a lever arm read off the
-  kinematics, and it involves no part of the model that this project guessed.
-* The **arm** term rests on the mass *distribution*, which ``CLAUDE.md`` flags as
-  "right total, somewhat wrong distribution": the 1.735x mass correction is a
-  single uniform scale, while the missing 2.33 kg is almost certainly six
-  unmodelled steppers lumped at the joints rather than spread through the
-  geometry. Right total, approximately-placed.
-
-Adding the two into one number would launder the second uncertainty into the first.
-At the annulus rim the arm's own weight is the *larger* term, so this matters.
-
-## The lever arm is the whole reason the wrist joints are interesting
-
-A payload at the flange **origin** has no moment arm about any wrist axis, so
-``joint4/5/6`` read ~0.00 N m and the three smallest ceilings in the table are
-never tested. That is not a result, it is an artefact of where the mass was put --
-the same class of error as ``CLAUDE.md``'s "the jaws are not at the tool frame",
-which cost this project a scripted grasp closing on air.
-
-A real 1 kg is a gripper plus a part hanging ~0.10 m past the flange, and 1 kg at
-0.10 m is 0.98 N m against ``joint5``'s entire **1.60 N m** ceiling. So
-``PayloadConfig.standoff_m`` defaults to the SSG-48-class 0.10 m, and every table
-here can be run at ``--standoff 0`` for the A/B. Expect the wrist, not the
-shoulder, to bind.
-
-The Jacobian point-shift that puts the load at the payload's own centre of mass is
-``gamepad_ik.shift_jacobian_reference_point()``, reused unchanged -- it exists for
-the B601's 0.114 m COM offset and this is the identical operation.
-
-## Azimuth is deliberately not swept, and that is a claim, not an omission
-
-Gravity is along world -Z and ``joint1`` rotates about world Z, so swinging the arm
-in azimuth moves every link about the gravity axis and changes no gravity torque
-anywhere. ``joint1``'s own static load is exactly zero for the same reason. Sweeping
-it would produce identical rows and imply the arm had been tested more broadly than
-it was. ``tests/test_parol6_payload.py`` asserts the invariance instead, so the
-claim is checked rather than assumed.
-
-    /isaac-sim/python.sh scripts/parol6_payload.py
-    /isaac-sim/python.sh scripts/parol6_payload.py --standoff 0    # A/B the lever arm
-    /isaac-sim/python.sh scripts/parol6_payload.py --mass 0.5
-"""
+"""Can the PAROL6 hold 1 kg? Static joint torque against the derived effort table, computed with Pinocchio rather than by hanging a mass in PhysX.
+``motor_torque_scale`` must never be retuned to make these tables agree with the vendor -- that would turn the branch's one independent check into a tautology."""
 
 from __future__ import annotations
 
@@ -119,16 +38,12 @@ GRAVITY_M_S2 = 9.81
 VENDOR_NEAR_BASE_KG = 1.0
 VENDOR_WORKSPACE_KG = 0.5
 
-# The SSG-48 (Apache-2.0) is the gripper CLAUDE.md records as ready to graft onto
-# L6. Jaw travel +-0.024 m on a body of that class puts a grasped part roughly here.
-# ASSUMED, and the one number in this module that a grafted gripper would replace
-# with a measurement -- parol6_probe.flange_frame() reports offset 0.0 today
-# precisely because there is no tool to measure.
+# ASSUMED: no tool is grafted, so flange_frame() reports offset 0.0 -- this stands
+# in for where a real SSG-48 grasp would put the mass.
 DEFAULT_STANDOFF_M = 0.10
 
-# Radii and heights relative to base_link, which for a flat-bolted arm is the work
-# surface. Spans the working annulus (keep-out 0.10 to WORK_ZONE_RADIUS_M 0.31) and
-# runs one cell past it, because the rim is where the shoulder budget is spent.
+# Relative to base_link. Spans the working annulus and runs one cell past it,
+# because the rim is where the shoulder budget is spent.
 SWEEP_RADII = (0.12, 0.18, 0.24, 0.30, 0.34)
 # The low end is the measured top-down tracking floor; the high end is well inside
 # MAX_HEIGHT_ABOVE_BASE_M 0.4721.
@@ -141,15 +56,7 @@ PAYLOAD_JOINT_PATH = "/World/Payload_joint"
 @dataclass(frozen=True)
 class PayloadConfig:
     """A mass hung off the flange, and where it hangs.
-
-    ``__post_init__`` rejects the two shapes that would make the whole exercise
-    meaningless, by name, the way ``ConnectorConfig`` rejects its own two measured
-    failure modes. There is deliberately **no** zero-mass config: the payload-free
-    baseline is the *absence* of a payload, which ``joint_torques`` returns for free
-    as its ``arm_nm`` column and which ``parol6_sim_check`` gets by not building the
-    body at all. A zero-mass rigid body is not a baseline, it is a body PhysX has to
-    invent an inertia for.
-    """
+    Deliberately no zero-mass config -- the payload-free baseline is the absence of a payload, not a zero-mass rigid body PhysX would have to invent an inertia for."""
 
     mass_kg: float = VENDOR_NEAR_BASE_KG
     standoff_m: float = DEFAULT_STANDOFF_M
@@ -179,10 +86,7 @@ class PayloadConfig:
 @dataclass(frozen=True)
 class JointLoad:
     """One joint's static load at one pose.
-
-    ``arm_nm`` and ``payload_per_kg_nm`` are kept apart rather than summed because
-    they carry different amounts of uncertainty -- see the module docstring.
-    """
+    ``arm_nm`` and ``payload_per_kg_nm`` are kept separate -- they carry different amounts of uncertainty."""
 
     name: str
     arm_nm: float
@@ -212,34 +116,19 @@ class JointLoad:
     @property
     def implied_motor_nm(self) -> float:
         """Motor holding torque this pose demands, through the published reduction.
-
-        The falsifiable output of this module: a hardware spec, not a sim result.
-        """
+        The falsifiable output of this module: a hardware spec, not a sim result."""
         return abs(self.total_nm) / (self.reduction * self.efficiency)
 
     @property
     def implied_motor_fraction(self) -> float:
         """...as a share of what THIS joint's BOM motor actually holds.
-
-        The sharper form of ``implied_motor_nm``, and the reason this module was
-        rewritten. While the effort table came from one invented motor torque, an
-        absolute N m was the only comparable output -- there was nothing published
-        to compare it against. Now each joint carries its own BOM motor, so a value
-        over 1.0 says this pose demands more than the datasheet holds, for a named
-        part, which a datasheet can refute and a simulator cannot.
-        """
+        A value over 1.0 says this pose demands more than the datasheet holds, for a named part -- refutable by a datasheet, not by a simulator."""
         return self.implied_motor_nm / self.motor_holding_nm
 
     @property
     def max_payload_kg(self) -> float:
         """Largest payload this joint alone admits here, ``inf`` if it is unloaded.
-
-        Solves ``|arm + m * k| <= ceiling`` for the largest ``m >= 0``, where ``k``
-        is ``payload_per_kg_nm``. The sign of ``k`` matters: a payload can unload a
-        joint as easily as load it, and taking ``(ceiling - arm) / k`` unconditionally
-        would return a negative bound on those joints and silently dominate the
-        minimum over the chain.
-        """
+        Solves ``|arm + m * k| <= ceiling`` for the largest ``m >= 0``; signed because a payload can unload a joint as easily as load it."""
         k = self.payload_per_kg_nm
         if abs(k) < 1e-12:
             return math.inf
@@ -280,20 +169,7 @@ class PoseLoad:
 @dataclass(frozen=True)
 class CellLoad:
     """One radius/height cell, resolved over the roll fan.
-
-    **The margin is taken at the worst roll, not the best-conditioned one, and that
-    inverts this repo's usual rule deliberately.** ``best_conditioned_grasp`` keeps
-    the best-conditioned solution because a *reachability* claim only has to show
-    that a usable pose exists. A payload claim is the opposite kind of statement: it
-    has to hold for whichever pose the arm actually ends up in, and roll about the
-    approach axis is physically free on a bare flange -- ``GRASP_ROLLS`` is a fan
-    over the whole circle for exactly that reason. So an operator can land on any of
-    them, and quoting the best would overstate the capability by the entire spread.
-
-    Measured, that spread is not small: with a horizontal approach the roll decides
-    how the payload's moment divides between ``joint4`` and ``joint5``, whose
-    ceilings are the two smallest in the table at 1.60 N m.
-    """
+    Margin is taken at the WORST roll, not the best-conditioned one -- a payload claim must hold for whatever pose the operator lands on, not just the best one."""
 
     radius_m: float
     height_m: float
@@ -309,14 +185,7 @@ class CellLoad:
 
 def payload_offset_local(frame: FlangeFrame, config: PayloadConfig) -> np.ndarray:
     """Flange-local vector from the ``L6`` origin to the payload's centre of mass.
-
-    Along the flange's own approach axis, which ``flange_frame()`` derived two
-    independent ways. Structurally the same thing ``parol6_teleop_math``'s
-    ``tcp_offset_vector()`` computes for the controlled tool point -- and kept
-    separate from it on purpose: that one returns the zero vector because there is
-    no tool, while this one is a *hypothetical* tool's mass and must not silently
-    inherit a 0.0 that belongs to a different question.
-    """
+    Kept separate from ``tcp_offset_vector()``: that returns zero because there is no tool, and this must not silently inherit a zero that belongs to a different question."""
     approach = np.asarray(frame.approach, dtype=np.float64)
     return approach * float(config.standoff_m)
 
@@ -330,17 +199,7 @@ def joint_torques(
     urdf_config: Parol6UrdfConfig | None = None,
 ) -> tuple[JointLoad, ...]:
     """Static torque per arm joint at ``controlled_q``, arm and payload separated.
-
-    The arm term is Pinocchio's own ``g(q)``. The payload term is
-    ``J(p)^T`` times its weight, where ``p`` is the payload's centre of mass rather
-    than the flange origin -- the point shift being
-    ``gamepad_ik.shift_jacobian_reference_point()``, reused rather than re-derived.
-
-    Sign convention follows ``pin.computeStaticTorque``: static torque is
-    ``g(q) - J^T f_ext``, so with ``f_ext`` the downward weight the payload term
-    comes out with the same sign as ``g(q)``, and both are the torque the actuator
-    must *supply*.
-    """
+    Sign follows ``pin.computeStaticTorque``: ``g(q) - J^T f_ext``, so both terms come out as the torque the actuator must supply."""
     import pinocchio as pin
 
     urdf_config = urdf_config or Parol6UrdfConfig()
@@ -397,16 +256,7 @@ def margin_sweep(
     urdf_config: Parol6UrdfConfig | None = None,
 ) -> tuple[CellLoad, ...]:
     """Solve a radius x height grid and report each cell's worst static load.
-
-    Each roll in the fan is solved **separately** -- ``best_conditioned_grasp`` is
-    called with a single-entry ``rolls`` -- rather than letting it fan internally and
-    return one solution. It returns the best-conditioned roll, which is the wrong end
-    of the distribution for a margin; see ``CellLoad``.
-
-    Azimuth is not a dimension of this grid, and that is deliberate: see the module
-    docstring. Cells where no roll solves are omitted rather than reported as
-    zero-load, which is what they would otherwise look like.
-    """
+    Each roll is solved separately rather than fanned internally, since the best-conditioned roll is the wrong end of the distribution for a margin."""
     rows: list[CellLoad] = []
     for height in heights:
         for radius in radii:
@@ -449,11 +299,8 @@ def margin_sweep(
     return tuple(rows)
 
 
-# --------------------------------------------------------------------------------
-# USD authoring, for parol6_sim_check's --payload. pxr stays function-local so this
-# module is importable by pytest with no SimulationApp, the same rule parol6_scene
-# and cable both keep.
-# --------------------------------------------------------------------------------
+# USD authoring for parol6_sim_check's --payload; pxr stays function-local so this
+# module stays importable by pytest with no SimulationApp.
 
 
 @dataclass(frozen=True)
@@ -475,31 +322,7 @@ def build_payload(
     config: PayloadConfig | None = None,
 ) -> PayloadInfo:
     """Hang a rigid mass off the flange with a fixed joint, at the flange.
-
-    Must be called **before** ``World()``/``world.reset()``, like everything else
-    physical on this stage: a physics tensor view created after PhysX initializes
-    them is invalidated.
-
-    A separate rigid body on a fixed joint rather than extra mass on ``L6``: the
-    whole point is the moment the payload applies, and that depends on where the
-    mass is. Piling it onto the link would put it at the link's own centre of mass.
-
-    Three things here were wrong in the first implementation and each one alone was
-    enough to make the measurement meaningless:
-
-    * **The body is placed at the composed flange pose**, not at the world origin.
-      The flange sits ~1.1 m away on the bench, so an origin-authored body is 1.1 m
-      of constraint violation at ``t = 0`` and the joint yanks the arm off its mount
-      before anything is measured.
-    * **The joint's local frames are authored.** ``localPos0`` defaults to zero,
-      which asks PhysX to make the payload's origin coincide with the *flange
-      origin* -- so even a correctly-placed body ends up with no lever arm and the
-      wrist joints read zero load. That is the measurement, not a detail.
-    * **``collisionEnabled`` is authored false explicitly.** It defaults to false,
-      but this project does not rely on unstated defaults for physics that has to
-      reach PhysX -- and a payload overlapping the flange casting is exactly the
-      case where PhysX would otherwise shove the two apart.
-    """
+    Must author the joint's local frames explicitly -- a defaulted ``localPos0`` puts the payload at the flange origin with no lever arm, silently zeroing the wrist load."""
     from pxr import Gf, Sdf, UsdGeom, UsdPhysics
 
     config = config or PayloadConfig()
@@ -552,17 +375,7 @@ def build_payload(
 
 def verify_payload_physics(stage: object, info: PayloadInfo, *, tolerance: float = 1e-3) -> None:
     """Re-read what ``build_payload`` authored and confirm PhysX will see it.
-
-    This project has now found six cases of authored physics or appearance silently
-    never reaching the runtime, and until this function existed the payload was the
-    only physical body on the branch with no read-back at all -- while being the one
-    whose whole purpose is to be measured. A body that failed to attach looks
-    exactly like a body that attached and turned out light.
-
-    The ``localPos0`` check is the specific guard against the defect this replaced:
-    a joint with a defaulted local frame composes cleanly, reports as a fixed joint
-    with both bodies targeted, and applies no moment to the wrist.
-    """
+    Guards specifically against a defaulted ``localPos0``: such a joint composes cleanly and reports fine while applying no moment to the wrist."""
     from pxr import Sdf, UsdGeom, UsdPhysics
 
     body = stage.GetPrimAtPath(Sdf.Path(info.body_path))
@@ -628,9 +441,7 @@ def verify_payload_physics(stage: object, info: PayloadInfo, *, tolerance: float
         )
 
 
-# --------------------------------------------------------------------------------
 # Report
-# --------------------------------------------------------------------------------
 
 
 def _print_pose_table(label: str, rows: tuple[CellLoad, ...]) -> None:
