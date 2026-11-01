@@ -1,237 +1,196 @@
 # CLAUDE.md
 
-The only doc in this repo. Branch `parol6`; there is one arm here and nothing else.
+The only doc in this repo. Branch `xlerobot`; there is one robot here and nothing else.
 
 ## What this is
 
-An NVIDIA Isaac Sim work cell built around the **Source Robotics PAROL6** — a
-400 mm desktop 6-axis arm, 5.5 kg, stepper-driven, 3D-printed — with an **SSG-48
-parallel gripper**, standing on a **driven linear rail** in front of a kitchen
-counter with a sink. The task is wiping a spill into that sink.
+**XLeRobot** (`Vector-Wangel/XLeRobot`, Apache-2.0) in NVIDIA Isaac Sim. It is a
+dual-arm mobile home robot: two 5-DOF SO-100 arms with jaw grippers and a pan/tilt
+head on an IKEA cart. The robot is upstream's **own Isaac Sim USD**, checked as
+delivered, repaired in an override layer, and driven from a Quest through
+**XLeVR**, upstream's own VR input. RoboCasa kitchens come from Lightwheel's USD
+rebuild.
 
-**There is no physical hardware.** Everything targets Isaac Sim; treat all sim
-behaviour as illustrative. Nothing in the URDF models backlash, belt compliance
-or print-layer flex.
+**There is no physical hardware.** Treat all sim behaviour as illustrative.
 
-Pinned: Isaac Sim **6.0.1**, Python **3.12**, PhysX. The description comes from
-`Source-Robotics/PAROL6-ROS2-MOVEIT` (MIT), fetched and repaired on first use —
-it cannot be used as delivered.
+Pinned: Isaac Sim **6.0.1**, Python **3.12**, PhysX. Upstream is pinned at
+`b017b5e`, and its Isaac Sim zip by sha256 (`robots/xlerobot/SOURCE.md`).
 
-**9 DOFs, in this order:** `rail_joint`, `joint1..joint6`, `tool_left_jaw_joint`,
-`tool_right_jaw_joint` — the rail first, because it is upstream of `joint1`.
+**17 DOFs**, always resolved by name:
 
-## The numbers that bound every decision
-
-| quantity | value |
+| group | joints |
 |---|---|
-| max radial reach (bare flange) | **0.3565 m** |
-| working area | half-annulus, radius **0.10 – 0.31 m**, azimuth **±80°** |
-| `joint1` limit | ±1.7 rad (97.4°) — the arm cannot face behind itself |
-| rail travel | **±1.3713 m** (beam 3.0226 m = the counter's own length) |
-| counter top | z = **0.92710**; sink basin z = **0.7029** |
-| mount | x = 0.375, y = 0.0, z = 0.98, yawed **180°** to face the counter |
-| TCP offset from flange `L6` | **0.105 m** along local −Z |
-| tool floors (TCP) | top-down **0.020 m**, level **0.060 m** |
-| reach below its own base plane | **+0.0261 m** — it never gets there |
+| virtual base | `root_x_axis_joint`, `root_y_axis_joint` (prismatic), `root_z_rotation_joint` (continuous) |
+| **right** arm | `Rotation`, `Pitch`, `Elbow`, `Wrist_Pitch`, `Wrist_Roll`, `Jaw` |
+| **left** arm | the same six, suffixed `_2` |
+| head | `head_pan_joint`, `head_tilt_joint` |
 
-`Parol6MountConfig.in_work_zone()` applies **four** tests — box, inner radius,
-outer radius *and* azimuth; any three hand out points the arm cannot reach. The
-zone belongs to the **shoulder**, which rides the carriage, so anything testing it
-must rebuild the mount at the live rail position.
+The suffix says nothing about handedness. The unsuffixed chain carries
+`Right_Arm_Camera` and sits at −Y with the robot facing +X, so it is the right
+arm. Upstream's ManiSkill code agrees: its "first arm" (`target_joints[2..6]`)
+follows the right controller. PhysX orders the DOFs breadth-first, interleaving
+the arms (`Rotation, Rotation_2, head_pan_joint, Pitch, ...`), not in URDF order.
 
-**It is not a kitchen arm**: a dinner plate is 260 mm across against a 210 mm
-radial band, and a counter is 600 mm deep against ~300 mm of coverage.
+The base has no wheels in simulation. A massless `root` link with x/y/yaw joints
+*is* the locomotion, the way ManiSkill models it.
 
-## Docker profiles
+## What the check measured
 
-Build via `.devcontainer/<profile>/build-images.sh` or
-`docker compose --profile <name> build`. Tags carry the Isaac Sim pin
-(`x-base-601`): docker tags are global on this machine, not branch-scoped, and a
-collision has happened here before.
+`xlerobot_sim_check.py --as-delivered` checks upstream's USD untouched. It
+**fails 2 of 11**:
 
-| profile | for |
-|---|---|
-| `x-base` | scenes, URDF derivation, every headless check |
-| `x-isaaclab` | **required by `--gamepad`** (`isaaclab.devices.Se3Gamepad`) |
-| `x-curobo` | **required by `parol6_curobo.py`** (CUDA 12.8 toolchain + a cuRobo source build) |
+- **mass:** PhysX reports 82.25 kg against 79.25 authored. The three virtual links
+  are authored at 0 kg, and PhysX substitutes 1 kg for each.
+- **base drive:** the root floats. Commanding `root_x` +0.3 m moved `base_link`
+  4 mm: floor friction held the 75 kg cart, so the joint pushed the 1 kg root away
+  instead.
 
-Devcontainers need the X11 block (xauth cookie, `/tmp/.X11-unix`, `DISPLAY`) or a
-GUI launch hangs in `omni.kit.renderer.core` waiting on a display.
+`base stands` passes as delivered only because the floor holds the cart up.
 
-Dev GPU: **RTX 5050 Laptop, 8 GB** (sm_120) — which rules out finetuning a 3B
-VLA locally and makes a rendering viewport alongside a cuRobo warmup or a PBD
-fluid genuinely tight.
+`xlerobot/robot.py` writes `derived/xlerobot.usda`, which sublayers upstream and adds:
+
+1. **Isaac Sim's own `apply_fix_base`.** It adds a world weld *and* moves
+   `ArticulationRootAPI` (with its solver settings) from the `root` body to
+   `/xlerobot`. A weld alone does nothing: with the root API still on a rigid
+   body, PhysX treats the weld as an external constraint, and the root fell
+   11 m with no floor under it.
+2. **The virtual links get an explicit 1 g** (`ASSUMED_VIRTUAL_LINK_MASS_KG`).
+
+`scene.build_stage` also filters the `base_link`/floor contact pair. Upstream's
+lowest base box spans z 0..0.1, so once the base is welded, every base move
+dragged it across the floor: 677 N on `root_x` and a lagging drive. It also moves
+the weld with the robot's placement, because the weld's frame is a *world* pose.
+
+Derived, the check passes **11/11**, at the origin and at `--robot-pose 1.0 0.5 0.7`:
+- 79.2552 kg in PhysX;
+- every arm and head joint within 0.0002 rad;
+- the base moves exactly 0.3/0.2 m and 0.5 rad, with 0 N holding and 0.0 mm of arm ride error.
+
+The jaws are **open at the top of their range**: the tip gap is 10.3 mm at
+0.05 rad and 112.8 mm at 1.6 rad.
+
+Reported, not changed:
+- Arm drives have `maxForce = inf`, because the URDF gives effort 0 and velocity 0.
+- `base_link` is 74.87 kg.
+- `base_link/visuals` is a collider, so PhysX convex-hulls the cart's visual
+  meshes. The cart's shelves are solid, and PhysX logs an `[Error]` per mesh on
+  every load.
+
+## VR: XLeVR, not CloudXR
+
+parol6's VR path (Isaac Sim's `RobotIKController` over CloudXR) was weighed and
+not taken, for three reasons:
+- It drives `dof_names[:N]`, and here the base DOFs come first and two arms share
+  one articulation.
+- It solves a 6-DoF pose target for a 5-DOF arm.
+- CloudXR plus stereo encode is heavy on the 8 GB laptop GPU.
+
+XLeVR maps both arms, the head and the base, and it is the input path real
+XLeRobot hardware uses. **What was given up:** the headset shows passthrough, not
+the sim. Watch the Isaac Sim viewport.
+
+`xlerobot/vr.py` runs XLeVR's own `VRWebSocketServer` (wss **8442**, which
+`vr_app.js` hardcodes) and serves `web-ui/` over HTTPS (8443). It does this on
+daemon threads, with a local self-signed cert.
+
+`xlerobot/vr_control.py` ports upstream's **ManiSkill** VR demo
+(`demo_ctrl_action_ee_VR.py`), because it drives this URDF in radians. The
+hardware script works in calibrated motor degrees. Every constant cites its
+upstream line. Three behaviours are upstream's, not bugs:
+
+- **The neutral hand is 3 mm from full reach.** Upstream's `INITIAL_EE` is the
+  zero pose, so pushing the hand forward from there moves the tip 3 mm.
+- **Wrist flex moves Pitch and Elbow too.** Upstream lifts the wrist to hold the
+  tip's height, which makes the gripper's tilt `Wrist_Pitch − Pitch + Elbow`. The
+  tip still drops 18.3 mm for 20°.
+- **Squeezing the trigger closes the jaw.** It commands 0.1 rad, a 13.7 mm gap.
+  Upstream's comment calls 0.1 "Open".
+
+`--vr-check` measured each axis alone:
+- hand 5 cm up → tip +50.0 mm; 5 cm back → −30.0 mm; 5 cm right → −43.9 mm (y);
+- 20° roll → `Wrist_Roll` −0.4000 rad;
+- left stick forward 1 s → base +89.6 mm;
+- right stick → head pan −0.15 rad.
+
+## RoboCasa
+
+RoboCasa itself is MuJoCo-only, and XLeRobot uses it only through ManiSkill.
+The USD kitchens (10 layouts × 10 styles) come from **Lightwheel's
+`lightwheel-sdk` 1.0.3**, which Isaac Sim does not ship:
+`/isaac-sim/python.sh -m pip install lightwheel-sdk==1.0.3`.
+
+`xlerobot/kitchen.py` fetches a kitchen through the SDK, checks the SDK version
+and the kitchen's version UUID (`PINNED_VERSIONS`), and references it at
+`/World/Kitchen`. **Only use the SDK.** Fetching Lightwheel's package URL directly
+was refused here as access circumvention. On 2026-11-01 its API answered
+anonymously for layout 1, style 1; if it refuses, run `lightwheel login`. The SDK
+caches in `~/.cache/lightwheel_sdk/`.
 
 ## Running it
 
 ```bash
 cd /workspace/x
-
-# the work cell, in order
-/isaac-sim/python.sh scripts/parol6_asset.py            # fetch the pinned upstream (~9 MB)
-/isaac-sim/python.sh scripts/parol6_robot.py            # repair the URDF, print what changed
-/isaac-sim/python.sh scripts/parol6_probe.py [--footprint]   # no Isaac Sim; ~2 min, --samples 20000 is seconds
-/isaac-sim/python.sh scripts/parol6_sim_check.py [--scene] [--clearance-sweep] --headless --no-render
-
-# gamepad teleoperation (x-isaaclab)
-/isaac-sim/python.sh scripts/parol6_teleop.py
-/isaac-sim/python.sh scripts/parol6_teleop.py --spill --debug-input
-/isaac-sim/python.sh scripts/parol6_teleop.py --scripted-test --headless --no-render   # asserts, exits non-zero
-/isaac-sim/python.sh scripts/parol6_teleop.py --axis-check --headless --no-render
-
-# the spill, proved with NO arm in the scene
-/isaac-sim/python.sh scripts/kitchen_spill_check.py --headless --no-render
-/isaac-sim/python.sh scripts/kitchen_spill_check.py --headless --no-render --dry-run
-
-# cuRobo: drag /World/target in the viewport (x-curobo)
-/isaac-sim/python.sh scripts/parol6_curobo.py --print-retract   # no Isaac Sim, no cuRobo
-/isaac-sim/python.sh scripts/parol6_curobo.py --fit-spheres     # cuRobo, no Isaac Sim; run once after building
-/isaac-sim/python.sh scripts/parol6_curobo.py --plan-check --headless --no-render
-/isaac-sim/python.sh scripts/parol6_curobo.py --draw-spheres
-/isaac-sim/python.sh scripts/parol6_curobo.py
-
-# demonstrations and behaviour cloning (--demo-replay needs no pad)
-/isaac-sim/python.sh scripts/parol6_teleop.py --spill --record datasets/clean.hdf5
-/isaac-sim/python.sh scripts/parol6_teleop.py --spill --spill-patches 1 --demo-replay 5 \
-    --record datasets/synthetic.hdf5 --headless --no-render
-/isaac-sim/python.sh scripts/parol6_train_bc.py --dataset datasets/synthetic.hdf5 --validate
-
-# checks
-/isaac-sim/python.sh -m py_compile scripts/*.py
-/isaac-sim/python.sh -m pytest -q tests/
-ruff check scripts tests        # not installed in-container; CI runs it
+/isaac-sim/python.sh scripts/xlerobot_asset.py                    # fetch + unpack the pinned upstream (~9 MB)
+/isaac-sim/python.sh scripts/xlerobot_sim_check.py --as-delivered --headless --no-render   # exits 1: 2 FAILs
+/isaac-sim/python.sh scripts/xlerobot_sim_check.py --headless --no-render                  # derived: 11 PASS
+/isaac-sim/python.sh scripts/xlerobot_teleop.py --vr-check --headless --no-render          # no headset needed
+/isaac-sim/python.sh scripts/xlerobot_teleop.py --vr              # prints https://<lan-ip>:8443 for the Quest
+# RoboCasa (after installing lightwheel-sdk): any of the above with
+#   --scene robocasa [--layout 1 --style 1] [--robot-pose X Y YAW]
+/isaac-sim/python.sh -m ruff check . && /isaac-sim/python.sh -m ruff format --check .
 ```
 
-**Canonical, and they assert:** `parol6_sim_check.py --scene`,
-`parol6_teleop.py --scripted-test`, `parol6_curobo.py --plan-check`,
-`kitchen_spill_check.py`. Last measured: sim check 6 PASS lines, 6.4000 kg, rail
-±1.3713 m along world Y, work zone **5 of 5, worst 1.0 mm**; scripted test home
-0.4 mm / 0.0016 rad / FK 0.02 mm, +X tracked 0.95, residual 0.0 mm every phase.
+**Canonical, and they assert:** `xlerobot_sim_check.py` (derived) and
+`xlerobot_teleop.py --vr-check`. A run takes 1–2 min.
 
-## How it is driven
+## Docker
 
-Gamepad, over an absolute Cartesian target accumulated from stick velocity,
-leashed against the measured tool, solved with `PinocchioArmIK` every tick, and
-re-based onto the deliverable pose when a solve fails. Three things are
-load-bearing:
-
-- **`--gamepad-frame` is `polar`.** The workspace is an annulus 0.21 m deep, and
-  a Cartesian sideways push holds X while the radius grows — 0.25 m of stick took
-  the tool 0.227 → 0.348 m, out of the zone. Polar's heading comes from the
-  tool's **position** about the base, not its orientation, so no wrist rotation
-  can flip it. `tool-yaw` *does* flip, at 45° of pitch, and no sign fixes it: its
-  two candidate axes are orthogonal in 3D, so no negation makes the branch switch
-  continuous.
-- **`advance_polar_target()` rotates the target about the base**, rather than
-  stepping along the tangent. A tangent step always lands outside the circle in
-  *both* directions, so swinging back does not cancel it: measured +1.3 mm per
-  swing cycle, +15.4 mm over twelve. Exact rotation gives −0.000 mm over thirty.
-- **The rail is `driven`, not `solved`.** A minimum-norm IK step minimises
-  `||dq||` over a vector mixing metres and radians; a prismatic column is
-  magnitude 1 against this arm's 0.1–0.35, so the carriage is 3–10× cheaper and
-  the solver reaches for it. Measured with the rail in the chain: a swing
-  delivered 96% of itself by sliding the whole robot, and a **pure wrist roll**
-  travelled it 81 mm. The triggers own it instead; `--rail-mode solved` is the A/B.
-
-`scripts/parol6_curobo.py` is the exception and the only **planner** here: it
-plans the 7-DOF chain including the rail, because a dragged target is otherwise
-unreachable almost everywhere, and it prices the rail explicitly
-(`cspace_distance_weight`) rather than letting the units decide.
-
-**Its target is a ghost of the SSG-48, not a cube** — a translucent copy of the
-gripper's own visual meshes, origin at the TCP to match `ee_link: tool_tcp`. The
-goal carries an *orientation*, and a cube looks the same from every side: a wrist
-roll putting the jaws across an object rather than around it is invisible until
-the arm moves. Placement is measured off the composed stage and verified to
-overlay the live gripper to **0.0000 mm** per link. Two silent traps: these
-meshes compose **instanceable** and USD drops any opinion authored on an instance
-proxy, and a bound `UsdPreviewSurface` beats `displayColor` — so the ghost is
-de-instanced *and* unbound before tinting, and asserted to carry no collider.
-
-**The action vector is the articulation's own 9-DOF target** — rail, six arm
-joints, two jaws — so a demonstration from any input path trains the same policy.
+Everything here runs in **`x-base`** (Isaac Sim 6.0.1, tagged `x-base-601`). The
+`x-isaaclab` and `x-curobo` profiles and `docker/verify_curobo.py` were inherited
+from parol6 and are unused here. Their comments still name PAROL6. Devcontainers
+need the X11 block, or a GUI launch hangs in `omni.kit.renderer.core`.
 
 ## Conventions
 
-- **Do not write tests unless they are asked for.** Ship the change that was
-  requested and stop. A headless check that asserts is an entrypoint mode, not a
-  pytest module.
-- **Never commit or push unless asked in the current conversation.** Stage only
-  files related to the requested change; preserve unrelated worktree edits.
-- **Resolve DOFs and links by name, never by index.** `rail_joint` is at DOF 0
-  and a fitted tool adds its own; every index that could have been hardcoded has
-  already moved once.
-- **Author everything physics-related before `World()`/`world.reset()`.** A
-  physics tensor view created after PhysX initialises them is invalidated.
-- **Verify authored physics on the composed stage.** Six times now something
-  authored has silently never reached the runtime — a visual-only material
-  binding, an unschematized SDF collider, a double-scaled collider, a discarded
-  contact offset, a dangling URDF material, an STL with no normals. Read it back.
-- **And check the inverse: that a thing is really absent.** `Dockerfile.curobo`
-  was written around "Isaac Sim 6.0.1 ships no torch", from a `find -type d`
-  that cannot match a symlink and a glob covering only `exts/`. It ships torch
-  2.11.0+cu128 in `extsDeprecated/omni.isaac.ml_archive`; Kit loads torch from
-  that path, and a bare `python.sh` cannot import it at all. Two failed builds
-  were needed because each disproved half of the other — on disk but not on
-  `sys.path` — and the fix needs both halves: install torch into site-packages
-  *and* point the prebundle at it, so there is one torch however it is reached.
-  A search that cannot see a thing is not evidence the thing is gone.
-- **`simulation_app.close()` discards the exit code**, and buffered stdout with
-  it. It does not return — Kit tears the process down from inside it — so
-  anything after it is dead code. Flush and `os._exit(code)` **before** calling
-  it, or a check that prints `FAIL:` still exits 0.
-- **Pin every external dependency**, and suffix docker tags with the Isaac Sim
-  pin.
-- **Measure; do not guess.** Where a number is assumed, name it so
-  (`ASSUMED_MOTOR_ASSIGNMENT`). Never tune a derived figure to make a table agree
-  with a vendor claim.
-- **Solving a pose and reaching it are different claims.** Free-space IK puts the
-  top-down floor at 0.030 m where PhysX puts it at 0.080. Only the second counts.
-- **Driving it is a test no automated check replaces.** Three real control bugs
-  were found by a person with a pad, minutes after everything went green:
-  `--scripted-test`, `--axis-check` and the unit tests all exercise *poses*, and
-  none exercised a *path*. Take an operator's report as evidence and then go
-  measure — twice the reported mechanism was wrong and the report still right.
+- **Do not write tests unless they are asked for.** A headless check that asserts
+  is an entrypoint mode, not a pytest module.
+- **Never commit or push unless asked in the current conversation.**
+- **Resolve DOFs and links by name, never by index.** PhysX's order is not the URDF's.
+- **Author everything physics-related before `World()`/`world.reset()`.** That
+  includes every `RigidPrim` probe.
+- **Never edit upstream's files.** Repairs go in the derived override layer and
+  are read back on the composed stage (`robot._verify`).
+- **A repair needs a measured FAIL behind it.** Check `--as-delivered` first.
+- **`simulation_app.close()` discards the exit code.** Flush, then
+  `os._exit(code)` instead.
+- **Pin every external dependency**: the commit, the zip hash, the SDK version and
+  the kitchen version.
+- **Measure; do not guess.** Name assumptions `ASSUMED_*`.
+- **Driving it is a test no automated check replaces.** `--vr-check` proves the
+  transport and the mapping, not that the mapping feels right in a headset.
 
 ## Layout
 
-`parol6/` is the **library** — scene builders, config dataclasses, the control
-law, pure math; nothing in it builds a `SimulationApp` at import scope, so it is
-importable from pytest and a plain interpreter. `scripts/` holds only what you
-**run**, four of them thin runners over a package module that is a library first
-and a command second.
-
-| `parol6/` | what |
+| path | what |
 |---|---|
-| `asset.py`, `robot.py`, `gripper.py` | fetch the pinned upstream, repair its URDF (six defects, listed there), graft the SSG-48, insert the rail, re-import. Writes the **gitignored** `robots/parol6/derived/` |
-| `rail.py`, `kitchen_scene.py`, `scene.py` | the rail, the counter and sink, standing the arm in front of them; `scene.in_work_zone()` |
-| `kitchen_spill.py`, `sponge.py` | the PBD puddle and crumbs, and a sponge sized by the SSG-48's measured jaw numbers |
-| `gamepad.py`, `teleop_math.py`, `autonomy.py`, `record.py` | the control law and its pure math; scripted waypoints through `absolute_pose_source`; demonstration recording |
-| `probe.py`, `arm_ik.py` | kinematics and sweeps (owns `SINGULARITY_FLOOR`), and `PinocchioArmIK` — the solver every path uses |
-| `gamepad_ik.py`, `gamepad_input.py`, `stl_normals.py` | shared utilities, none PAROL6-specific |
-
-| `scripts/` | what |
-|---|---|
-| `parol6_teleop.py` | the session: gamepad, `--spill`, `--auto-clean`, `--co-drive`, `--record`, `--scripted-test`, `--axis-check` |
-| `parol6_curobo.py` | cuRobo planning to a target dragged in the viewport |
-| `parol6_sim_check.py` | the composed-scene check |
-| `kitchen_spill_check.py` | the spill, proved with **no arm in the scene** |
-| `parol6_payload.py`, `parol6_train_bc.py` | the torque model and the BC pipeline |
-| `parol6_asset.py`, `parol6_robot.py`, `parol6_gripper.py`, `parol6_probe.py` | thin runners over the package module of the same name |
+| `xlerobot/asset.py` | sparse, pinned fetch of `simulation/Isaac_sim` + `XLeVR`; zip hash; unpack |
+| `xlerobot/robot.py` | the derived override layer and its read-back (needs a running SimulationApp) |
+| `xlerobot/scene.py` | joint names, stage + placement + floor filter, `LinkProbe` (jaw tips off PhysX) |
+| `xlerobot/vr.py`, `xlerobot/vr_control.py` | XLeVR's servers in-process; upstream's VR control law, ported |
+| `xlerobot/kitchen.py` | RoboCasa kitchens through `lightwheel-sdk` |
+| `scripts/xlerobot_*.py` | the asset runner, the sim check, the teleop |
 
 ## Known unfinished
 
-- **`parol6_curobo.py` has never been run.** `nvcc` is absent from the current
-  container, so cuRobo cannot even be imported here. Its config, frame
-  conversions and home solve are verified; no plan, sphere fit or `--plan-check`
-  number is. Build `x-curobo`, then `--fit-spheres`, then `--plan-check`.
-- **`--payload` does not work.** Its cube spawns at the world origin and is
-  fixed-jointed to a flange a metre away, which yanks the arm; 0.5 and 1.0 kg
-  return identical numbers. The vendor's payload claim is quoted, not measured.
-- **The wipe leaves about half the liquid** — a rigid flat-faced sponge squeezes
-  a water film out sideways, and nothing here absorbs. 55% liquid and 75% crumbs
-  into the sink, against a 0% dry-run control.
-- **The joint limits are upstream's URDF set**, and upstream publishes two
-  disagreeing ones. Also assumed: drivetrain efficiencies, the joint→motor
-  assignment, and the rail's effort/velocity limits (200 N, 0.5 m/s — the vendor
-  has no rail).
+- **No one has driven it from a headset yet.**
+- **No RoboCasa kitchen has been loaded on 6.0.1.** The SDK isn't installed in
+  this container. Also unknown: where the robot should stand in a kitchen (use
+  `--robot-pose`), and whether the kitchen's floor drags the base. The floor
+  filter only covers `/World/Ground`; the base-drive line prints the holding force.
+- The arms' `maxForce = inf`. A finite value would need an assumed STS3215 torque.
+- **This container's Isaac Sim is missing `packaging`** in
+  `omni.services.pip_archive`. About a dozen extensions fail at startup
+  (`core.experimental.objects`, `robot_motion.pink`, `cumotion`, `sensors.rtx`).
+  None is used here.
+- CI's `pytest` step collects no tests on this branch and exits 5. Ruff flags one
+  long line in the inherited `docker/verify_curobo.py`.

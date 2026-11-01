@@ -12,11 +12,15 @@ venv/
 kit_cache/
 .nvidia-omniverse/
 
-# PAROL6 description + derived URDF/USD, fetched and re-derived on first use.
-# Too large for git: ~9 MB of upstream STL, and everything under
-# derived/ is a build artifact of scripts/parol6_robot.py.
-robots/parol6/*
-!robots/parol6/SOURCE.md
+# XLeRobot upstream (a sparse checkout at the pinned commit), the Isaac Sim zip unpacked
+# from it, the derived override layer and the local TLS cert for XLeVR. All fetched or
+# built on first use by xlerobot/asset.py, xlerobot/robot.py and xlerobot/vr.py.
+robots/xlerobot/*
+!robots/xlerobot/SOURCE.md
+
+# Left on disk by the parol6 branch, which tracks them. Ignored here so that switching
+# branches does not surface ~470 MB of another robot's build products as untracked.
+robots/parol6/
 
 # Docker container.py runtime state
 docker/.container.cfg
@@ -37,12 +41,8 @@ Thumbs.db
 .env.local
 *.token
 
-# NVIDIA SimReady kitchen bundles, fetched on first use by
-# kitchen_scene.ensure_kitchen_assets(). The scene file and its provenance are
-# tracked; the ~400 MB of vendored USD and textures are not.
-assets/kitchen/*
-!assets/kitchen/SOURCE.md
-!assets/kitchen/counter_with_sink.usda
+# The parol6 branch's SimReady kitchen bundles, also left on disk; see above.
+assets/kitchen/
 
 # Recorded demonstrations and training runs. Large binary artifacts, regenerated
 # from teleoperation (--record) or from --demo-replay; never committed, the same
@@ -50,10 +50,3 @@ assets/kitchen/*
 datasets/
 runs/
 
-# cuRobo collision spheres, fitted to the derived URDF's own STL meshes by
-# `parol6_curobo.py --fit-spheres`. A build artifact of a build artifact -- the
-# URDF it is fitted to is itself gitignored -- and one that MUST NOT go stale:
-# spheres that no longer match the geometry are a collision check that passes
-# through it without a word. Regenerate after any change to the meshes, the
-# links, or the fit parameters. configs/curobo/parol6.yml itself is tracked.
-configs/curobo/parol6_spheres.yml
