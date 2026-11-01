@@ -8,8 +8,8 @@ The only doc in this repo. Branch `xlerobot`; there is one robot here and nothin
 dual-arm mobile home robot: two 5-DOF SO-100 arms with jaw grippers and a pan/tilt
 head on an IKEA cart. The robot is upstream's **own Isaac Sim USD**, checked as
 delivered, repaired in an override layer, and driven from a Quest through
-**XLeVR**, upstream's own VR input. RoboCasa kitchens come from Lightwheel's USD
-rebuild.
+**XLeVR**, upstream's own VR input. Kitchens are Imagine.io's SimReady rooms from
+Hugging Face, or any local USD.
 
 **There is no physical hardware.** Treat all sim behaviour as illustrative.
 
@@ -112,19 +112,31 @@ upstream line. Three behaviours are upstream's, not bugs:
 - left stick forward 1 s → base +89.6 mm;
 - right stick → head pan −0.15 rad.
 
-## RoboCasa
+## Kitchens
 
-RoboCasa itself is MuJoCo-only, and XLeRobot uses it only through ManiSkill.
-The USD kitchens (10 layouts × 10 styles) come from **Lightwheel's
-`lightwheel-sdk` 1.0.3**, which Isaac Sim does not ship:
-`/isaac-sim/python.sh -m pip install lightwheel-sdk==1.0.3`.
+NVIDIA's own Hugging Face library (`nvidia/simready-assets`: 2,679 assets,
+CC-BY-4.0, ungated) has **no kitchen scene**. It has kitchen *parts*: counter,
+sink, island, cabinets, fridge, dishwasher, and lots of kitchenware and food.
+Complete rooms come from NVIDIA's SimReady partners.
 
-`xlerobot/kitchen.py` fetches a kitchen through the SDK, checks the SDK version
-and the kitchen's version UUID (`PINNED_VERSIONS`), and references it at
-`/World/Kitchen`. **Only use the SDK.** Fetching Lightwheel's package URL directly
-was refused here as access circumvention. On 2026-11-01 its API answered
-anonymously for layout 1, style 1; if it refuses, run `lightwheel login`. The SDK
-caches in `~/.cache/lightwheel_sdk/`.
+`xlerobot/kitchen.py` fetches **Imagine.io's `PhysicalAI-SimReady-Kitchens-v2`**:
+7,556 rooms (single-wall, galley, L, U, G, islands), each one 55–58 MB `.usdz`
+with a preview PNG, CC-BY-4.0.
+- It is **gated with manual approval.** Request access on the dataset page, then
+  `export HF_TOKEN=hf_...`. Without access it fails with exactly that instruction.
+- It uses Hugging Face's own client, which Isaac Sim already ships
+  (`huggingface_hub` 0.36.2).
+- It is pinned to the dataset commit. Hugging Face hides a gated dataset's file
+  hashes from anyone without access, so there are no file hashes to pin yet.
+- The default, `var_l_shaped_l_island_room_021c7f85`, was chosen by layout name
+  alone, so look at its PNG.
+
+`--kitchen PATH` references any local USD instead. **References must be
+absolute.** Kit's stage is an anonymous layer, so a relative one composed an
+*empty* prim without a word. The check prints the kitchen's bounds, so a kitchen
+that vanished shows up as an inverted, infinite box.
+
+RoboCasa itself is MuJoCo-only, and its USD rebuild (Lightwheel's) was dropped.
 
 ## Running it
 
@@ -135,8 +147,8 @@ cd /workspace/x
 /isaac-sim/python.sh scripts/xlerobot_sim_check.py --headless --no-render                  # derived: 11 PASS
 /isaac-sim/python.sh scripts/xlerobot_teleop.py --vr-check --headless --no-render          # no headset needed
 /isaac-sim/python.sh scripts/xlerobot_teleop.py --vr              # prints https://<lan-ip>:8443 for the Quest
-# RoboCasa (after installing lightwheel-sdk): any of the above with
-#   --scene robocasa [--layout 1 --style 1] [--robot-pose X Y YAW]
+/isaac-sim/python.sh -m xlerobot.kitchen [SCENE]                  # fetch only (needs HF_TOKEN + access)
+# a kitchen: add  --kitchen-scene [SCENE]  or  --kitchen PATH,  plus  --robot-pose X Y YAW
 /isaac-sim/python.sh -m ruff check . && /isaac-sim/python.sh -m ruff format --check .
 ```
 
@@ -164,7 +176,7 @@ need the X11 block, or a GUI launch hangs in `omni.kit.renderer.core`.
 - **`simulation_app.close()` discards the exit code.** Flush, then
   `os._exit(code)` instead.
 - **Pin every external dependency**: the commit, the zip hash, the SDK version and
-  the kitchen version.
+  the kitchen dataset commit.
 - **Measure; do not guess.** Name assumptions `ASSUMED_*`.
 - **Driving it is a test no automated check replaces.** `--vr-check` proves the
   transport and the mapping, not that the mapping feels right in a headset.
@@ -177,15 +189,16 @@ need the X11 block, or a GUI launch hangs in `omni.kit.renderer.core`.
 | `xlerobot/robot.py` | the derived override layer and its read-back (needs a running SimulationApp) |
 | `xlerobot/scene.py` | joint names, stage + placement + floor filter, `LinkProbe` (jaw tips off PhysX) |
 | `xlerobot/vr.py`, `xlerobot/vr_control.py` | XLeVR's servers in-process; upstream's VR control law, ported |
-| `xlerobot/kitchen.py` | RoboCasa kitchens through `lightwheel-sdk` |
+| `xlerobot/kitchen.py` | Imagine.io SimReady kitchens from Hugging Face; any local kitchen USD |
 | `scripts/xlerobot_*.py` | the asset runner, the sim check, the teleop |
 
 ## Known unfinished
 
 - **No one has driven it from a headset yet.**
-- **No RoboCasa kitchen has been loaded on 6.0.1.** The SDK isn't installed in
-  this container. Also unknown: where the robot should stand in a kitchen (use
-  `--robot-pose`), and whether the kitchen's floor drags the base. The floor
+- **No Imagine.io kitchen has been loaded yet**, because the dataset needs your
+  approved access. Only a lone SimReady counter has been tested, with all 11
+  checks passing beside it. Also unknown: where the robot should stand in a room
+  (use `--robot-pose`), and whether a kitchen's floor drags the base. The floor
   filter only covers `/World/Ground`; the base-drive line prints the holding force.
 - The arms' `maxForce = inf`. A finite value would need an assumed STS3215 torque.
 - **This container's Isaac Sim is missing `packaging`** in

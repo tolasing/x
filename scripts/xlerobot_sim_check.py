@@ -36,14 +36,18 @@ def _parse_args() -> argparse.Namespace:
         metavar=("X", "Y", "YAW"),
         help="where the robot stands (m, m, rad); every world-frame expectation follows it",
     )
-    parser.add_argument(
-        "--scene",
-        choices=("ground", "robocasa"),
-        default="ground",
-        help="robocasa adds a Lightwheel RoboCasa kitchen (needs lightwheel-sdk)",
+    kitchen = parser.add_mutually_exclusive_group()
+    kitchen.add_argument(
+        "--kitchen", type=Path, default=None, help="a local kitchen USD to reference at /World/Kitchen"
     )
-    parser.add_argument("--layout", type=int, default=None, help="RoboCasa layout id")
-    parser.add_argument("--style", type=int, default=None, help="RoboCasa style id")
+    kitchen.add_argument(
+        "--kitchen-scene",
+        nargs="?",
+        const="default",
+        default=None,
+        metavar="NAME",
+        help="an Imagine.io SimReady kitchen from Hugging Face (gated: needs HF_TOKEN); bare = the pinned default",
+    )
     return parser.parse_args()
 
 
@@ -103,6 +107,14 @@ def urdf_total_mass(urdf_path: Path) -> float:
     return sum(float(mass.get("value")) for mass in robot.iter("mass"))
 
 
+def _kitchen_usd() -> Path | None:
+    if ARGS.kitchen_scene is None:
+        return ARGS.kitchen
+    from xlerobot.kitchen import DEFAULT_SCENE, fetch_kitchen
+
+    return fetch_kitchen(DEFAULT_SCENE if ARGS.kitchen_scene == "default" else ARGS.kitchen_scene)
+
+
 def main() -> int:
     import omni.usd
     from isaacsim.core.api import World
@@ -130,15 +142,7 @@ def main() -> int:
     for _ in range(4):
         simulation_app.update()
     stage = context.get_stage()
-    kitchen_usd = None
-    if ARGS.scene == "robocasa":
-        from xlerobot.kitchen import DEFAULT_LAYOUT_ID, DEFAULT_STYLE_ID, fetch_kitchen
-
-        layout = DEFAULT_LAYOUT_ID if ARGS.layout is None else ARGS.layout
-        style = DEFAULT_STYLE_ID if ARGS.style is None else ARGS.style
-        kitchen_usd, kitchen_meta = fetch_kitchen(layout, style)
-        version = kitchen_meta.get("version_id")
-        print(f"[xlerobot] RoboCasa kitchen layout {layout} style {style}, version {version}: {kitchen_usd}")
+    kitchen_usd = _kitchen_usd()
     # As delivered the floor is what holds the cart up, so it must not be filtered out.
     build_stage(
         stage,

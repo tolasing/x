@@ -1,69 +1,64 @@
-"""RoboCasa kitchens as USD, fetched through Lightwheel's own SDK and referenced into the stage.
-RoboCasa itself is MuJoCo-only; Lightwheel's rebuild of its kitchens for Isaac is the one USD source."""
+"""Kitchens for the XLeRobot: Imagine.io's SimReady kitchen rooms from Hugging Face, or any local USD.
+Fetched with Hugging Face's own client against your account; the dataset is gated, so access is yours to request."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
+from xlerobot.asset import ROBOT_DIR
+
 KITCHEN_PRIM = "/World/Kitchen"
+KITCHEN_DIR = ROBOT_DIR / "kitchens"
 
-# Not in Isaac Sim's image: `/isaac-sim/python.sh -m pip install lightwheel-sdk==1.0.3`.
-LIGHTWHEEL_SDK_VERSION = "1.0.3"
-SCENE = "robocasakitchen"
-BACKEND = "robocasa"
-# RoboCasa's 10 layouts x 10 styles; the ids are Lightwheel's, and they are the API's arguments.
-DEFAULT_LAYOUT_ID = 1
-DEFAULT_STYLE_ID = 1
-# Each kitchen is a versioned build on Lightwheel's side. Resolved against their API on
-# 2026-11-01; a (layout, style) not listed here is fetched at whatever is current and the
-# version it got is printed, to be pinned here.
-PINNED_VERSIONS = {(1, 1): "acb222b6-751f-4bc3-b161-ebe031ffb494"}
-
-
-def _floorplan_loader():
-    try:
-        import lightwheel_sdk
-        from lightwheel_sdk.loader import floorplan_loader
-    except ImportError as error:
-        raise RuntimeError(
-            "RoboCasa kitchens come through Lightwheel's SDK, which Isaac Sim does not ship: "
-            f"/isaac-sim/python.sh -m pip install lightwheel-sdk=={LIGHTWHEEL_SDK_VERSION}"
-        ) from error
-    if lightwheel_sdk.__version__ != LIGHTWHEEL_SDK_VERSION:
-        raise RuntimeError(
-            f"lightwheel-sdk {lightwheel_sdk.__version__} is installed; this was written against "
-            f"{LIGHTWHEEL_SDK_VERSION}. Install that, or re-check xlerobot/kitchen.py against the new one"
-        )
-    return floorplan_loader
+# 7,556 complete kitchen rooms (single-wall, galley, L, U, G, with and without islands), one
+# self-contained .usdz each with a preview PNG and a metadata JSON. CC-BY-4.0, by Imagine.io.
+# Gated with MANUAL approval: request access on the dataset page, then export HF_TOKEN.
+DATASET = "imagineio/PhysicalAI-SimReady-Kitchens-v2"
+# The dataset's commit, resolved against the Hugging Face API on 2026-11-01. Every file is fetched
+# at it, and a commit fixes each file's LFS pointer, so this pins the content too. (Hugging Face
+# masks a gated dataset's file hashes from anyone without access, so none could be pinned here.)
+DATASET_REVISION = "084557b08bd3b6e0f0a024c3ec7e6e26a69d6381"
+# An L-shaped room with an island: two counter runs and floor to drive between them. Chosen by
+# layout name alone -- the preview is gated too -- so look at the PNG fetched beside it.
+DEFAULT_SCENE = "var_l_shaped_l_island_room_021c7f85"
 
 
-def fetch_kitchen(layout_id: int = DEFAULT_LAYOUT_ID, style_id: int = DEFAULT_STYLE_ID) -> tuple[Path, dict]:
-    """The kitchen's USD path in the SDK's cache (~/.cache/lightwheel_sdk/floorplan/) and its metadata.
-    If the API refuses without an account, ``lightwheel login`` once caches a token the SDK reuses."""
-    pinned = PINNED_VERSIONS.get((layout_id, style_id))
-    future = _floorplan_loader().acquire_usd(
-        layout_id=layout_id, style_id=style_id, scene=SCENE, backend=BACKEND, version=pinned
-    )
-    usd_path, metadata = future.result()
-    got = (metadata.get("layout_id"), metadata.get("style_id"))
-    if got != (layout_id, style_id):
-        raise RuntimeError(f"asked Lightwheel for layout/style {(layout_id, style_id)}, got {got}")
-    if pinned is not None and metadata.get("version_id") != pinned:
-        raise RuntimeError(f"pinned kitchen version {pinned}, Lightwheel served {metadata.get('version_id')}")
-    if pinned is None:
-        print(
-            f"[xlerobot] kitchen {(layout_id, style_id)} is unpinned; it resolved to version "
-            f"{metadata.get('version_id')} -- add that to PINNED_VERSIONS in xlerobot/kitchen.py",
-            flush=True,
-        )
-    return Path(usd_path), metadata
+def fetch_kitchen(scene: str = DEFAULT_SCENE) -> Path:
+    """Download one scene (usdz, preview PNG, metadata) into ``robots/xlerobot/kitchens/`` and
+    return the .usdz. Raises with the fix spelled out when the gate refuses."""
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
+
+    paths = {}
+    for suffix in (".usdz", ".png", "_metadata.json"):
+        filename = f"scenes/{scene}/{scene}{suffix}"
+        try:
+            paths[suffix] = Path(
+                hf_hub_download(
+                    DATASET, filename, repo_type="dataset", revision=DATASET_REVISION, local_dir=KITCHEN_DIR
+                )
+            )
+        except (GatedRepoError, RepositoryNotFoundError) as error:
+            raise RuntimeError(
+                f"Hugging Face refused {DATASET}: it is gated with manual approval. Request access at "
+                f"https://huggingface.co/datasets/{DATASET}, then `export HF_TOKEN=hf_...` (a read token "
+                "from the account that was granted access) and run again"
+            ) from error
+    usdz = paths[".usdz"]
+    print(f"[xlerobot] kitchen {scene}: {usdz} (preview {paths['.png']})", flush=True)
+    return usdz
 
 
 def add_kitchen(stage, usd_path: Path) -> None:
     """Reference the kitchen at ``KITCHEN_PRIM``, as authored: no rescale, no move."""
     from pxr import Sdf
 
-    stage.DefinePrim(Sdf.Path(KITCHEN_PRIM), "Xform").GetReferences().AddReference(str(usd_path))
+    path = Path(usd_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"kitchen USD not found: {path}")
+    # Absolute: Kit's stage is an anonymous layer, so a relative reference resolves against nothing
+    # and composes an EMPTY prim without a word (measured: a counter with no bounds at all).
+    stage.DefinePrim(Sdf.Path(KITCHEN_PRIM), "Xform").GetReferences().AddReference(str(path))
 
 
 def kitchen_bounds(stage):
@@ -73,3 +68,9 @@ def kitchen_bounds(stage):
     cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
     box = cache.ComputeWorldBound(stage.GetPrimAtPath(KITCHEN_PRIM)).ComputeAlignedRange()
     return tuple(box.GetMin()), tuple(box.GetMax())
+
+
+if __name__ == "__main__":  # `python -m xlerobot.kitchen [scene]`: fetch only
+    import sys
+
+    fetch_kitchen(*sys.argv[1:2])
