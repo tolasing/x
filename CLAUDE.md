@@ -112,6 +112,38 @@ upstream line. Three behaviours are upstream's, not bugs:
 - left stick forward 1 s → base +89.6 mm;
 - right stick → head pan −0.15 rad.
 
+## Keyboard
+
+`--keyboard` drives the robot from the keyboard, in the Isaac Sim window, with
+**upstream's own key bindings**. `xlerobot/keyboard_control.py` ports them from
+`demo_ctrl_action_ee_keyboard.py`, through the same planar IK as VR.
+
+| what | keys |
+|---|---|
+| base | W/S forward/back, A/D turn |
+| right arm | 8/U up/down, 9/I reach, 7/Y pan, 0/O wrist pitch, -/P wrist roll, V jaw |
+| left arm | J/M up/down, K/, reach, H/N pan, L/. wrist pitch, ;// wrist roll, B jaw |
+| head | R/T pan, F/G tilt |
+| reset | X |
+
+It differs from upstream in three ways:
+- Upstream's per-frame steps become rates, assuming its 20 Hz.
+- Upstream re-toggles the jaw on every frame V/B is held; here one press toggles
+  it once.
+- The arm's target is clamped to the reachable annulus. Upstream's winds up
+  past full reach and then ignores the opposite key.
+
+`--keyboard-check` measured every key at the kitchen spot, **11/11**:
+- right arm: 8 → tip +98 mm, I → −100 mm, 7 → +0.20 rad, 0 → tilt +0.40,
+  - → roll +0.60;
+- V → jaw gap 7 → 118 mm; J → left tip +98 mm;
+- W → base +100 mm, A → yaw +0.40, R → head pan +0.40;
+- X resets.
+
+Kit's own viewport hotkeys still listen: **F frames the selection**, and W/E/R
+switch gizmos when something is selected. Click empty space so nothing is
+selected.
+
 ## Environments: homes and kitchens
 
 NVIDIA's own Hugging Face library (`nvidia/simready-assets`: 2,679 assets,
@@ -184,6 +216,8 @@ cd /workspace/x
 /isaac-sim/python.sh scripts/xlerobot_sim_check.py --headless --no-render                  # derived: 11 PASS
 /isaac-sim/python.sh scripts/xlerobot_teleop.py --vr-check --headless --no-render          # no headset needed
 /isaac-sim/python.sh scripts/xlerobot_teleop.py --vr              # prints https://<lan-ip>:8443 for the Quest
+/isaac-sim/python.sh scripts/xlerobot_teleop.py --keyboard --home-scene   # keyboard, in the window, at the kitchen sink
+/isaac-sim/python.sh scripts/xlerobot_teleop.py --keyboard-check --headless --no-render --home-scene
 /isaac-sim/python.sh -m xlerobot.environment home|kitchen [SCENE] # fetch only (needs access + login)
 # somewhere to stand: add  --home-scene [DIGEST] | --kitchen-scene [NAME] | --scene-usd PATH,  plus  --robot-pose X Y YAW
 /isaac-sim/python.sh -m ruff check . && /isaac-sim/python.sh -m ruff format --check .

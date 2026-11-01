@@ -1,5 +1,5 @@
-"""Drive the XLeRobot in Isaac Sim from a Quest, through XLeVR and XLeRobot's own VR control law.
-``--vr-check`` proves the transport and every input axis headlessly, with no headset."""
+"""Drive the XLeRobot in Isaac Sim from a Quest (XLeVR) or the keyboard, with XLeRobot's own control laws.
+``--vr-check`` and ``--keyboard-check`` prove every input axis headlessly."""
 
 from __future__ import annotations
 
@@ -18,12 +18,16 @@ def _parse_args() -> argparse.Namespace:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--vr", action="store_true", help="serve XLeVR and drive the robot from a headset")
     mode.add_argument("--vr-check", action="store_true", help="assert the VR path end to end; exits non-zero")
+    mode.add_argument("--keyboard", action="store_true", help="drive the robot from the keyboard, in the window")
+    mode.add_argument(
+        "--keyboard-check", action="store_true", help="assert every keyboard axis headlessly; exits non-zero"
+    )
     parser.add_argument("--headless", action="store_true", help="run without a window")
     parser.add_argument("--no-render", action="store_true", help="step physics without rendering")
     parser.add_argument(
         "--https-port", type=int, default=8443, help="XLeVR's web page (the websocket is fixed at 8442)"
     )
-    parser.add_argument("--settle-ticks", type=int, default=120, help="ticks each --vr-check phase is held for")
+    parser.add_argument("--settle-ticks", type=int, default=120, help="ticks each check phase settles for")
     parser.add_argument(
         "--robot-pose",
         type=float,
@@ -68,6 +72,7 @@ import math  # noqa: E402
 import numpy as np  # noqa: E402
 
 from xlerobot.environment import environment_from_args  # noqa: E402
+from xlerobot.keyboard_control import KeyboardControl  # noqa: E402
 from xlerobot.robot import build_xlerobot_usd  # noqa: E402
 from xlerobot.scene import (  # noqa: E402
     BASE_LINK,
@@ -192,6 +197,47 @@ def _tilt(snapshot: dict) -> float:
     return q["Wrist_Pitch"] - q["Pitch"] + q["Elbow"]
 
 
+def _snapshot(robot: Robot, probe: LinkProbe) -> dict:
+    """Tips in base_link's frame and base motion in the placement's frame, so every expectation
+    reads the same wherever the robot stands and however it is turned."""
+    base, rotation = probe.link(BASE_LINK)
+    placement = yaw_matrix(ARGS.robot_pose[2])
+    return {
+        "q": {name: robot.q(name) for name in robot.names},
+        "right_tip": rotation.T @ (probe.tip("right", moving=False) - base),
+        "left_tip": rotation.T @ (probe.tip("left", moving=False) - base),
+        "right_gap": float(np.linalg.norm(probe.tip("right", True) - probe.tip("right", False))),
+        "base": placement.T @ base,
+        "yaw": math.atan2(rotation[1, 0], rotation[0, 0]) - ARGS.robot_pose[2],
+    }
+
+
+def _judge(label: str, before: dict, after: dict, check, allowed, robot: Robot, failures: list[str], kind: str):
+    """One axis: did it move what it should, and nothing else? Judged in joint space, so the base
+    phases (which move everything in the world) are held to the same rule as the arm phases."""
+    ok, measured = check(before, after)
+    moved = {
+        name: after["q"][name] - before["q"][name]
+        for name in robot.names
+        if name not in allowed and abs(after["q"][name] - before["q"][name]) > 2e-3
+    }
+    print(f"[xlerobot] {label:26s} {measured}" + (f"; also moved {moved}" if moved else ""))
+    if not ok:
+        failures.append(f"FAIL: {kind} axis -- {label}: {measured}")
+    elif moved:
+        failures.append(f"FAIL: {kind} axis -- {label} also moved {sorted(moved)}")
+    else:
+        print(f"PASS: {label}")
+
+
+def _verdict(failures: list[str], kind: str) -> int:
+    print()
+    for failure in failures:
+        print(failure)
+    print(f"[xlerobot] {len(failures)} check(s) failed" if failures else f"[xlerobot] all {kind} checks passed")
+    return 1 if failures else 0
+
+
 def run_vr_check(robot: Robot, probe: LinkProbe, render: bool) -> int:
     """Each input axis, alone, moves what upstream's mapping says it moves, and nothing else.
     Measured off PhysX after the drives settle, never off the commanded targets."""
@@ -221,18 +267,7 @@ def run_vr_check(robot: Robot, probe: LinkProbe, render: bool) -> int:
             robot.world.step(render=render)
 
     def snapshot():
-        # Tips in base_link's frame and base motion in the placement's frame, so every expectation
-        # below reads the same wherever the robot stands and however it is turned.
-        base, rotation = probe.link(BASE_LINK)
-        placement = yaw_matrix(ARGS.robot_pose[2])
-        return {
-            "q": {name: robot.q(name) for name in robot.names},
-            "right_tip": rotation.T @ (probe.tip("right", moving=False) - base),
-            "left_tip": rotation.T @ (probe.tip("left", moving=False) - base),
-            "right_gap": float(np.linalg.norm(probe.tip("right", True) - probe.tip("right", False))),
-            "base": placement.T @ base,
-            "yaw": math.atan2(rotation[1, 0], rotation[0, 0]) - ARGS.robot_pose[2],
-        }
+        return _snapshot(robot, probe)
 
     hold(goal("left"), goal("right"), WARMUP_TICKS + ARGS.settle_ticks)
     print(
@@ -370,27 +405,155 @@ def run_vr_check(robot: Robot, probe: LinkProbe, render: bool) -> int:
         hold(goal("left"), goal("right"), ARGS.settle_ticks)
         before = snapshot()
         hold(left, right, ticks)
-        after = snapshot()
-        ok, measured = check(before, after)
-        # The stick phases move the base by design, so "nothing else" is judged in joint space.
-        moved = {
-            name: after["q"][name] - before["q"][name]
-            for name in robot.names
-            if name not in allowed and abs(after["q"][name] - before["q"][name]) > 2e-3
-        }
-        print(f"[xlerobot] {label:26s} {measured}" + (f"; also moved {moved}" if moved else ""))
-        if not ok:
-            failures.append(f"FAIL: vr axis -- {label}: {measured}")
-        elif moved:
-            failures.append(f"FAIL: vr axis -- {label} also moved {sorted(moved)}")
-        else:
-            print(f"PASS: {label}")
+        _judge(label, before, snapshot(), check, allowed, robot, failures, "vr")
+    return _verdict(failures, "vr")
 
-    print()
-    for failure in failures:
-        print(failure)
-    print(f"[xlerobot] {len(failures)} check(s) failed" if failures else "[xlerobot] all vr checks passed")
-    return 1 if failures else 0
+
+KEYBOARD_HELP = """keyboard (click the viewport first so it has focus):
+  base   W/S forward/back   A/D turn left/right
+  right  8/U up/down   9/I reach out/in   7/Y pan   0/O wrist pitch   -/P wrist roll   V jaw
+  left   J/M up/down   K/, reach out/in   H/N pan   L/. wrist pitch   ;// wrist roll   B jaw
+  head   R/T pan   F/G tilt          X reset everything"""
+
+
+class _Keys:
+    """Isaac Sim's own keyboard events, kept as the set of held keys plus the presses since last asked."""
+
+    def __init__(self) -> None:
+        import carb.input
+        import omni.appwindow
+
+        self._types = carb.input.KeyboardEventType
+        self.held: set[str] = set()
+        self._pressed: set[str] = set()
+        interface = carb.input.acquire_input_interface()
+        keyboard = omni.appwindow.get_default_app_window().get_keyboard()
+        self._subscription = interface.subscribe_to_keyboard_events(keyboard, self._on_event)
+
+    def _on_event(self, event, *_args) -> bool:
+        name = event.input.name
+        if event.type == self._types.KEY_PRESS:
+            if name not in self.held:
+                self._pressed.add(name)
+            self.held.add(name)
+        elif event.type == self._types.KEY_RELEASE:
+            self.held.discard(name)
+        return True
+
+    def take_pressed(self) -> set[str]:
+        pressed, self._pressed = self._pressed, set()
+        return pressed
+
+
+def run_keyboard(robot: Robot, render: bool) -> int:
+    keys = _Keys()
+    control = KeyboardControl()
+    dt = robot.world.get_physics_dt()
+    print(KEYBOARD_HELP, flush=True)
+    while simulation_app.is_running():
+        robot.command(control.step(set(keys.held), keys.take_pressed(), dt))
+        robot.world.step(render=render)
+    return 0
+
+
+def run_keyboard_check(robot: Robot, probe: LinkProbe, render: bool) -> int:
+    """Each key, held alone for a second, moves what upstream's binding says it moves, and nothing else.
+    Keyboard targets integrate, so each phase is measured as held-then-settled against settled."""
+    failures: list[str] = []
+    control = KeyboardControl()
+    dt = robot.world.get_physics_dt()
+    second = int(round(1.0 / dt))
+
+    def drive(held: set[str], ticks: int) -> None:
+        pressed = set(held)
+        for _ in range(ticks):
+            robot.command(control.step(held, pressed, dt))
+            pressed = set()
+            robot.world.step(render=render)
+
+    def delta(key, a, b, index=None):
+        return (a[key][index] - b[key][index]) if index is not None else (a["q"][key] - b["q"][key])
+
+    phases = [
+        (
+            "8: right arm up",
+            {"KEY_8"},
+            lambda b, a: (delta("right_tip", a, b, 2) > 0.02, f"tip z {1000 * delta('right_tip', a, b, 2):+.1f} mm"),
+            RIGHT_ARM,
+        ),
+        (
+            "I: right arm in",
+            {"I"},
+            lambda b, a: (delta("right_tip", a, b, 0) < -0.02, f"tip x {1000 * delta('right_tip', a, b, 0):+.1f} mm"),
+            RIGHT_ARM,
+        ),
+        (
+            "7: right arm pan",
+            {"KEY_7"},
+            lambda b, a: (delta("Rotation", a, b) > 0.15, f"Rotation {delta('Rotation', a, b):+.4f} rad"),
+            ("Rotation",),
+        ),
+        (
+            "0: right wrist pitch",
+            {"KEY_0"},
+            lambda b, a: (_tilt(a) - _tilt(b) > 0.3, f"gripper tilt {_tilt(a) - _tilt(b):+.4f} rad"),
+            RIGHT_ARM,
+        ),
+        (
+            "-: right wrist roll",
+            {"MINUS"},
+            lambda b, a: (delta("Wrist_Roll", a, b) > 0.45, f"Wrist_Roll {delta('Wrist_Roll', a, b):+.4f} rad"),
+            ("Wrist_Roll",),
+        ),
+        (
+            "V: right jaw toggle",
+            {"V"},
+            lambda b, a: (
+                abs(a["right_gap"] - b["right_gap"]) > 0.02,
+                f"jaw gap {1000 * b['right_gap']:.1f} -> {1000 * a['right_gap']:.1f} mm",
+            ),
+            ("Jaw",),
+        ),
+        (
+            "J: left arm up",
+            {"J"},
+            lambda b, a: (delta("left_tip", a, b, 2) > 0.02, f"tip z {1000 * delta('left_tip', a, b, 2):+.1f} mm"),
+            LEFT_ARM,
+        ),
+        (
+            "W: base forward",
+            {"W"},
+            lambda b, a: (delta("base", a, b, 0) > 0.05, f"base x {1000 * delta('base', a, b, 0):+.1f} mm"),
+            ("root_x_axis_joint", "root_y_axis_joint"),
+        ),
+        (
+            "A: base turn left",
+            {"A"},
+            lambda b, a: (a["yaw"] - b["yaw"] > 0.2, f"base yaw {a['yaw'] - b['yaw']:+.4f} rad"),
+            ("root_z_rotation_joint",),
+        ),
+        (
+            "R: head pan",
+            {"R"},
+            lambda b, a: (delta("head_pan_joint", a, b) > 0.2, f"head_pan {delta('head_pan_joint', a, b):+.4f} rad"),
+            ("head_pan_joint",),
+        ),
+    ]
+    drive(set(), ARGS.settle_ticks)
+    print(f"[xlerobot] start: Wrist_Roll {robot.q('Wrist_Roll'):+.4f} rad (upstream's keyboard demo starts at 1.57)")
+    for label, held, check, allowed in phases:
+        before = _snapshot(robot, probe)
+        drive(held, second)
+        drive(set(), ARGS.settle_ticks)
+        _judge(label, before, _snapshot(robot, probe), check, allowed, robot, failures, "keyboard")
+    drive({"X"}, 1)
+    drive(set(), 2 * ARGS.settle_ticks)
+    reset = {name: robot.q(name) for name in ("Rotation", "Wrist_Roll", "head_pan_joint")}
+    if abs(reset["Rotation"]) > 0.02 or abs(reset["Wrist_Roll"] - 1.57) > 0.02 or abs(reset["head_pan_joint"]) > 0.02:
+        failures.append(f"FAIL: keyboard axis -- X did not reset: {reset}")
+    else:
+        print(f"PASS: X resets ({ {k: round(v, 4) for k, v in reset.items()} })")
+    return _verdict(failures, "keyboard")
 
 
 def _frame_robot() -> None:
@@ -439,12 +602,16 @@ def main() -> int:
     # Every tensor view, the probe's included, must exist before world.reset().
     world = World()
     articulation = Articulation(find_articulation_root(stage))
-    probe = LinkProbe(stage) if ARGS.vr_check else None
+    probe = LinkProbe(stage) if ARGS.vr_check or ARGS.keyboard_check else None
     world.reset()
     world.step(render=not ARGS.no_render)
     robot = Robot(world, articulation)
     if ARGS.vr_check:
         return run_vr_check(robot, probe, render=not ARGS.no_render)
+    if ARGS.keyboard_check:
+        return run_keyboard_check(robot, probe, render=not ARGS.no_render)
+    if ARGS.keyboard:
+        return run_keyboard(robot, render=not ARGS.no_render)
     return run_vr(robot, render=not ARGS.no_render)
 
 
