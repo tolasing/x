@@ -72,6 +72,7 @@ def build_stage(
     robot_pose: tuple[float, float, float] = (0.0, 0.0, 0.0),
     environment_usd: Path | None = None,
     floor_prims: tuple[str, ...] = (),
+    rooms: tuple[str, ...] = (),
 ) -> None:
     """Physics scene, a ground slab with its top at z = 0, a dome light, and the robot at ``robot_pose``
     (x, y, yaw on the floor). The asset's own PhysicsScene sits beside its default prim, so a reference
@@ -103,6 +104,11 @@ def build_stage(
         from xlerobot.environment import add_environment
 
         add_environment(stage, environment_usd)
+        if rooms:
+            from xlerobot.environment import keep_rooms
+
+            dropped = keep_rooms(stage, rooms)
+            print(f"[xlerobot] kept rooms {list(rooms)}; switched off {dropped}", flush=True)
 
     robot = stage.DefinePrim(Sdf.Path(ROBOT_PRIM), "Xform")
     robot.GetReferences().AddReference(str(usd_path))

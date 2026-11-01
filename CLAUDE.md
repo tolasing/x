@@ -190,6 +190,19 @@ access, so there are no file hashes to pin.
 - `fetch_home` prints the home's rooms; look at `topdown.png`. Its x/y are the
   home's own metres, with north = +y.
 
+**`--rooms A,B`** keeps only those room groups of a home. A group carries its
+furniture, colliders, joints *and* lights; the walls (`Architecture`) and the
+lighting rig stay. Measured at the kitchen spot (1280×720, RaytracedLighting,
+RTX 5050 8 GB):
+
+| rooms | rendered | physics alone | GPU memory |
+|---|---|---|---|
+| all 13 | 20 fps (50 ms) | 15.9 ms/step | 4.8 GB |
+| `Kitchen,LivingRoom` | 26 fps (39 ms) | 14.7 ms/step | 3.0 GB |
+| `Kitchen` | **58 fps (17 ms)** | **1.9 ms/step** | 2.2 GB |
+
+The living room costs ~13 ms of physics on its own; the cause is unmeasured.
+
 **Kitchens**, `--kitchen-scene [NAME]`: `imagineio/PhysicalAI-SimReady-Kitchens-v2`.
 - 7,556 single rooms (galley, L, U, G, islands), each a 55–58 MB `.usdz`.
 - **CC-BY-4.0**, but gated with **manual** approval, which can take days.
@@ -216,7 +229,7 @@ cd /workspace/x
 /isaac-sim/python.sh scripts/xlerobot_sim_check.py --headless --no-render                  # derived: 11 PASS
 /isaac-sim/python.sh scripts/xlerobot_teleop.py --vr-check --headless --no-render          # no headset needed
 /isaac-sim/python.sh scripts/xlerobot_teleop.py --vr              # prints https://<lan-ip>:8443 for the Quest
-/isaac-sim/python.sh scripts/xlerobot_teleop.py --keyboard --home-scene   # keyboard, in the window, at the kitchen sink
+/isaac-sim/python.sh scripts/xlerobot_teleop.py --keyboard --home-scene --rooms Kitchen   # keyboard, in the window, at the sink, ~3x faster
 /isaac-sim/python.sh scripts/xlerobot_teleop.py --keyboard-check --headless --no-render --home-scene
 /isaac-sim/python.sh -m xlerobot.environment home|kitchen [SCENE] # fetch only (needs access + login)
 # somewhere to stand: add  --home-scene [DIGEST] | --kitchen-scene [NAME] | --scene-usd PATH,  plus  --robot-pose X Y YAW

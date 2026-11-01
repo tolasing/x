@@ -134,6 +134,28 @@ def add_environment(stage, usd_path: Path) -> None:
     stage.DefinePrim(Sdf.Path(ENVIRONMENT_PRIM), "Xform").GetReferences().AddReference(str(path))
 
 
+# A home's stage groups each room under Scenes/Scene/<Room>; these groups are shared by every room.
+HOME_ROOM_SCOPE = "Scenes/Scene"
+HOME_SHARED_GROUPS = ("Architecture", "Lighting", "Exterior")
+
+
+def keep_rooms(stage, rooms: tuple[str, ...]) -> list[str]:
+    """Deactivate every room group of a home but ``rooms`` (and the shared walls and lighting rig).
+    A room's furniture, colliders, joints AND lights live in its group, so they all go with it.
+    Must run before World(): PhysX parses what is active then. Returns the groups dropped."""
+    scope = stage.GetPrimAtPath(f"{ENVIRONMENT_PRIM}/{HOME_ROOM_SCOPE}")
+    if not scope.IsValid():
+        raise RuntimeError(f"--rooms needs a home; {ENVIRONMENT_PRIM} has no {HOME_ROOM_SCOPE}")
+    groups = [child.GetName() for child in scope.GetChildren()]
+    unknown = [room for room in rooms if room not in groups]
+    if unknown:
+        raise ValueError(f"no room group {unknown} in this home; it has {groups}")
+    dropped = [g for g in groups if g not in rooms and g not in HOME_SHARED_GROUPS]
+    for group in dropped:
+        scope.GetChild(group).SetActive(False)
+    return dropped
+
+
 def environment_bounds(stage):
     """World-space (min, max) of everything the environment draws: where the floor is, and where the robot can go."""
     from pxr import Usd, UsdGeom

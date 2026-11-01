@@ -54,6 +54,13 @@ def _parse_args() -> argparse.Namespace:
         metavar="NAME",
         help="an Imagine.io SimReady kitchen (gated, manual approval; CC-BY); bare = the default",
     )
+    parser.add_argument(
+        "--rooms",
+        type=lambda text: tuple(r for r in text.split(",") if r),
+        default=(),
+        metavar="A,B",
+        help="with --home-scene: keep only these room groups (e.g. Kitchen,LivingRoom); walls stay",
+    )
     return parser.parse_args()
 
 
@@ -154,6 +161,7 @@ def main() -> int:
         robot_pose=tuple(ARGS.robot_pose),
         environment_usd=environment_usd,
         floor_prims=environment.floors,
+        rooms=ARGS.rooms,
     )
     for _ in range(8):
         simulation_app.update()
