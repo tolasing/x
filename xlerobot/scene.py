@@ -70,7 +70,7 @@ def build_stage(
     *,
     base_skims_ground: bool = True,
     robot_pose: tuple[float, float, float] = (0.0, 0.0, 0.0),
-    kitchen_usd: Path | None = None,
+    environment_usd: Path | None = None,
 ) -> None:
     """Physics scene, a ground slab with its top at z = 0, a dome light, and the robot at ``robot_pose``
     (x, y, yaw on the floor). The asset's own PhysicsScene sits beside its default prim, so a reference
@@ -98,10 +98,10 @@ def build_stage(
     dome = UsdLux.DomeLight.Define(stage, Sdf.Path("/World/DomeLight"))
     dome.CreateIntensityAttr().Set(800.0)
 
-    if kitchen_usd is not None:
-        from xlerobot.kitchen import add_kitchen
+    if environment_usd is not None:
+        from xlerobot.environment import add_environment
 
-        add_kitchen(stage, kitchen_usd)
+        add_environment(stage, environment_usd)
 
     robot = stage.DefinePrim(Sdf.Path(ROBOT_PRIM), "Xform")
     robot.GetReferences().AddReference(str(usd_path))

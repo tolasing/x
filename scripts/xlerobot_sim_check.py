@@ -36,17 +36,23 @@ def _parse_args() -> argparse.Namespace:
         metavar=("X", "Y", "YAW"),
         help="where the robot stands (m, m, rad); every world-frame expectation follows it",
     )
-    kitchen = parser.add_mutually_exclusive_group()
-    kitchen.add_argument(
-        "--kitchen", type=Path, default=None, help="a local kitchen USD to reference at /World/Kitchen"
+    where = parser.add_mutually_exclusive_group()
+    where.add_argument("--scene-usd", type=Path, default=None, help="any local environment USD")
+    where.add_argument(
+        "--home-scene",
+        nargs="?",
+        const="default",
+        default=None,
+        metavar="DIGEST",
+        help="an Imagine.io SimReady home (gated, instant on accepting; CC BY-NC); bare = the default",
     )
-    kitchen.add_argument(
+    where.add_argument(
         "--kitchen-scene",
         nargs="?",
         const="default",
         default=None,
         metavar="NAME",
-        help="an Imagine.io SimReady kitchen from Hugging Face (gated: needs HF_TOKEN); bare = the pinned default",
+        help="an Imagine.io SimReady kitchen (gated, manual approval; CC-BY); bare = the default",
     )
     return parser.parse_args()
 
@@ -73,6 +79,7 @@ simulation_app = SimulationApp(
 import numpy as np  # noqa: E402
 
 from xlerobot.asset import SOURCE_URDF, ensure_xlerobot_asset  # noqa: E402
+from xlerobot.environment import environment_bounds, environment_from_args  # noqa: E402
 from xlerobot.scene import (  # noqa: E402
     BASE_JOINTS,
     BASE_LINK,
@@ -107,14 +114,6 @@ def urdf_total_mass(urdf_path: Path) -> float:
     return sum(float(mass.get("value")) for mass in robot.iter("mass"))
 
 
-def _kitchen_usd() -> Path | None:
-    if ARGS.kitchen_scene is None:
-        return ARGS.kitchen
-    from xlerobot.kitchen import DEFAULT_SCENE, fetch_kitchen
-
-    return fetch_kitchen(DEFAULT_SCENE if ARGS.kitchen_scene == "default" else ARGS.kitchen_scene)
-
-
 def main() -> int:
     import omni.usd
     from isaacsim.core.api import World
@@ -142,14 +141,14 @@ def main() -> int:
     for _ in range(4):
         simulation_app.update()
     stage = context.get_stage()
-    kitchen_usd = _kitchen_usd()
+    environment_usd = environment_from_args(ARGS.scene_usd, ARGS.kitchen_scene, ARGS.home_scene)
     # As delivered the floor is what holds the cart up, so it must not be filtered out.
     build_stage(
         stage,
         usd_path,
         base_skims_ground=not ARGS.as_delivered,
         robot_pose=tuple(ARGS.robot_pose),
-        kitchen_usd=kitchen_usd,
+        environment_usd=environment_usd,
     )
     for _ in range(8):
         simulation_app.update()
@@ -164,12 +163,10 @@ def main() -> int:
     print(f"[xlerobot] composition errors: {len(errors)}")
     for error in errors[:5]:
         print(f"  {error}")
-    if kitchen_usd is not None:
-        from xlerobot.kitchen import kitchen_bounds
-
-        low, high = kitchen_bounds(stage)
+    if environment_usd is not None:
+        low, high = environment_bounds(stage)
         print(
-            f"[xlerobot] kitchen spans {np.round(low, 3).tolist()} .. {np.round(high, 3).tolist()} m; "
+            f"[xlerobot] environment spans {np.round(low, 3).tolist()} .. {np.round(high, 3).tolist()} m; "
             f"robot at {list(ARGS.robot_pose)}"
         )
     articulation_path = find_articulation_root(stage)

@@ -92,15 +92,19 @@ def _unpack() -> None:
             f"{SOURCE_ZIP} has sha256 {digest}, not the pinned {SOURCE_ZIP_SHA256}; "
             "upstream changed the zip and every measured number in CLAUDE.md is now stale"
         )
-    with zipfile.ZipFile(SOURCE_ZIP) as archive:
-        # Downloaded data: refuse any member that would land outside UNPACKED_DIR.
-        root = UNPACKED_DIR.resolve()
+    print(f"[xlerobot] unpacking {SOURCE_ZIP.name} into {UNPACKED_DIR}", flush=True)
+    safe_extract(SOURCE_ZIP, UNPACKED_DIR)
+
+
+def safe_extract(archive_path: Path, destination: Path) -> None:
+    """Unzip downloaded data, refusing any member that would land outside ``destination``."""
+    with zipfile.ZipFile(archive_path) as archive:
+        root = destination.resolve()
         for name in archive.namelist():
-            target = (UNPACKED_DIR / name).resolve()
+            target = (destination / name).resolve()
             if root not in target.parents and target != root:
-                raise RuntimeError(f"{SOURCE_ZIP} member {name!r} escapes {UNPACKED_DIR}")
-        print(f"[xlerobot] unpacking {SOURCE_ZIP.name} into {UNPACKED_DIR}", flush=True)
-        archive.extractall(UNPACKED_DIR)
+                raise RuntimeError(f"{archive_path} member {name!r} escapes {destination}")
+        archive.extractall(destination)
 
 
 def ensure_xlerobot_asset() -> Path:
