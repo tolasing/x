@@ -28,9 +28,9 @@ def _parse_args() -> argparse.Namespace:
         "--robot-pose",
         type=float,
         nargs=3,
-        default=(0.0, 0.0, 0.0),
+        default=None,
         metavar=("X", "Y", "YAW"),
-        help="where the robot stands (m, m, rad)",
+        help="where the robot stands (m, m, rad); default: the home's kitchen spot, else the origin",
     )
     where = parser.add_mutually_exclusive_group()
     where.add_argument("--scene-usd", type=Path, default=None, help="any local environment USD")
@@ -75,6 +75,7 @@ from xlerobot.scene import (  # noqa: E402
     RIGHT_ARM,
     LinkProbe,
     as_numpy,
+    base_floor_filters,
     build_stage,
     find_articulation_root,
     yaw_matrix,
@@ -392,6 +393,18 @@ def run_vr_check(robot: Robot, probe: LinkProbe, render: bool) -> int:
     return 1 if failures else 0
 
 
+def _frame_robot() -> None:
+    """Point the viewport over the robot's shoulder, the way an operator watching the monitor wants it."""
+    from isaacsim.core.rendering_manager import ViewportManager
+
+    x, y, yaw = ARGS.robot_pose
+    heading = np.array([math.cos(yaw), math.sin(yaw), 0.0])
+    base = np.array([x, y, 0.0])
+    eye = base - 1.6 * heading + np.array([0.0, 0.0, 1.7])
+    target = base + 0.6 * heading + np.array([0.0, 0.0, 0.8])
+    ViewportManager.set_camera_view("/OmniverseKit_Persp", eye=eye.tolist(), target=target.tolist())
+
+
 def main() -> int:
     import omni.usd
     from isaacsim.core.api import World
@@ -407,12 +420,19 @@ def main() -> int:
     for _ in range(4):
         simulation_app.update()
     stage = context.get_stage()
+    environment = environment_from_args(ARGS.scene_usd, ARGS.kitchen_scene, ARGS.home_scene)
+    if ARGS.robot_pose is None:
+        ARGS.robot_pose = environment.robot_pose or (0.0, 0.0, 0.0)
     build_stage(
         stage,
         usd_path,
         robot_pose=tuple(ARGS.robot_pose),
-        environment_usd=environment_from_args(ARGS.scene_usd, ARGS.kitchen_scene, ARGS.home_scene),
+        environment_usd=environment.usd,
+        floor_prims=environment.floors,
     )
+    print(f"[xlerobot] base_link skims {len(base_floor_filters(stage))} floor collider(s)", flush=True)
+    if not ARGS.headless:
+        _frame_robot()
     for _ in range(8):
         simulation_app.update()
 

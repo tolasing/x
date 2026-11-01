@@ -4,7 +4,9 @@ Fetched with Hugging Face's own client against your account; both datasets are g
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
+from typing import NamedTuple
 
 from xlerobot.asset import ROBOT_DIR, safe_extract
 
@@ -19,10 +21,16 @@ HOMES_DATASET = "imagineio/PhysicalAI-SimReady-Homes"
 # the USD (~1 MB); its meshes and textures stream over https from Imagine.io's ungated
 # PhysicalAI-SimReady-Assets at `main`, which no revision here can pin.
 HOMES_REVISION = "bdeb01b4fdca55097036470dfe4f3890d934b8fb"
-# The first scene in the listing. Its floorplan is unknown until it is fetched -- the index is gated
-# too -- so fetch_home() prints the rooms it found.
-DEFAULT_HOME = "007cce6d840062c019a336d1ddfd6483a791cd74e590d6bb254673f3fbe6d851"
+# scandinavian_4br, seed 1, chosen off the index: the only plan with an island kitchen, and its
+# kitchen is complete -- fridge, oven, microwave, dishwasher, hood, sink, island, 19 cabinets,
+# plates and cups. 13 rooms, 333 m2, 237 joints over 19 articulation roots.
+DEFAULT_HOME = "0c38536d957e00d8980cef9d7702440a5741f7259d9e982001530b50d7b0ba56"
 HOME_DIR = ROBOT_DIR / "homes"
+# Where the robot starts in each home, (x, y, yaw) in the home's own frame, read off scene_graph.json.
+# Default home: in the kitchen aisle, facing the sink run. That run's counters front at y 8.65 and
+# the island starts at y 9.85; at y 9.20 the cart clears both and its jaw tips stop ~0.2 m short of
+# the counter, between the sink (x 1.45) and the dishwasher (x 2.37).
+HOME_ROBOT_POSES = {DEFAULT_HOME: (2.0, 9.20, -math.pi / 2.0)}
 
 # 7,556 kitchen rooms, one self-contained .usdz each with a preview PNG. CC-BY-4.0, so usable
 # commercially, but gated with MANUAL approval: request access, then wait for Imagine.io.
@@ -85,14 +93,33 @@ def fetch_kitchen(scene: str = DEFAULT_KITCHEN) -> Path:
     return paths[".usdz"]
 
 
-def environment_from_args(scene_usd: Path | None, kitchen_scene: str | None, home_scene: str | None) -> Path | None:
-    """The scripts' three mutually exclusive flags, resolved to one USD path (or None: bare ground).
+class Environment(NamedTuple):
+    usd: Path | None
+    robot_pose: tuple[float, float, float] | None
+    # Stage paths of the environment's floor colliders: the cart's base box must skim them, as it
+    # does /World/Ground, or every base move scrapes 75 kg of box across them.
+    floors: tuple[str, ...] = ()
+
+
+def home_floors(scene: str) -> tuple[str, ...]:
+    """Every ``floor``-class object the home's metadata names, mapped from its /Root onto the stage."""
+    metadata = json.loads((HOME_DIR / scene / "metadata.json").read_text())
+    return tuple(
+        ENVIRONMENT_PRIM + o["prim_path"].removeprefix("/Root")
+        for o in metadata["objects"]
+        if o.get("class") == "floor" and o.get("prim_path", "").startswith("/Root/")
+    )
+
+
+def environment_from_args(scene_usd: Path | None, kitchen_scene: str | None, home_scene: str | None) -> Environment:
+    """The scripts' three mutually exclusive flags, resolved to one Environment (usd None: bare ground).
     A bare ``--home-scene``/``--kitchen-scene`` arrives as "default"."""
     if home_scene is not None:
-        return fetch_home(DEFAULT_HOME if home_scene == "default" else home_scene)
+        scene = DEFAULT_HOME if home_scene == "default" else home_scene
+        return Environment(fetch_home(scene), HOME_ROBOT_POSES.get(scene), home_floors(scene))
     if kitchen_scene is not None:
-        return fetch_kitchen(DEFAULT_KITCHEN if kitchen_scene == "default" else kitchen_scene)
-    return scene_usd
+        return Environment(fetch_kitchen(DEFAULT_KITCHEN if kitchen_scene == "default" else kitchen_scene), None)
+    return Environment(scene_usd, None)
 
 
 def add_environment(stage, usd_path: Path) -> None:

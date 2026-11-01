@@ -71,11 +71,12 @@ def build_stage(
     base_skims_ground: bool = True,
     robot_pose: tuple[float, float, float] = (0.0, 0.0, 0.0),
     environment_usd: Path | None = None,
+    floor_prims: tuple[str, ...] = (),
 ) -> None:
     """Physics scene, a ground slab with its top at z = 0, a dome light, and the robot at ``robot_pose``
     (x, y, yaw on the floor). The asset's own PhysicsScene sits beside its default prim, so a reference
     never brings it."""
-    from pxr import Gf, Sdf, UsdGeom, UsdLux, UsdPhysics
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics
 
     from xlerobot.robot import ANCHOR_JOINT
 
@@ -125,8 +126,25 @@ def build_stage(
         # welded to the world every base move dragged 75 kg of box across it (measured:
         # 677 N on root_x and a lagging drive). Only the base/floor pair is filtered; the
         # arms and the cart's sides still collide with everything.
+        # An environment's own floors are the same floor, so they are filtered the same way.
         base = stage.OverridePrim(Sdf.Path(f"{ROBOT_PRIM}/{BASE_LINK}"))
-        UsdPhysics.FilteredPairsAPI.Apply(base).CreateFilteredPairsRel().AddTarget(Sdf.Path(GROUND_PRIM))
+        # The targets are the colliders themselves: a home's floor object is an Xform whose
+        # CollisionAPI sits on a child mesh, and a pair filtered against a plain Xform filters nothing.
+        filtered = UsdPhysics.FilteredPairsAPI.Apply(base).CreateFilteredPairsRel()
+        for floor in (GROUND_PRIM, *floor_prims):
+            for prim in Usd.PrimRange(stage.GetPrimAtPath(floor)):
+                if prim.HasAPI(UsdPhysics.CollisionAPI):
+                    filtered.AddTarget(prim.GetPath())
+
+
+def base_floor_filters(stage) -> list[str]:
+    """Read back, off the composed stage, every collider base_link is filtered against."""
+    from pxr import UsdPhysics
+
+    base = stage.GetPrimAtPath(f"{ROBOT_PRIM}/{BASE_LINK}")
+    if not base.HasAPI(UsdPhysics.FilteredPairsAPI):
+        return []
+    return [str(t) for t in UsdPhysics.FilteredPairsAPI(base).GetFilteredPairsRel().GetTargets()]
 
 
 def find_articulation_root(stage, root: str = ROBOT_PRIM) -> str:

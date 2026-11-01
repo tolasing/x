@@ -136,8 +136,27 @@ access, so there are no file hashes to pin.
 - Each scene zip (~1 MB) holds only the USD. Meshes and textures stream over
   https from the ungated `imagineio/PhysicalAI-SimReady-Assets` at `main`. That is
   unpinned, and it needs network.
-- The default digest is simply the first in the listing. `fetch_home` prints the
-  home's rooms; look at `topdown.png`.
+- The default home is `scandinavian_4br`, seed 1, chosen off the index. It is the
+  only plan with an island kitchen, and its kitchen is complete: fridge, oven,
+  microwave, dishwasher, hood, sink, island and 19 cabinets, plus plates and cups.
+  The house has 13 rooms over 333 m².
+- With no `--robot-pose`, the robot starts in that kitchen's aisle at
+  (2.0, 9.20, −π/2), facing the sink run (`HOME_ROBOT_POSES`). The run's
+  counters front at y 8.65 and the island starts at y 9.85.
+- The check's base drive moves 0.3 m forward, which from the aisle runs into the
+  counter, so run the check in open floor. The living room at (10.0, 6.5, 0)
+  works.
+- Measured in this home:
+  - The check passes **11/11** at (10.0, 6.5, 0).
+  - `--vr-check` passes **13/13** at the kitchen spot.
+  - That needed the cart filtered against **every home floor**, not just
+    `/World/Ground`. Before that, turning the base in the kitchen scraped the
+    floor's box collider: yaw fell 0.396 vs 0.398 rad, and the 0.32 N·m head
+    drive was jolted 3.6 mrad.
+  - The filter targets the collider meshes, not the floor Xforms.
+  - First load takes ~20 min of asset streaming; cached after that.
+- `fetch_home` prints the home's rooms; look at `topdown.png`. Its x/y are the
+  home's own metres, with north = +y.
 
 **Kitchens**, `--kitchen-scene [NAME]`: `imagineio/PhysicalAI-SimReady-Kitchens-v2`.
 - 7,556 single rooms (galley, L, U, G, islands), each a 55–58 MB `.usdz`.
@@ -213,11 +232,12 @@ need the X11 block, or a GUI launch hangs in `omni.kit.renderer.core`.
 ## Known unfinished
 
 - **No one has driven it from a headset yet.**
-- **No Imagine.io home or kitchen has been loaded yet**, because both datasets
-  need your access. Only a lone SimReady counter has been tested, with all 11
-  checks passing beside it. Also unknown: where the robot should stand (use
-  `--robot-pose`), and whether a home's floor drags the base. The floor filter
-  only covers `/World/Ground`; the base-drive line prints the holding force.
+- **The Imagine.io kitchens (v2) are untested.** They are waiting on manual
+  approval. The default home is tested.
+- **Some of the home's soft items are inert.** PhysX logs "Deformable Body
+  feature is only supported on GPU" 5 times, because World() runs on the CPU.
+- **The home brings its own PhysicsScene** (120 Hz) beside ours. Both compose,
+  and the checks pass anyway, but which settings win is unverified.
 - The arms' `maxForce = inf`. A finite value would need an assumed STS3215 torque.
 - **This container's Isaac Sim is missing `packaging`** in
   `omni.services.pip_archive`. About a dozen extensions fail at startup

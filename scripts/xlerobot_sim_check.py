@@ -32,9 +32,9 @@ def _parse_args() -> argparse.Namespace:
         "--robot-pose",
         type=float,
         nargs=3,
-        default=(0.0, 0.0, 0.0),
+        default=None,
         metavar=("X", "Y", "YAW"),
-        help="where the robot stands (m, m, rad); every world-frame expectation follows it",
+        help="where the robot stands (m, m, rad); default: the home's kitchen spot, else the origin",
     )
     where = parser.add_mutually_exclusive_group()
     where.add_argument("--scene-usd", type=Path, default=None, help="any local environment USD")
@@ -89,6 +89,7 @@ from xlerobot.scene import (  # noqa: E402
     ROBOT_PRIM,
     LinkProbe,
     as_numpy,
+    base_floor_filters,
     build_stage,
     find_articulation_root,
     urdf_joints,
@@ -141,7 +142,10 @@ def main() -> int:
     for _ in range(4):
         simulation_app.update()
     stage = context.get_stage()
-    environment_usd = environment_from_args(ARGS.scene_usd, ARGS.kitchen_scene, ARGS.home_scene)
+    environment = environment_from_args(ARGS.scene_usd, ARGS.kitchen_scene, ARGS.home_scene)
+    environment_usd = environment.usd
+    if ARGS.robot_pose is None:
+        ARGS.robot_pose = environment.robot_pose or (0.0, 0.0, 0.0)
     # As delivered the floor is what holds the cart up, so it must not be filtered out.
     build_stage(
         stage,
@@ -149,6 +153,7 @@ def main() -> int:
         base_skims_ground=not ARGS.as_delivered,
         robot_pose=tuple(ARGS.robot_pose),
         environment_usd=environment_usd,
+        floor_prims=environment.floors,
     )
     for _ in range(8):
         simulation_app.update()
@@ -170,6 +175,7 @@ def main() -> int:
             f"robot at {list(ARGS.robot_pose)}"
         )
     articulation_path = find_articulation_root(stage)
+    print(f"[xlerobot] base_link skims {len(base_floor_filters(stage))} floor collider(s)")
     print(f"[xlerobot] articulation root composed at {articulation_path}")
     anchors = [
         str(prim.GetPath())
