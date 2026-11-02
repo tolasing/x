@@ -37,6 +37,12 @@ def _parse_args() -> argparse.Namespace:
         "--https-port", type=int, default=8443, help="XLeVR's web page (the websocket is fixed at 8442)"
     )
     parser.add_argument(
+        "--xr-view",
+        choices=("behind", "head"),
+        default="behind",
+        help="with --xr: a chase view behind and above the robot, or the robot's own head camera",
+    )
+    parser.add_argument(
         "--xr-quality",
         choices=("performance", "balanced", "quality"),
         default="performance",
@@ -107,6 +113,8 @@ if ARGS.xr or ARGS.xr_check:
     enable_extension(TELEOP_EXTENSION)
 
 import math  # noqa: E402
+import signal  # noqa: E402
+import threading  # noqa: E402
 import time  # noqa: E402
 
 import numpy as np  # noqa: E402
@@ -138,13 +146,17 @@ from xlerobot.vr_control import (  # noqa: E402
     XLeVRControl,
 )
 from xlerobot.xr import (  # noqa: E402
+    ASSUMED_PRESSED_VALUE,
+    BUTTON_NAMES,
     CLIENT_SETTINGS,
     CLIENT_URL,
     FLOOR_SPACE_MIN_EYE_HEIGHT_M,
-    RECENTRE_BUTTON,
-    RECENTRE_SIDE,
+    KIT_XR_YAW_OFFSET_RAD,
+    OXR_TO_ISS,
+    VIEW_OFFSETS_M,
     ControllerState,
     Recentre,
+    RecentreGesture,
     RobotEye,
     XLeVRFeed,
     XrSession,
@@ -468,6 +480,8 @@ def run_vr_check(robot: Robot, probe: LinkProbe, render: bool) -> int:
 XR_CONNECT_RETRY_UPDATES = 120
 # How often --xr prints its loop rate: each tick is one physics step and one stereo render.
 XR_RATE_REPORT_S = 10.0
+# How often --xr prints where the hands are in the recentred frame.
+XR_HANDS_REPORT_S = 2.0
 
 
 def run_xr(robot: Robot, eye: RobotEye) -> int:
@@ -477,7 +491,8 @@ def run_xr(robot: Robot, eye: RobotEye) -> int:
     print(
         f"[xlerobot] waiting for the Quest. In its browser open {CLIENT_URL}: Server IP {lan_ip()}, Port empty "
         f"(48322), open the page's 'accept cert' link once; set {CLIENT_SETTINGS}; Connect. Stand where you want "
-        "to be and look ahead: the first head pose centres you on the robot's head camera; A (right) recentres.",
+        f"to be and look ahead: the first head pose centres you on the {ARGS.xr_view} view; squeezing both "
+        f"grips together, or kill -USR1 {os.getpid()}, recentres.",
         flush=True,
     )
     # OpenXR has no system until a headset client joins CloudXR (xrGetSystem: -35, FORM_FACTOR_UNAVAILABLE),
@@ -508,7 +523,14 @@ def run_xr(robot: Robot, eye: RobotEye) -> int:
     dt = robot.world.get_physics_dt()
     recentre: Recentre | None = None
     feed: XLeVRFeed | None = None
-    was_pressed = False
+    gesture = RecentreGesture()
+    hands_reported = 0.0
+    controllers_seen: set[str] = set()
+    buttons_held: dict[str, set[str]] = {"left": set(), "right": set()}
+    view_offset = np.asarray(VIEW_OFFSETS_M[ARGS.xr_view])
+    # `kill -USR1 <pid>` recentres too, for whoever runs the sim while someone else wears the headset.
+    recentre_requested = threading.Event()
+    signal.signal(signal.SIGUSR1, lambda *_: recentre_requested.set())
     loop_start, loop_ticks = time.monotonic(), 0
     while simulation_app.is_running():
         loop_ticks += 1
@@ -519,16 +541,29 @@ def run_xr(robot: Robot, eye: RobotEye) -> int:
             # The headset's stop/reset stops the timeline; keep Kit updating so it can resume.
             simulation_app.update()
             continue
-        hand = session.controllers[RECENTRE_SIDE]
-        pressed = bool(hand is not None and getattr(hand, RECENTRE_BUTTON))
-        if session.head is not None and (recentre is None or (pressed and not was_pressed)):
+        seen = {side for side, state in session.controllers.items() if state is not None}
+        if seen != controllers_seen:
+            print(f"[xlerobot] controllers tracked: {sorted(seen) or 'none'}", flush=True)
+            controllers_seen = seen
+        for side, state in session.controllers.items():
+            # Every button as isaacteleop delivers it, logged on change: which ones reach the sim at all.
+            held = set() if state is None else {name for name in BUTTON_NAMES if getattr(state, name)}
+            held |= set() if state is None or state.trigger <= ASSUMED_PRESSED_VALUE else {"trigger"}
+            held |= set() if state is None or state.squeeze <= ASSUMED_PRESSED_VALUE else {"squeeze"}
+            if held != buttons_held[side]:
+                print(f"[xlerobot] {side} buttons: {sorted(held) or 'none'}", flush=True)
+                buttons_held[side] = held
+        squeezed = gesture.update(session.controllers)
+        remote = recentre_requested.is_set()
+        recentre_requested.clear()
+        if session.head is not None and (recentre is None or squeezed or remote):
             recentre = Recentre.from_head(*session.head)
             if feed is not None:
                 feed.close()
             feed = XLeVRFeed()
             print(
-                f"[xlerobot] centred: your eyes {recentre.head[1]:.2f} m above the floor are now the robot's "
-                f"head camera, {eye.world()[2]:.2f} m up",
+                f"[xlerobot] centred: your eyes {recentre.head[1]:.2f} m above the floor are now the "
+                f"{ARGS.xr_view} view, {eye.world()[2] + view_offset[2]:.2f} m up",
                 flush=True,
             )
             if recentre.head[1] < FLOOR_SPACE_MIN_EYE_HEIGHT_M:
@@ -537,12 +572,20 @@ def run_xr(robot: Robot, eye: RobotEye) -> int:
                     "Space to local-floor and reconnect, or the hands map far below the robot's shoulders",
                     flush=True,
                 )
-        was_pressed = pressed
-        goals = feed.push(page_message(session.controllers, recentre)) if feed else {"left": None, "right": None}
+        message = page_message(session.controllers, recentre) if recentre is not None else {}
+        if message and time.monotonic() - hands_reported >= XR_HANDS_REPORT_S:
+            # Where the hands are in the recentred frame (x right, y up, z back), to check the mapping by eye.
+            hands = {
+                key[: -len("Controller")]: tuple(round(v, 2) for v in value["position"].values())
+                for key, value in message.items()
+            }
+            print(f"[xlerobot] hands (m, x right, y up, z back): {hands}", flush=True)
+            hands_reported = time.monotonic()
+        goals = feed.push(message) if feed else {"left": None, "right": None}
         robot.command(control.step(goals["left"], goals["right"], dt))
         robot.world.step(render=True)
         if recentre is not None:
-            session.place(*anchor_pose(*eye.base(), eye.offset, recentre))
+            session.place(*anchor_pose(*eye.base(), eye.offset + view_offset, recentre))
     return 0
 
 
@@ -551,6 +594,17 @@ def run_xr(robot: Robot, eye: RobotEye) -> int:
 CHECK_OPERATOR_HEAD = (0.7, 1.62, -0.4)
 CHECK_OPERATOR_YAW_DEG = 40.0
 CHECK_OPERATOR_PITCH_DEG = -15.0
+# Hand moves off the neutral hand (local-floor x right, y up, z back), well past the arm's reach.
+XR_CHECK_SWEEPS_M = [
+    (0.0, 0.4, 0.0),
+    (0.0, -0.4, 0.0),
+    (0.0, 0.0, -0.4),
+    (0.0, 0.0, 0.4),
+    (0.4, 0.0, 0.0),
+    (-0.4, 0.0, 0.0),
+    (0.3, 0.3, -0.3),
+    (-0.3, -0.3, 0.3),
+]
 
 
 def run_xr_check(robot: Robot, probe: LinkProbe, eye: RobotEye, render: bool) -> int:
@@ -577,13 +631,15 @@ def run_xr_check(robot: Robot, probe: LinkProbe, eye: RobotEye, render: bool) ->
     recentre = Recentre.from_head(*head_pose(head))
     floor = np.array([CHECK_OPERATOR_HEAD[0], 0.0, CHECK_OPERATOR_HEAD[2]])
 
-    def quest(side, offset=(0.0, 0.0, 0.0), wrist=(0.0, 0.0, 0.0), trigger=0.0, stick=(0.0, 0.0)):
+    def quest(side, offset=(0.0, 0.0, 0.0), wrist=(0.0, 0.0, 0.0), trigger=0.0, stick=(0.0, 0.0), squeeze=0.0):
         """The Quest controller, as isaacteleop reports it: --vr-check's local-floor hand, moved onto
         the operator's spot in STAGE space. ``stick`` is OpenXR's, forward +y."""
         position = turn.apply(neutral_hand(side) + np.asarray(offset)) + floor
         rotation = turn * Rotation.from_euler("XYZ", wrist, degrees=True)
         pose = Pose(Point(*(float(v) for v in position)), Quaternion(*(float(v) for v in rotation.as_quat())))
-        inputs = ControllerInputState(False, False, False, float(stick[0]), float(stick[1]), 0.0, float(trigger))
+        inputs = ControllerInputState(
+            False, False, False, float(stick[0]), float(stick[1]), float(squeeze), float(trigger)
+        )
         held = ControllerPose(pose, True)
         return ControllerState.from_snapshot(ControllerSnapshot(held, held, inputs))
 
@@ -597,6 +653,18 @@ def run_xr_check(robot: Robot, probe: LinkProbe, eye: RobotEye, render: bool) ->
             "trigger": 1 if trigger > 0.5 else 0,
             "thumbstick": {"x": stick[0], "y": -stick[1]},
         }
+
+    # 0. The recentre gesture: both grips together fire it once; one grip alone never does.
+    gesture = RecentreGesture()
+    squeezes = [("right",), ("left",), (), ("left", "right"), ("left", "right"), ("right",), ("left", "right")]
+    fired = [
+        gesture.update({s: quest(s, squeeze=1.0 if s in held else 0.0) for s in ("left", "right")}) for held in squeezes
+    ]
+    expected = [False, False, False, True, False, False, True]
+    if fired != expected:
+        failures.append(f"FAIL: xr recentre gesture -- grips {squeezes} fired {fired}, expected {expected}")
+    else:
+        print("PASS: recentre gesture fires once per squeeze of both grips, never for one")
 
     # 1. The same hands, through the XR path and through the browser path, give upstream the same goals.
     frames = [
@@ -649,23 +717,29 @@ def run_xr_check(robot: Robot, probe: LinkProbe, eye: RobotEye, render: bool) ->
     anchor.set_rotation_mode(AnchorRotationMode.FIXED)
     head_forward = head_rotation.apply([0.0, 0.0, -1.0])
 
-    # 2. The view: Isaac Sim's own anchor matrix puts the operator's head on the head camera, facing robot-forward.
+    # 2. The view: Isaac Sim's own anchor matrix puts the operator's head on each view point (the head
+    #    camera, and the chase view behind it), facing robot-forward.
     def check_anchor(label: str) -> None:
         base_position, base_yaw = eye.base()
-        position, orientation = anchor_pose(base_position, base_yaw, eye.offset, recentre)
-        anchor.set_anchor_rot(orientation)
-        anchor.set_anchor_pos(tuple(position))
-        matrix = np.asarray(anchor.get_world_matrix(), dtype=np.float64)
-        seen = matrix[:3, :3] @ np.asarray(CHECK_OPERATOR_HEAD) + matrix[:3, 3]
-        gap = float(np.linalg.norm(seen - eye.world()))
-        look = matrix[:3, :3] @ head_forward
-        yaw_gap = math.degrees((math.atan2(look[1], look[0]) - base_yaw + math.pi) % (2.0 * math.pi) - math.pi)
-        measured = f"eye {1000 * gap:.2f} mm off the head camera, facing {yaw_gap:+.3f} deg off robot-forward"
-        print(f"[xlerobot] view {label:22s} {measured}; camera {eye.world()[2]:.3f} m up")
-        if gap > 1e-3 or abs(yaw_gap) > 0.1:
-            failures.append(f"FAIL: xr view -- {label}: {measured}")
-        else:
-            print(f"PASS: view {label}")
+        for view, offset in VIEW_OFFSETS_M.items():
+            in_base = eye.offset + np.asarray(offset)
+            position, orientation = anchor_pose(base_position, base_yaw, in_base, recentre)
+            anchor.set_anchor_rot(orientation)
+            anchor.set_anchor_pos(tuple(position))
+            matrix = np.asarray(anchor.get_world_matrix(), dtype=np.float64)
+            # get_world_matrix() models the render as anchor @ OXR_TO_ISS; the render turns a quarter more.
+            render = matrix[:3, :3] @ OXR_TO_ISS.T @ yaw_matrix(KIT_XR_YAW_OFFSET_RAD) @ OXR_TO_ISS
+            seen = render @ np.asarray(CHECK_OPERATOR_HEAD) + matrix[:3, 3]
+            target = np.asarray(base_position) + yaw_matrix(base_yaw) @ in_base
+            gap = float(np.linalg.norm(seen - target))
+            look = render @ head_forward
+            yaw_gap = math.degrees((math.atan2(look[1], look[0]) - base_yaw + math.pi) % (2.0 * math.pi) - math.pi)
+            measured = f"eye {1000 * gap:.2f} mm off the view point, facing {yaw_gap:+.3f} deg off robot-forward"
+            print(f"[xlerobot] view {view:6s} {label:22s} {measured}; view {target[2]:.3f} m up")
+            if gap > 1e-3 or abs(yaw_gap) > 0.1:
+                failures.append(f"FAIL: xr view -- {view} {label}: {measured}")
+            else:
+                print(f"PASS: view {view} {label}")
 
     check_anchor("at the start")
 
@@ -738,6 +812,26 @@ def run_xr_check(robot: Robot, probe: LinkProbe, eye: RobotEye, render: bool) ->
         before = _snapshot(robot, probe)
         hold(left, right, ticks)
         _judge(label, before, _snapshot(robot, probe), check, allowed, robot, failures, "xr")
+
+    # 4. Big hand sweeps, as a person in a headset makes them: the arms go wherever upstream's law sends
+    #    them, and the base (which carries the view) must not move.
+    hold({}, {}, ARGS.settle_ticks)
+    base_before, yaw_before = eye.base()
+    worst = 0.0
+    for offset in XR_CHECK_SWEEPS_M:
+        for side in ("right", "left"):
+            hold({"offset": offset} if side == "left" else {}, {"offset": offset} if side == "right" else {}, 30)
+            base, yaw = eye.base()
+            drift = float(np.linalg.norm(base[:2] - base_before[:2])) if np.all(np.isfinite(base)) else math.inf
+            worst = max(worst, drift, abs(yaw - yaw_before) if math.isfinite(yaw) else math.inf)
+            if not math.isfinite(drift) or drift > 0.01:
+                print(f"[xlerobot] sweep {side} hand {offset}: base at {base}, yaw {yaw:.4f}")
+    hold({}, {}, ARGS.settle_ticks)
+    measured = f"worst base drift {1000 * worst:.1f} mm/mrad over {2 * len(XR_CHECK_SWEEPS_M)} sweeps"
+    if worst > 0.01:
+        failures.append(f"FAIL: xr sweeps -- big hand moves shook the base: {measured}")
+    else:
+        print(f"PASS: big hand sweeps leave the base still ({measured})")
     feed.close()
 
     check_anchor("after driving and a turn")

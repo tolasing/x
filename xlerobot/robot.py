@@ -1,5 +1,6 @@
-"""The derived XLeRobot USD: upstream's file sublayered untouched, with the two repairs its check needs.
-Each repair answers a FAIL that ``xlerobot_sim_check.py --as-delivered`` measured; nothing here is speculative."""
+"""The derived XLeRobot USD: upstream's file sublayered untouched, with the three repairs it needs.
+Each repair answers a measured FAIL (``xlerobot_sim_check.py --as-delivered``, or ``--xr-check``'s sweeps);
+nothing here is speculative."""
 
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ ANCHOR_JOINT = "fix_base_joint"
 def build_xlerobot_usd() -> Path:
     """Write the override layer and return it; rebuilt every call, it is cheap and deterministic.
     Call it inside a running SimulationApp: repair 1 borrows Isaac Sim's own importer utilities."""
-    from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+    from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdPhysics
 
     source = ensure_xlerobot_asset()
     DERIVED_DIR.mkdir(parents=True, exist_ok=True)
@@ -58,13 +59,21 @@ def build_xlerobot_usd() -> Path:
         mass.CreateMassAttr().Set(ASSUMED_VIRTUAL_LINK_MASS_KG)
         mass.CreateDiagonalInertiaAttr().Set(Gf.Vec3f(*(ASSUMED_VIRTUAL_LINK_INERTIA,) * 3))
 
+    # Repair 3: the articulation collides with itself, and base_link's collider is its visual
+    # meshes, convex-hulled into solid blocks. Measured by --xr-check's big hand sweeps: an arm
+    # driven into the cart blew the solver up and flung base_link 1.4e8 m. Capping the arm drives
+    # at 3 N*m still flung it 5.6e6 m; with self-collisions off the base drifted 0.0 mm.
+    PhysxSchema.PhysxArticulationAPI.Apply(stage.GetPrimAtPath("/xlerobot")).CreateEnabledSelfCollisionsAttr().Set(
+        False
+    )
+
     layer.Save()
     _verify(DERIVED_USD)
     return DERIVED_USD
 
 
 def _verify(path: Path) -> None:
-    """Read both repairs back off the composed stage, not off the layer that authored them."""
+    """Read every repair back off the composed stage, not off the layer that authored them."""
     from pxr import Usd, UsdPhysics
 
     stage = Usd.Stage.Open(str(path))
@@ -83,6 +92,9 @@ def _verify(path: Path) -> None:
         mass = UsdPhysics.MassAPI(stage.GetPrimAtPath(f"/xlerobot/{name}")).GetMassAttr().Get()
         if mass is None or abs(mass - ASSUMED_VIRTUAL_LINK_MASS_KG) > 1e-9:  # authored as float32
             raise RuntimeError(f"{path}: {name} composes to {mass} kg, not {ASSUMED_VIRTUAL_LINK_MASS_KG}")
+    self_collisions = stage.GetPrimAtPath("/xlerobot").GetAttribute("physxArticulation:enabledSelfCollisions")
+    if not self_collisions or self_collisions.Get() is not False:
+        raise RuntimeError(f"{path}: self-collisions compose as {self_collisions.Get()}, not off")
     selections = stage.GetPrimAtPath("/xlerobot").GetVariantSets()
     if selections.GetVariantSet("Physics").GetVariantSelection() != "PhysX":
         raise RuntimeError(f"{path}: upstream's Physics=PhysX variant selection was lost by the sublayer")

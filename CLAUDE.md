@@ -8,8 +8,8 @@ The only doc in this repo. Branch `xlerobot`; there is one robot here and nothin
 dual-arm mobile home robot: two 5-DOF SO-100 arms with jaw grippers and a pan/tilt
 head on an IKEA cart. The robot is upstream's **own Isaac Sim USD**, checked as
 delivered, repaired in an override layer, and driven from a Quest through
-**XLeVR**, upstream's own VR input, either in passthrough or seeing from the
-robot's own head over **CloudXR**. Its surroundings are Imagine.io's SimReady homes
+**XLeVR**, upstream's own VR input, either in passthrough or seeing the sim in
+the headset over **CloudXR**. Its surroundings are Imagine.io's SimReady homes
 or kitchens from Hugging Face, or any local USD.
 
 **There is no physical hardware.** Treat all sim behaviour as illustrative.
@@ -56,6 +56,13 @@ The base has no wheels in simulation. A massless `root` link with x/y/yaw joints
    body, PhysX treats the weld as an external constraint, and the root fell
    11 m with no floor under it.
 2. **The virtual links get an explicit 1 g** (`ASSUMED_VIRTUAL_LINK_MASS_KG`).
+3. **Articulation self-collisions are off.** As delivered they are on, and
+   `base_link`'s collider is its convex-hulled visual meshes. `--xr-check`'s big
+   hand sweeps drove an arm into the cart, the solver blew up, and `base_link`
+   landed 1.4e8 m away. In a headset, the view follows the base, so it went white.
+   - Capping the arm drives at 3 N·m still flung it 5.6e6 m.
+   - With self-collisions off, it drifted 0.0 mm.
+   - The cost: the arms can pass through the cart.
 
 `scene.build_stage` also filters the `base_link`/floor contact pair. Upstream's
 lowest base box spans z 0..0.1, so once the base is welded, every base move
@@ -81,7 +88,7 @@ Reported, not changed:
 
 | | `--vr` (XLeVR) | `--xr` (CloudXR) |
 |---|---|---|
-| the headset shows | passthrough; watch the Isaac Sim viewport | the sim, from the robot's head camera |
+| the headset shows | passthrough; watch the Isaac Sim viewport | the sim, from behind the robot or from its head |
 | input | Quest browser → XLeVR's websocket | Isaac Sim's teleop (OpenXR) → recentre → XLeVR's own processing |
 | GPU | the viewport only | a stereo render and an encode; see the table below |
 | connect | open a URL | only through the adb/DevTools workaround below |
@@ -115,7 +122,7 @@ upstream line. Three behaviours are upstream's, not bugs:
 - left stick forward 1 s → base +89.6 mm;
 - right stick → head pan −0.15 rad.
 
-### `--xr`: CloudXR, from the robot's head
+### `--xr`: CloudXR, the sim in the headset
 
 `scripts/launch_xlerobot_xr.sh [--restart-cloudxr] --headless --home-scene --rooms Kitchen`
 starts Isaac Teleop's CloudXR runtime (isaacteleop 1.0.193, bundled with 6.0.1)
@@ -130,14 +137,47 @@ and waits for its socket, not its env file. It then sources that env and runs
   and Kit's pip_prebundle carries 12.0.
 - Until a headset joins, Kit logs `Failed to create OpenXR session` and retries.
   That is normal.
-- The first head pose centres you on the head camera, 1.19 m up. The right **A**
-  recentres.
 
-`--xr-check` needs no headset and no CloudXR, and passes **9/9**:
+**The view**, `--xr-view`:
+- `behind` (the default) is a chase view, as in a game: 1.5 m behind the head
+  camera and 0.5 m above it, at 1.69 m. It follows every drive and turn.
+- `head` is the head camera itself, 1.19 m up. Step back an inch and you are
+  inside the robot's head, and the view goes white.
+
+**Recentring** makes where you stand and face the robot's view and forward.
+- **Squeeze both grips together** to recentre (`RecentreGesture`).
+- **A does not work:** in a live session only the triggers and grips ever
+  arrived, never A, B or a stick click, though the operator pressed A.
+- `kill -USR1 <pid>` recentres from the host. The startup line prints the pid.
+- The first head pose centres you on its own, usually while the headset is still
+  on the table. Every bad mapping seen live came from that: left moved the arm
+  right, the arm stuck at its limit, wrist pitch turned the gripper. **Squeeze once
+  it is on.**
+- `--xr` prints the hands in the recentred frame every 2 s (x right, y up,
+  z back). Measured live, eyes at 1.83 m:
+  - hands straight out in front: left (−0.15, 1.65, −0.47), right (0.09, 1.67, −0.49);
+  - arms wide: x −0.76 and +0.83.
+
+**The render turns a quarter more than Isaac Sim's own model of it**
+(`KIT_XR_YAW_OFFSET_RAD`).
+- `XrAnchorManager._build_matrix` models the view as `anchor @ OXR_TO_ISS`, with
+  forward along +x.
+- `_sync` hands XR Core the bare anchor, and the render puts forward along +y.
+- Live, with the anchor yawed for `OXR_TO_ISS`, the robot stood to the
+  operator's right, facing right. With the offset, it is straight ahead and the
+  arms follow the hands.
+- `--xr-check` models the render with that same offset, so it cannot catch the
+  offset being wrong. Only the headset can.
+- The operator still wants the yaw fine-tuned.
+
+`--xr-check` needs no headset and no CloudXR, and passes **13/13**:
+- the recentre gesture fires once per squeeze of both grips, never for one;
 - the XR path's goals equal the browser's to 5.8e-8 m and 2.1e-6°;
-- the view sits 0.00 mm off the head camera, facing 0.000° off robot-forward,
+- both views sit 0.00 mm off their point, facing 0.000° off robot-forward,
   before and after driving;
-- hand up/back/right, the trigger, and the left stick forward and right all move PhysX.
+- hand up/back/right, the trigger, and the left stick forward and right all move
+  PhysX;
+- 16 hand sweeps of 0.4 m leave the base still, at 0.0 mm.
 
 **The client** is `https://nvidia.github.io/IsaacCapture/client/release-1.0.x/`.
 The old IsaacTeleop URLs are stale.
@@ -196,8 +236,14 @@ RTX 5050 8 GB. "Render" is CloudXR's `LayerCommitToGpuEnd`:
 - At 0.35, Isaac Sim holds 2.9 GB and CloudXR 2.1 GB.
 - Each loop is one physics step of 1/60 s (World's default), so at 31 Hz the sim
   runs at about half real time. That is derived, not timed.
-- A lower resolution means less lag and a blurrier image. Nobody has judged the
-  image in the headset yet.
+- **Judged in the headset:** ×0.35 was "terrible", too blurry to see. ×0.5 was
+  "much better, not laggy at all", and it ran 19–25 Hz live. ×0.5 is the default.
+- The client reported 98–111 ms pose-to-render at ×0.35.
+- **A USB cable would not sharpen it.** The stream is already 2048×1792 per eye at
+  150 Mbps; the GPU renders fewer pixels than that. The CloudXR web client only
+  streams over the network, and adb cannot carry WebRTC.
+- After the headset sat idle, the client stopped with "No video stream received".
+  Restart CloudXR and the sim, and reconnect.
 
 ## Keyboard
 
@@ -318,7 +364,7 @@ cd /workspace/x
 /isaac-sim/python.sh scripts/xlerobot_teleop.py --vr-check --headless --no-render          # no headset needed
 /isaac-sim/python.sh scripts/xlerobot_teleop.py --vr              # prints https://<lan-ip>:8443 for the Quest
 /isaac-sim/python.sh scripts/xlerobot_teleop.py --xr-check --headless --no-render --home-scene   # no headset or CloudXR needed
-scripts/launch_xlerobot_xr.sh --restart-cloudxr --headless --home-scene --rooms Kitchen   # the robot's head in the Quest; --accept-eula once
+scripts/launch_xlerobot_xr.sh --restart-cloudxr --headless --home-scene --rooms Kitchen   # the sim in the Quest; squeeze both grips; --accept-eula once
 /isaac-sim/python.sh scripts/xlerobot_teleop.py --keyboard --home-scene --rooms Kitchen   # keyboard, in the window, at the sink, ~3x faster
 /isaac-sim/python.sh scripts/xlerobot_teleop.py --keyboard-check --headless --no-render --home-scene
 /isaac-sim/python.sh -m xlerobot.environment home|kitchen [SCENE] # fetch only (needs access + login)
@@ -371,20 +417,26 @@ a Quest on a cable, even one plugged in after start. A rebuilt container lacked:
 | `xlerobot/robot.py` | the derived override layer and its read-back (needs a running SimulationApp) |
 | `xlerobot/scene.py` | joint names, stage + placement + floor filter, `LinkProbe` (jaw tips off PhysX) |
 | `xlerobot/vr.py`, `xlerobot/vr_control.py` | XLeVR's servers in-process; upstream's VR control law, ported |
-| `xlerobot/xr.py` | Isaac Sim's teleop as raw Quest input; the recentre; the XR anchor on the head camera |
+| `xlerobot/xr.py` | Isaac Sim's teleop as raw Quest input; the recentre and its grip gesture; the XR anchor on the chosen view |
 | `scripts/launch_cloudxr.sh`, `scripts/launch_xlerobot_xr.sh` | the CloudXR runtime (libPoco, websockets, EULA); the one-command `--xr` launch |
 | `xlerobot/environment.py` | Imagine.io SimReady homes and kitchens from Hugging Face; any local USD |
 | `scripts/xlerobot_*.py` | the asset runner, the sim check, the teleop |
 
 ## Known unfinished
 
-- **No one has driven it from a headset yet.** The `--xr` stream connected and ran
-  with the Quest on a table; nobody has worn it and moved the arms.
+- **Driven from a headset once, over `--xr`.** The view was right, the arms
+  followed the hands, and ×0.5 was usable. Still to do:
+  - fine-tune the yaw;
+  - drive the base with the left stick in the headset;
+  - drive `--vr` (XLeVR) from a headset at all.
+- **Next: the 12 GB laptop.** Measure ×0.5, ×0.75 and ×1.0 there. Memory is not
+  the limit here, so its chip decides.
 - **The CONNECT workaround is not scripted.** A repo script should drive the Quest
   over adb + DevTools: set the client, accept the certificate, patch `getError`,
   press CONNECT.
-- **Which `--xr-resolution` looks acceptable is unjudged.** A 12 GB laptop GPU
-  is available but unmeasured. Memory is not the limit, so its chip decides.
+- **The Quest may still be in "always worn" mode** (`prox_close`); the cable was
+  out when the session ended. Run
+  `adb shell am broadcast -a com.oculus.vrpowermanager.automation_disable`.
 - **The Imagine.io kitchens (v2) are untested.** They are waiting on manual
   approval. The default home is tested.
 - **Some of the home's soft items are inert.** PhysX logs "Deformable Body

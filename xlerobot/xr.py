@@ -31,17 +31,42 @@ FLOOR_SPACE_MIN_EYE_HEIGHT_M = 0.5
 # importer merged into head_tilt_link as an Xform.
 EYE_LINK = "head_tilt_link"
 EYE_FRAME = "head_camera_link"
+# Where the view sits off that camera, in base_link's frame (x forward, z up). "head" is the camera itself:
+# any step back puts you inside the robot's head. "behind" is a chase view, as in a game: behind the
+# robot and above its head, so both arms and the way it faces stay in sight, and it follows every move.
+VIEW_OFFSETS_M = {"head": (0.0, 0.0, 0.0), "behind": (-1.5, 0.0, 0.5)}
 
 # OpenXR -> Isaac Sim axes (x_iss = -z, y_iss = -x, z_iss = y), as isaacsim.replicator.teleop's
 # coordinate_utils.OXR_TO_ISS_ROTATION; repeated here so this module imports without Kit.
 OXR_TO_ISS = np.array([[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+# What Kit's XR renderer does with the anchor: XrAnchorManager._sync hands XR Core the bare anchor
+# pose, and the render then turns OpenXR forward (-z) to world +y, a quarter turn left of OXR_TO_ISS
+# (forward +x), which XrAnchorManager._build_matrix assumes. Measured live: with the anchor yawed
+# for OXR_TO_ISS, an operator recentred facing one way saw the robot to their right, facing right.
+KIT_XR_YAW_OFFSET_RAD = math.pi / 2
 
 # A Quest trigger or grip counts as pressed past half travel. vr_app.js sends 1/0 from A-Frame's
 # triggerdown, whose threshold is the browser's; upstream then thresholds that at 0.5 itself.
 ASSUMED_PRESSED_VALUE = 0.5
-# A on the right controller recentres. Upstream's law binds no face button, and Isaac Sim's teleop
-# records on the left Y.
-RECENTRE_SIDE, RECENTRE_BUTTON = "right", "primary"
+# ControllerState's buttons: A/X, B/Y and the stick click.
+BUTTON_NAMES = ("primary", "secondary", "stick_click")
+
+
+class RecentreGesture:
+    """Both grips squeezed together recentres. Not A: in the first live session only the triggers and
+    grips ever reached the sim, never A, B or a stick click, though the operator pressed A. Upstream's
+    law reads the triggers and sticks and leaves the grips unused (vr_ws_server.py's grip logic is
+    commented out), and one hand squeezing alone does nothing, so it does not fire by accident."""
+
+    def __init__(self) -> None:
+        self._held = False
+
+    def update(self, controllers: dict[str, ControllerState | None]) -> bool:
+        """True on the frame both grips become squeezed."""
+        held = all(s is not None and s.squeeze > ASSUMED_PRESSED_VALUE for s in controllers.values())
+        fired = held and not self._held
+        self._held = held
+        return fired
 
 
 @dataclass(frozen=True)
@@ -164,13 +189,15 @@ class XLeVRFeed:
 def anchor_pose(
     base_position, base_yaw: float, eye_in_base, recentre: Recentre
 ) -> tuple[np.ndarray, tuple[float, float, float, float]]:
-    """The XR anchor that puts the operator's head, as it was at the recentre, on the robot's head
-    camera, facing the way the robot faces. Isaac Sim's anchor maps a STAGE point p to
-    ``anchor + Rz(anchor_yaw) @ OXR_TO_ISS @ p`` (XrAnchorManager._build_matrix), and a head facing
-    stage yaw psi faces Isaac yaw psi after OXR_TO_ISS, so the anchor's yaw is the base's minus psi."""
+    """The XR anchor that puts the operator's head, as it was at the recentre, on ``eye_in_base`` (the
+    view point in base_link's frame), facing the way the robot faces. The render maps a STAGE point p to
+    ``anchor + Rz(view_yaw) @ OXR_TO_ISS @ p``, where view_yaw is the anchor's yaw plus
+    KIT_XR_YAW_OFFSET_RAD; a head facing stage yaw psi faces Isaac yaw psi after OXR_TO_ISS, so the
+    view's yaw is the base's minus psi."""
     eye = np.asarray(base_position, dtype=np.float64) + yaw_matrix(base_yaw) @ np.asarray(eye_in_base)
-    anchor_yaw = base_yaw - recentre.yaw
-    position = eye - yaw_matrix(anchor_yaw) @ OXR_TO_ISS @ np.asarray(recentre.head)
+    view_yaw = base_yaw - recentre.yaw
+    position = eye - yaw_matrix(view_yaw) @ OXR_TO_ISS @ np.asarray(recentre.head)
+    anchor_yaw = view_yaw - KIT_XR_YAW_OFFSET_RAD
     return position, (0.0, 0.0, math.sin(anchor_yaw / 2.0), math.cos(anchor_yaw / 2.0))
 
 
