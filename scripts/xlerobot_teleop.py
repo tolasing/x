@@ -1,5 +1,5 @@
-"""Drive the XLeRobot in Isaac Sim from a Quest (XLeVR) or the keyboard, with XLeRobot's own control laws.
-``--vr-check`` and ``--keyboard-check`` prove every input axis headlessly."""
+"""Drive the XLeRobot in Isaac Sim from a Quest (XLeVR, or Isaac Sim's XR from the robot's head) or the keyboard,
+with XLeRobot's own control laws. ``--vr-check``, ``--xr-check`` and ``--keyboard-check`` prove them headlessly."""
 
 from __future__ import annotations
 
@@ -18,6 +18,15 @@ def _parse_args() -> argparse.Namespace:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--vr", action="store_true", help="serve XLeVR and drive the robot from a headset")
     mode.add_argument("--vr-check", action="store_true", help="assert the VR path end to end; exits non-zero")
+    mode.add_argument(
+        "--xr",
+        action="store_true",
+        help="see from the robot's head in the headset, over Isaac Sim's XR (CloudXR); start it with "
+        "scripts/launch_xlerobot_xr.sh",
+    )
+    mode.add_argument(
+        "--xr-check", action="store_true", help="assert the XR path with no headset or runtime; exits non-zero"
+    )
     mode.add_argument("--keyboard", action="store_true", help="drive the robot from the keyboard, in the window")
     mode.add_argument(
         "--keyboard-check", action="store_true", help="assert every keyboard axis headlessly; exits non-zero"
@@ -26,6 +35,21 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--no-render", action="store_true", help="step physics without rendering")
     parser.add_argument(
         "--https-port", type=int, default=8443, help="XLeVR's web page (the websocket is fixed at 8442)"
+    )
+    parser.add_argument(
+        "--xr-quality",
+        choices=("performance", "balanced", "quality"),
+        default="performance",
+        help="with --xr: Isaac Sim's XR render preset (omni.kit.xr.core's xr.rendersettings.*)",
+    )
+    # Measured headless in the kitchen on the RTX 5050 8 GB, Quest 3S profile (2048x1792 per eye),
+    # performance preset: x1.0 renders in 91 ms (9.5 Hz loop), x0.5 in 32 ms (23 Hz), x0.35 in 21 ms (31 Hz).
+    parser.add_argument(
+        "--xr-resolution",
+        type=float,
+        default=0.5,
+        metavar="SCALE",
+        help="with --xr: Isaac Sim's XR render resolution multiplier; lower is sharper motion, blurrier image",
     )
     parser.add_argument("--settle-ticks", type=int, default=120, help="ticks each check phase settles for")
     parser.add_argument(
@@ -69,12 +93,21 @@ sys.stdout.reconfigure(line_buffering=True)
 
 from isaacsim import SimulationApp  # noqa: E402
 
+# --xr needs Isaac Sim's own VR experience: it starts omni.kit.xr, where the desktop one only registers it.
 simulation_app = SimulationApp(
     {"headless": ARGS.headless, "renderer": "RaytracedLighting", "width": 1280, "height": 720},
-    experience="/isaac-sim/apps/isaacsim.exp.full.kit",
+    experience=f"/isaac-sim/apps/isaacsim.exp.{'base.xr.vr' if ARGS.xr else 'full'}.kit",
 )
 
+if ARGS.xr or ARGS.xr_check:
+    from isaacsim.core.utils.extensions import enable_extension
+
+    from xlerobot.xr import TELEOP_EXTENSION
+
+    enable_extension(TELEOP_EXTENSION)
+
 import math  # noqa: E402
+import time  # noqa: E402
 
 import numpy as np  # noqa: E402
 
@@ -92,7 +125,7 @@ from xlerobot.scene import (  # noqa: E402
     find_articulation_root,
     yaw_matrix,
 )
-from xlerobot.vr import WEBSOCKET_PORT, XLeVRServer  # noqa: E402
+from xlerobot.vr import WEBSOCKET_PORT, XLeVRServer, lan_ip  # noqa: E402
 from xlerobot.vr_control import (  # noqa: E402
     FLEX_GAIN,
     FLEX_OFFSET_DEG,
@@ -103,6 +136,21 @@ from xlerobot.vr_control import (  # noqa: E402
     VR_SHOULDER,
     WARMUP_TICKS,
     XLeVRControl,
+)
+from xlerobot.xr import (  # noqa: E402
+    CLIENT_SETTINGS,
+    CLIENT_URL,
+    FLOOR_SPACE_MIN_EYE_HEIGHT_M,
+    RECENTRE_BUTTON,
+    RECENTRE_SIDE,
+    ControllerState,
+    Recentre,
+    RobotEye,
+    XLeVRFeed,
+    XrSession,
+    anchor_pose,
+    head_pose,
+    page_message,
 )
 
 
@@ -416,6 +464,287 @@ def run_vr_check(robot: Robot, probe: LinkProbe, render: bool) -> int:
     return _verdict(failures, "vr")
 
 
+# Kit updates between attempts to join CloudXR while no headset is connected: a few seconds.
+XR_CONNECT_RETRY_UPDATES = 120
+# How often --xr prints its loop rate: each tick is one physics step and one stereo render.
+XR_RATE_REPORT_S = 10.0
+
+
+def run_xr(robot: Robot, eye: RobotEye) -> int:
+    """Isaac Sim's XR in the headset, the view on the robot's head camera, upstream's law on the arms."""
+    session = XrSession()
+    eye.measure()
+    print(
+        f"[xlerobot] waiting for the Quest. In its browser open {CLIENT_URL}: Server IP {lan_ip()}, Port empty "
+        f"(48322), open the page's 'accept cert' link once; set {CLIENT_SETTINGS}; Connect. Stand where you want "
+        "to be and look ahead: the first head pose centres you on the robot's head camera; A (right) recentres.",
+        flush=True,
+    )
+    # OpenXR has no system until a headset client joins CloudXR (xrGetSystem: -35, FORM_FACTOR_UNAVAILABLE),
+    # and Isaac Sim's teleop docs connect only after it has. So keep Kit running and retry until it does.
+    last_status = [None]
+
+    def on_status(status: str) -> None:
+        if status != last_status[0]:
+            print(f"[xlerobot] XR status: {status}", flush=True)
+            last_status[0] = status
+
+    while True:
+        if not simulation_app.is_running():
+            return 0
+        ok, message = session.connect(on_status)
+        if ok:
+            break
+        for _ in range(XR_CONNECT_RETRY_UPDATES):
+            simulation_app.update()
+    print(f"[xlerobot] XR connect: {message}", flush=True)
+    session.start_display(ARGS.xr_quality, ARGS.xr_resolution)
+    print(
+        f"[xlerobot] XR display requested at {ARGS.xr_quality}, resolution x{ARGS.xr_resolution} "
+        "(the XR panel's Start, if the headset stays dark)",
+        flush=True,
+    )
+    control = XLeVRControl()
+    dt = robot.world.get_physics_dt()
+    recentre: Recentre | None = None
+    feed: XLeVRFeed | None = None
+    was_pressed = False
+    loop_start, loop_ticks = time.monotonic(), 0
+    while simulation_app.is_running():
+        loop_ticks += 1
+        if time.monotonic() - loop_start >= XR_RATE_REPORT_S:
+            print(f"[xlerobot] XR loop {loop_ticks / (time.monotonic() - loop_start):.1f} Hz", flush=True)
+            loop_start, loop_ticks = time.monotonic(), 0
+        if not robot.world.is_playing():
+            # The headset's stop/reset stops the timeline; keep Kit updating so it can resume.
+            simulation_app.update()
+            continue
+        hand = session.controllers[RECENTRE_SIDE]
+        pressed = bool(hand is not None and getattr(hand, RECENTRE_BUTTON))
+        if session.head is not None and (recentre is None or (pressed and not was_pressed)):
+            recentre = Recentre.from_head(*session.head)
+            if feed is not None:
+                feed.close()
+            feed = XLeVRFeed()
+            print(
+                f"[xlerobot] centred: your eyes {recentre.head[1]:.2f} m above the floor are now the robot's "
+                f"head camera, {eye.world()[2]:.2f} m up",
+                flush=True,
+            )
+            if recentre.head[1] < FLOOR_SPACE_MIN_EYE_HEIGHT_M:
+                print(
+                    "[xlerobot] WARNING: that head height is no height above a floor. Set the client's Reference "
+                    "Space to local-floor and reconnect, or the hands map far below the robot's shoulders",
+                    flush=True,
+                )
+        was_pressed = pressed
+        goals = feed.push(page_message(session.controllers, recentre)) if feed else {"left": None, "right": None}
+        robot.command(control.step(goals["left"], goals["right"], dt))
+        robot.world.step(render=True)
+        if recentre is not None:
+            session.place(*anchor_pose(*eye.base(), eye.offset, recentre))
+    return 0
+
+
+# Where the --xr-check operator stands in the Quest's STAGE space: off the play area's centre, turned
+# 40 deg and looking 15 deg down, so a recentre that ignored any of it would send the hands elsewhere.
+CHECK_OPERATOR_HEAD = (0.7, 1.62, -0.4)
+CHECK_OPERATOR_YAW_DEG = 40.0
+CHECK_OPERATOR_PITCH_DEG = -15.0
+
+
+def run_xr_check(robot: Robot, probe: LinkProbe, eye: RobotEye, render: bool) -> int:
+    """The --xr path with no headset and no CloudXR: Quest controllers and head as isaacteleop's own
+    snapshot types, through the recentre, XLeVR's own processing, upstream's law and PhysX; and the
+    view through Isaac Sim's own XrAnchorManager. Every hand pose is --vr-check's, held by an operator
+    standing off-centre and turned, so the recentre is what makes them land."""
+    from isaacsim.replicator.teleop.xr_anchor_manager import AnchorRotationMode, XrAnchorManager
+    from isaacteleop.schema import (
+        ControllerInputState,
+        ControllerPose,
+        ControllerSnapshot,
+        HeadPoseT,
+        Point,
+        Pose,
+        Quaternion,
+    )
+    from scipy.spatial.transform import Rotation
+
+    failures: list[str] = []
+    turn = Rotation.from_rotvec([0.0, math.radians(CHECK_OPERATOR_YAW_DEG), 0.0])
+    head_rotation = turn * Rotation.from_rotvec([math.radians(CHECK_OPERATOR_PITCH_DEG), 0.0, 0.0])
+    head = HeadPoseT(Pose(Point(*CHECK_OPERATOR_HEAD), Quaternion(*head_rotation.as_quat())), True)
+    recentre = Recentre.from_head(*head_pose(head))
+    floor = np.array([CHECK_OPERATOR_HEAD[0], 0.0, CHECK_OPERATOR_HEAD[2]])
+
+    def quest(side, offset=(0.0, 0.0, 0.0), wrist=(0.0, 0.0, 0.0), trigger=0.0, stick=(0.0, 0.0)):
+        """The Quest controller, as isaacteleop reports it: --vr-check's local-floor hand, moved onto
+        the operator's spot in STAGE space. ``stick`` is OpenXR's, forward +y."""
+        position = turn.apply(neutral_hand(side) + np.asarray(offset)) + floor
+        rotation = turn * Rotation.from_euler("XYZ", wrist, degrees=True)
+        pose = Pose(Point(*(float(v) for v in position)), Quaternion(*(float(v) for v in rotation.as_quat())))
+        inputs = ControllerInputState(False, False, False, float(stick[0]), float(stick[1]), 0.0, float(trigger))
+        held = ControllerPose(pose, True)
+        return ControllerState.from_snapshot(ControllerSnapshot(held, held, inputs))
+
+    def browser(side, offset=(0.0, 0.0, 0.0), wrist=(0.0, 0.0, 0.0), trigger=0.0, stick=(0.0, 0.0)):
+        """The same hand as the Quest's browser sends it to XLeVR: local-floor, WebXR's stick sign."""
+        quaternion = Rotation.from_euler("XYZ", wrist, degrees=True).as_quat()
+        return {
+            "position": dict(zip("xyz", (float(v) for v in neutral_hand(side) + np.asarray(offset)))),
+            "quaternion": dict(zip("xyzw", (float(v) for v in quaternion))),
+            "gripActive": False,
+            "trigger": 1 if trigger > 0.5 else 0,
+            "thumbstick": {"x": stick[0], "y": -stick[1]},
+        }
+
+    # 1. The same hands, through the XR path and through the browser path, give upstream the same goals.
+    frames = [
+        {"left": {}, "right": {}},
+        {"left": {}, "right": {"offset": (0.0, 0.05, 0.0), "wrist": (20.0, -10.0, 30.0)}},
+        {"left": {}, "right": {"offset": (0.02, 0.0, 0.05), "wrist": (-15.0, 5.0, -25.0), "trigger": 1.0}},
+        {"left": {"stick": (0.6, 0.8), "wrist": (0.0, 30.0, 0.0)}, "right": {}},
+    ]
+    via_xr, via_browser = XLeVRFeed(), XLeVRFeed()
+    position_gap = angle_gap = input_gap = 0.0
+    for hands in frames:
+        xr_goals = via_xr.push(page_message({s: quest(s, **kw) for s, kw in hands.items()}, recentre))
+        browser_goals = via_browser.push({f"{s}Controller": browser(s, **kw) for s, kw in hands.items()})
+        for side in hands:
+            a, b = xr_goals[side], browser_goals[side]
+            position_gap = max(position_gap, float(np.max(np.abs(a.target_position - b.target_position))))
+            angle_gap = max(
+                angle_gap, abs(a.wrist_roll_deg - b.wrist_roll_deg), abs(a.wrist_flex_deg - b.wrist_flex_deg)
+            )
+            sticks = (a.metadata["thumbstick"], b.metadata["thumbstick"])
+            input_gap = max(
+                input_gap,
+                abs(a.metadata["trigger"] - b.metadata["trigger"]),
+                abs(sticks[0]["x"] - sticks[1]["x"]),
+                abs(sticks[0]["y"] - sticks[1]["y"]),
+            )
+    via_xr.close()
+    via_browser.close()
+    measured = f"position {position_gap:.1e} m, wrist {angle_gap:.1e} deg, trigger/sticks {input_gap:.1e}"
+    # isaacteleop's Point, Quaternion and inputs are float32: ~1e-7 is their rounding, not a disagreement.
+    if position_gap > 1e-6 or angle_gap > 1e-4 or input_gap > 1e-6:
+        failures.append(f"FAIL: xr goals -- the XR path and the browser path disagree: {measured}")
+    else:
+        print(f"PASS: xr goals equal the browser's for {len(frames)} frames ({measured})")
+
+    control = XLeVRControl()
+    dt = robot.world.get_physics_dt()
+    feed = XLeVRFeed()
+
+    def hold(left, right, ticks):
+        for _ in range(ticks):
+            goals = feed.push(page_message({"left": quest("left", **left), "right": quest("right", **right)}, recentre))
+            robot.command(control.step(goals["left"], goals["right"], dt))
+            robot.world.step(render=render)
+
+    hold({}, {}, WARMUP_TICKS + ARGS.settle_ticks)
+    eye.measure()
+    anchor = XrAnchorManager()
+    anchor.setup()
+    anchor.set_rotation_mode(AnchorRotationMode.FIXED)
+    head_forward = head_rotation.apply([0.0, 0.0, -1.0])
+
+    # 2. The view: Isaac Sim's own anchor matrix puts the operator's head on the head camera, facing robot-forward.
+    def check_anchor(label: str) -> None:
+        base_position, base_yaw = eye.base()
+        position, orientation = anchor_pose(base_position, base_yaw, eye.offset, recentre)
+        anchor.set_anchor_rot(orientation)
+        anchor.set_anchor_pos(tuple(position))
+        matrix = np.asarray(anchor.get_world_matrix(), dtype=np.float64)
+        seen = matrix[:3, :3] @ np.asarray(CHECK_OPERATOR_HEAD) + matrix[:3, 3]
+        gap = float(np.linalg.norm(seen - eye.world()))
+        look = matrix[:3, :3] @ head_forward
+        yaw_gap = math.degrees((math.atan2(look[1], look[0]) - base_yaw + math.pi) % (2.0 * math.pi) - math.pi)
+        measured = f"eye {1000 * gap:.2f} mm off the head camera, facing {yaw_gap:+.3f} deg off robot-forward"
+        print(f"[xlerobot] view {label:22s} {measured}; camera {eye.world()[2]:.3f} m up")
+        if gap > 1e-3 or abs(yaw_gap) > 0.1:
+            failures.append(f"FAIL: xr view -- {label}: {measured}")
+        else:
+            print(f"PASS: view {label}")
+
+    check_anchor("at the start")
+
+    # 3. The arms and base, driven by the operator's hands and sticks, through the XR path into PhysX.
+    step = 0.05
+    phases = [
+        (
+            "right hand up 5 cm",
+            {},
+            {"offset": (0.0, step, 0.0)},
+            ARGS.settle_ticks,
+            lambda b, a: (
+                a["right_tip"][2] - b["right_tip"][2] > 0.01,
+                f"tip z {1000 * (a['right_tip'][2] - b['right_tip'][2]):+.1f} mm",
+            ),
+            RIGHT_ARM,
+        ),
+        (
+            "right hand back 5 cm",
+            {},
+            {"offset": (0.0, 0.0, step)},
+            ARGS.settle_ticks,
+            lambda b, a: (
+                a["right_tip"][0] - b["right_tip"][0] < -0.01,
+                f"tip x {1000 * (a['right_tip'][0] - b['right_tip'][0]):+.1f} mm",
+            ),
+            RIGHT_ARM,
+        ),
+        (
+            "right hand right 5 cm",
+            {},
+            {"offset": (step, 0.0, 0.0)},
+            ARGS.settle_ticks,
+            lambda b, a: (
+                a["right_tip"][1] - b["right_tip"][1] < -0.01,
+                f"tip y {1000 * (a['right_tip'][1] - b['right_tip'][1]):+.1f} mm",
+            ),
+            RIGHT_ARM,
+        ),
+        (
+            "right trigger squeezed",
+            {},
+            {"trigger": 1.0},
+            ARGS.settle_ticks,
+            lambda b, a: (
+                a["right_gap"] < b["right_gap"] - 0.02,
+                f"jaw gap {1000 * b['right_gap']:.1f} -> {1000 * a['right_gap']:.1f} mm",
+            ),
+            ("Jaw",),
+        ),
+        (
+            "left stick forward 1 s",
+            {"stick": (0.0, 1.0)},
+            {},
+            int(round(1.0 / dt)),
+            lambda b, a: (a["base"][0] - b["base"][0] > 0.05, f"base x {1000 * (a['base'][0] - b['base'][0]):+.1f} mm"),
+            ("root_x_axis_joint", "root_y_axis_joint"),
+        ),
+        (
+            "left stick right 1 s",
+            {"stick": (1.0, 0.0)},
+            {},
+            int(round(1.0 / dt)),
+            lambda b, a: (a["yaw"] - b["yaw"] < -0.2, f"base yaw {a['yaw'] - b['yaw']:+.4f} rad"),
+            ("root_z_rotation_joint",),
+        ),
+    ]
+    for label, left, right, ticks, check, allowed in phases:
+        hold({}, {}, ARGS.settle_ticks)
+        before = _snapshot(robot, probe)
+        hold(left, right, ticks)
+        _judge(label, before, _snapshot(robot, probe), check, allowed, robot, failures, "xr")
+    feed.close()
+
+    check_anchor("after driving and a turn")
+    anchor.cleanup()
+    return _verdict(failures, "xr")
+
+
 KEYBOARD_HELP = """keyboard (click the viewport first so it has focus):
   base   W/S forward/back   A/D turn left/right
   right  8/U up/down   9/I reach out/in   7/Y pan   0/O wrist pitch   -/P wrist roll   V jaw
@@ -610,10 +939,15 @@ def main() -> int:
     # Every tensor view, the probe's included, must exist before world.reset().
     world = World()
     articulation = Articulation(find_articulation_root(stage))
-    probe = LinkProbe(stage) if ARGS.vr_check or ARGS.keyboard_check else None
+    probe = LinkProbe(stage) if ARGS.vr_check or ARGS.keyboard_check or ARGS.xr_check else None
+    eye = RobotEye(stage) if ARGS.xr or ARGS.xr_check else None
     world.reset()
     world.step(render=not ARGS.no_render)
     robot = Robot(world, articulation)
+    if ARGS.xr:
+        return run_xr(robot, eye)
+    if ARGS.xr_check:
+        return run_xr_check(robot, probe, eye, render=not ARGS.no_render)
     if ARGS.vr_check:
         return run_vr_check(robot, probe, render=not ARGS.no_render)
     if ARGS.keyboard_check:

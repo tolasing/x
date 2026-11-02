@@ -8,7 +8,8 @@ The only doc in this repo. Branch `xlerobot`; there is one robot here and nothin
 dual-arm mobile home robot: two 5-DOF SO-100 arms with jaw grippers and a pan/tilt
 head on an IKEA cart. The robot is upstream's **own Isaac Sim USD**, checked as
 delivered, repaired in an override layer, and driven from a Quest through
-**XLeVR**, upstream's own VR input. Its surroundings are Imagine.io's SimReady homes
+**XLeVR**, upstream's own VR input, either in passthrough or seeing from the
+robot's own head over **CloudXR**. Its surroundings are Imagine.io's SimReady homes
 or kitchens from Hugging Face, or any local USD.
 
 **There is no physical hardware.** Treat all sim behaviour as illustrative.
@@ -76,18 +77,20 @@ Reported, not changed:
   meshes. The cart's shelves are solid, and PhysX logs an `[Error]` per mesh on
   every load.
 
-## VR: XLeVR, not CloudXR
+## VR: two headset paths, one control law
 
-parol6's VR path (Isaac Sim's `RobotIKController` over CloudXR) was weighed and
-not taken, for three reasons:
-- It drives `dof_names[:N]`, and here the base DOFs come first and two arms share
-  one articulation.
-- It solves a 6-DoF pose target for a 5-DOF arm.
-- CloudXR plus stereo encode is heavy on the 8 GB laptop GPU.
+| | `--vr` (XLeVR) | `--xr` (CloudXR) |
+|---|---|---|
+| the headset shows | passthrough; watch the Isaac Sim viewport | the sim, from the robot's head camera |
+| input | Quest browser → XLeVR's websocket | Isaac Sim's teleop (OpenXR) → recentre → XLeVR's own processing |
+| GPU | the viewport only | a stereo render and an encode; see the table below |
+| connect | open a URL | only through the adb/DevTools workaround below |
 
-XLeVR maps both arms, the head and the base, and it is the input path real
-XLeRobot hardware uses. **What was given up:** the headset shows passthrough, not
-the sim. Watch the Isaac Sim viewport.
+Both end in XLeVR's `process_controller_data` and upstream's ManiSkill law, so the
+behaviour below holds for both. parol6's path (Isaac Sim's `RobotIKController`)
+is still not used. It drives `dof_names[:N]`, while here the base DOFs come first
+and two arms share one articulation, and it solves a 6-DoF target for a 5-DOF arm.
+`--xr` takes only CloudXR's transport, the raw controllers and the XR anchor.
 
 `xlerobot/vr.py` runs XLeVR's own `VRWebSocketServer` (wss **8442**, which
 `vr_app.js` hardcodes) and serves `web-ui/` over HTTPS (8443). It does this on
@@ -111,6 +114,90 @@ upstream line. Three behaviours are upstream's, not bugs:
 - 20° roll → `Wrist_Roll` −0.4000 rad;
 - left stick forward 1 s → base +89.6 mm;
 - right stick → head pan −0.15 rad.
+
+### `--xr`: CloudXR, from the robot's head
+
+`scripts/launch_xlerobot_xr.sh [--restart-cloudxr] --headless --home-scene --rooms Kitchen`
+starts Isaac Teleop's CloudXR runtime (isaacteleop 1.0.193, bundled with 6.0.1)
+and waits for its socket, not its env file. It then sources that env and runs
+`xlerobot_teleop.py --xr` in Isaac Sim's `isaacsim.exp.base.xr.vr.kit`.
+**Headless works**, and saves the window.
+- **CloudXR's EULA** must be accepted once: `--accept-eula` writes
+  `~/.cloudxr/run/eula_accepted`. The script never passes it on its own.
+- `launch_cloudxr.sh` preloads a valid `libPoco.so`, because the wheel's copy is
+  malformed. It also installs pinned `websockets==15.0.1` into `~/.cloudxr/pydeps`
+  and puts that first on CloudXR's path alone. `isaacteleop[cloudxr]` needs ≥ 14,
+  and Kit's pip_prebundle carries 12.0.
+- Until a headset joins, Kit logs `Failed to create OpenXR session` and retries.
+  That is normal.
+- The first head pose centres you on the head camera, 1.19 m up. The right **A**
+  recentres.
+
+`--xr-check` needs no headset and no CloudXR, and passes **9/9**:
+- the XR path's goals equal the browser's to 5.8e-8 m and 2.1e-6°;
+- the view sits 0.00 mm off the head camera, facing 0.000° off robot-forward,
+  before and after driving;
+- hand up/back/right, the trigger, and the left stick forward and right all move PhysX.
+
+**The client** is `https://nvidia.github.io/IsaacCapture/client/release-1.0.x/`.
+The old IsaacTeleop URLs are stale.
+- Set: Immersive Mode VR; Device Profile Quest 3S (2048×1792 per eye, 90 Hz,
+  AV1, 150 Mbps); Reference Space **local-floor**; XR Offset X/Y/Z **0**.
+- The page keeps its settings in localStorage. Earlier sessions had left `local`,
+  offsets Y −155 / Z +10, 120 Hz and a stale server IP, so check them.
+- Accept the certificate once at `https://<lan-ip>:48322/`.
+
+**CONNECT fails on Quest Browser 154** with "Failed to initialize WebGL renderer".
+- CloudXR.js ends `initWebGL` with a `gl.getError()` check. It catches a stale
+  `INVALID_VALUE` from an unrelated `drawElementsInstanced` earlier in the page.
+- None of these helped: hiding the controller models, a 64×64 reprojection grid,
+  the colour workaround off, texSubImage off.
+- **The workaround:** before pressing CONNECT, set
+  `WebGL2RenderingContext.prototype.getError` to return 0, over DevTools.
+- So a CONNECT pressed by hand in the headset fails. The workaround is not in
+  the repo yet.
+
+**Killing the sim mid-stream breaks CloudXR.**
+- Its Vulkan device is lost (`VK_ERROR_DEVICE_LOST`), and every later swapchain
+  fails: `xrAcquireSwapchainImage(swapchain == NULL)`, with the GPU at ~5%.
+- Restart CloudXR with the sim (`--restart-cloudxr`), and reload the client page
+  first.
+- A Kit that joined a client still in an older Kit's session got no swapchain
+  either.
+
+**The headset over adb** (developer mode, USB):
+- `adb forward tcp:9222 localabstract:chrome_devtools_remote` exposes the Quest
+  Browser's DevTools. Through it you can navigate, set the fields, accept the
+  certificate (type `thisisunsafe` on the interstitial), and press buttons with
+  `Runtime.evaluate` (`userGesture`). CDP mouse events never reach the page.
+- The page draws **0 frames** unless the browser is in front and the headset tracks.
+  `adb shell am start -a android.intent.action.VIEW -d <url> com.oculus.browser`
+  brings it to the front.
+- `am broadcast -a com.oculus.vrpowermanager.prox_close` makes it act as if worn;
+  `automation_disable` undoes that.
+- "Press the power button to enable cameras and microphones" is a sensor lock.
+  The adb power key does not clear it: a person must press the button.
+- The stream rides Wi-Fi (here, the same 5 GHz LAN). adb cannot carry WebRTC.
+
+**The GPU is the limit, not the network.** Measured headless at the kitchen spot,
+with `--rooms Kitchen`, the Quest 3S profile and the `performance` preset, on the
+RTX 5050 8 GB. "Render" is CloudXR's `LayerCommitToGpuEnd`:
+
+| `--xr-resolution` | render | loop | GPU | GPU memory |
+|---|---|---|---|---|
+| 1.0 | 91 ms | 9.5 Hz | 97% | 6.4 GB |
+| **0.5** (default) | 32 ms | 23 Hz | 67% | 5.3 GB |
+| 0.35 | 21 ms | 31 Hz | 68% | 5.1 GB |
+
+- Encoding adds 12–14 ms on top.
+- At 1.0, the render preset changed almost nothing; pixel count is what costs.
+- Below 0.5 the GPU sits at ~68%, so something else bounds the loop. That is
+  unmeasured.
+- At 0.35, Isaac Sim holds 2.9 GB and CloudXR 2.1 GB.
+- Each loop is one physics step of 1/60 s (World's default), so at 31 Hz the sim
+  runs at about half real time. That is derived, not timed.
+- A lower resolution means less lag and a blurrier image. Nobody has judged the
+  image in the headset yet.
 
 ## Keyboard
 
@@ -152,7 +239,8 @@ own environments have no home either. Complete homes and kitchens come from
 NVIDIA's SimReady partner **Imagine.io**.
 
 `xlerobot/environment.py` fetches both with Hugging Face's own client
-(`huggingface_hub` 0.36.2, already in Isaac Sim). Both are pinned to a dataset
+(`huggingface_hub` 0.36.2; a rebuilt container lacks it, so run
+`/isaac-sim/python.sh -m pip install huggingface_hub==0.36.2`). Both are pinned to a dataset
 commit. Hugging Face hides a gated dataset's file hashes from anyone without
 access, so there are no file hashes to pin.
 
@@ -229,6 +317,8 @@ cd /workspace/x
 /isaac-sim/python.sh scripts/xlerobot_sim_check.py --headless --no-render                  # derived: 11 PASS
 /isaac-sim/python.sh scripts/xlerobot_teleop.py --vr-check --headless --no-render          # no headset needed
 /isaac-sim/python.sh scripts/xlerobot_teleop.py --vr              # prints https://<lan-ip>:8443 for the Quest
+/isaac-sim/python.sh scripts/xlerobot_teleop.py --xr-check --headless --no-render --home-scene   # no headset or CloudXR needed
+scripts/launch_xlerobot_xr.sh --restart-cloudxr --headless --home-scene --rooms Kitchen   # the robot's head in the Quest; --accept-eula once
 /isaac-sim/python.sh scripts/xlerobot_teleop.py --keyboard --home-scene --rooms Kitchen   # keyboard, in the window, at the sink, ~3x faster
 /isaac-sim/python.sh scripts/xlerobot_teleop.py --keyboard-check --headless --no-render --home-scene
 /isaac-sim/python.sh -m xlerobot.environment home|kitchen [SCENE] # fetch only (needs access + login)
@@ -236,8 +326,8 @@ cd /workspace/x
 /isaac-sim/python.sh -m ruff check . && /isaac-sim/python.sh -m ruff format --check .
 ```
 
-**Canonical, and they assert:** `xlerobot_sim_check.py` (derived) and
-`xlerobot_teleop.py --vr-check`. A run takes 1–2 min.
+**Canonical, and they assert:** `xlerobot_sim_check.py` (derived),
+`xlerobot_teleop.py --vr-check` and `--xr-check`. A run takes 1–2 min.
 
 ## Docker
 
@@ -245,6 +335,14 @@ Everything here runs in **`x-base`** (Isaac Sim 6.0.1, tagged `x-base-601`). The
 `x-isaaclab` and `x-curobo` profiles and `docker/verify_curobo.py` were inherited
 from parol6 and are unused here. Their comments still name PAROL6. Devcontainers
 need the X11 block, or a GUI launch hangs in `omni.kit.renderer.core`.
+
+The devcontainer binds `/dev/bus/usb` and allows char major 189, so `adb` reaches
+a Quest on a cable, even one plugged in after start. A rebuilt container lacked:
+- `huggingface_hub`;
+- `adb` (`apt-get install adb`);
+- `ruff`;
+- everything under `~/.cloudxr`: the EULA marker and `pydeps`. `launch_cloudxr.sh`
+  reinstalls `pydeps`.
 
 ## Conventions
 
@@ -273,12 +371,20 @@ need the X11 block, or a GUI launch hangs in `omni.kit.renderer.core`.
 | `xlerobot/robot.py` | the derived override layer and its read-back (needs a running SimulationApp) |
 | `xlerobot/scene.py` | joint names, stage + placement + floor filter, `LinkProbe` (jaw tips off PhysX) |
 | `xlerobot/vr.py`, `xlerobot/vr_control.py` | XLeVR's servers in-process; upstream's VR control law, ported |
+| `xlerobot/xr.py` | Isaac Sim's teleop as raw Quest input; the recentre; the XR anchor on the head camera |
+| `scripts/launch_cloudxr.sh`, `scripts/launch_xlerobot_xr.sh` | the CloudXR runtime (libPoco, websockets, EULA); the one-command `--xr` launch |
 | `xlerobot/environment.py` | Imagine.io SimReady homes and kitchens from Hugging Face; any local USD |
 | `scripts/xlerobot_*.py` | the asset runner, the sim check, the teleop |
 
 ## Known unfinished
 
-- **No one has driven it from a headset yet.**
+- **No one has driven it from a headset yet.** The `--xr` stream connected and ran
+  with the Quest on a table; nobody has worn it and moved the arms.
+- **The CONNECT workaround is not scripted.** A repo script should drive the Quest
+  over adb + DevTools: set the client, accept the certificate, patch `getError`,
+  press CONNECT.
+- **Which `--xr-resolution` looks acceptable is unjudged.** A 12 GB laptop GPU
+  is available but unmeasured. Memory is not the limit, so its chip decides.
 - **The Imagine.io kitchens (v2) are untested.** They are waiting on manual
   approval. The default home is tested.
 - **Some of the home's soft items are inert.** PhysX logs "Deformable Body

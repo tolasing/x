@@ -70,7 +70,7 @@ def ensure_certificate(host_ip: str) -> tuple[Path, Path]:
     return cert, key
 
 
-def _import_xlevr():
+def import_xlevr():
     """Import ``xlevr`` from the pinned checkout, without upstream's vr_monitor.py: that one
     hardcodes /home/vec/..., os.chdir()s the whole process, and loads certs relative to cwd."""
     if str(XLEVR_DIR) not in sys.path:
@@ -110,7 +110,7 @@ class XLeVRServer:
         return f"https://{self.ip}:{self.https_port}"
 
     def start(self, timeout: float = 10.0) -> None:
-        config_cls, server_cls, self.ControlGoal = _import_xlevr()
+        config_cls, server_cls, self.ControlGoal = import_xlevr()
         cert, key = ensure_certificate(self.ip)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(str(cert), str(key))

@@ -26,6 +26,11 @@ services:
         source: /dev/input
         target: /dev/input
         read_only: true
+      # USB device nodes, so adb can reach a Quest on a cable (check and drive the XR client).
+      # A directory bind, so a headset plugged in after the container starts appears too.
+      - type: bind
+        source: /dev/bus/usb
+        target: /dev/bus/usb
       # X11 forwarding mounts
       - type: bind
         source: /tmp/.X11-unix
@@ -61,9 +66,11 @@ services:
         source: isaac-docs
         target: /root/Documents
     network_mode: host
-    # /dev/input/event* and /dev/input/js* use Linux character-device major 13.
+    # /dev/input/event* and /dev/input/js* use Linux character-device major 13;
+    # /dev/bus/usb/* uses major 189 (measured: the Quest 3S on a cable is 189:3).
     device_cgroup_rules:
       - "c 13:* rwm"
+      - "c 189:* rwm"
     deploy:
       resources:
         reservations:
