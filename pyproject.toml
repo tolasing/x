@@ -1,7 +1,7 @@
 [project]
 name = "x"
 version = "0.1.0"
-description = "Isaac Sim: the XLeRobot dual-arm mobile robot, checked and driven by VR."
+description = "Isaac Sim: the SO-101 Plus two-arm mobile manipulator, built from its spec and checked."
 requires-python = ">=3.11"
 dependencies = ["pyyaml"]
 
@@ -27,7 +27,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["xlerobot", "scripts"]
+known-first-party = ["xplus", "scripts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

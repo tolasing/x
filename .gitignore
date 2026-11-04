@@ -12,11 +12,15 @@ venv/
 kit_cache/
 .nvidia-omniverse/
 
-# XLeRobot upstream (a sparse checkout at the pinned commit), the Isaac Sim zip unpacked
-# from it, the derived override layer and the local TLS cert for XLeVR. All fetched or
-# built on first use by xlerobot/asset.py, xlerobot/robot.py and xlerobot/vr.py.
-robots/xlerobot/*
-!robots/xlerobot/SOURCE.md
+# The pinned SO-101 URDF and the derived robot USDs: fetched or built on first use by
+# xplus/so101.py and xplus/robot.py.
+robots/xplus/*
+!robots/xplus/SOURCE.md
+
+# Left on disk by the xlerobot branch, which tracks its SOURCE.md; the rest is its fetched upstream,
+# homes and derived layers. Ignored here so switching branches does not surface them as untracked.
+robots/xlerobot/
+xlerobot/
 
 # Left on disk by the parol6 branch, which tracks them. Ignored here so that switching
 # branches does not surface ~470 MB of another robot's build products as untracked.
