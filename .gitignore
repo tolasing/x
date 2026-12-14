@@ -12,10 +12,13 @@ venv/
 kit_cache/
 .nvidia-omniverse/
 
-# The pinned SO-101 URDF and the derived robot USDs: fetched or built on first use by
-# xplus/so101.py and xplus/robot.py.
-robots/xplus/*
-!robots/xplus/SOURCE.md
+# The pinned PiPER-X URDF bundle and the derived Kosha URDF/USD: fetched or built on first use by
+# kosha/piper_x.py and kosha/robot.py.
+robots/kosha/*
+!robots/kosha/SOURCE.md
+
+# Left on disk by the xplus branch, which tracks its SOURCE.md. Ignored here like xlerobot's below.
+robots/xplus/
 
 # Left on disk by the xlerobot branch, which tracks its SOURCE.md; the rest is its fetched upstream,
 # homes and derived layers. Ignored here so switching branches does not surface them as untracked.
@@ -25,6 +28,9 @@ xlerobot/
 # Left on disk by the parol6 branch, which tracks them. Ignored here so that switching
 # branches does not surface ~470 MB of another robot's build products as untracked.
 robots/parol6/
+
+# Screenshots, logs and check plots from scripts/kosha_*.py
+build/
 
 # Docker container.py runtime state
 docker/.container.cfg

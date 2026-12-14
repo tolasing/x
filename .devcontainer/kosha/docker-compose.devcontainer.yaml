@@ -1,0 +1,28 @@
+name: kosha-devcontainer
+
+# The kosha service of docker/docker-compose.yaml, outside its profile so the devcontainer starts it.
+services:
+  kosha:
+    extends:
+      file: ../../docker/docker-compose.yaml
+      service: kosha
+    profiles: !reset []
+
+# extends does not carry the named volumes over.
+volumes:
+  kosha-kit-cache:
+    name: docker_kosha-kit-cache
+  kosha-ov-cache:
+    name: docker_kosha-ov-cache
+  kosha-gl-cache:
+    name: docker_kosha-gl-cache
+  kosha-compute-cache:
+    name: docker_kosha-compute-cache
+  kosha-ov-data:
+    name: docker_kosha-ov-data
+  kosha-logs:
+    name: docker_kosha-logs
+  kosha-adb:
+    name: docker_kosha-adb
+  kosha-cloudxr:
+    name: docker_kosha-cloudxr

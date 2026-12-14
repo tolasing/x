@@ -1,7 +1,7 @@
 [project]
 name = "x"
 version = "0.1.0"
-description = "Isaac Sim: the SO-101 Plus two-arm mobile manipulator, built from its spec and checked."
+description = "Isaac Lab: Kosha, a DIY diff-drive base with two PiPER-X arms for navigation data, built from its spec and checked."
 requires-python = ">=3.11"
 dependencies = ["pyyaml"]
 
@@ -17,6 +17,8 @@ extend-exclude = [
     # Vendored from tolasing/groot -- don't reformat to our own style.
     "docker/utils",
     "docker/container.py",
+    # Inherited with the curobo image; one long docstring line, left as it is.
+    "docker/verify_curobo.py",
 ]
 
 [tool.ruff.lint]
@@ -27,7 +29,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["xplus", "scripts"]
+known-first-party = ["kosha", "scripts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

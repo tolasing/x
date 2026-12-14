@@ -1,0 +1,55 @@
+# Kosha image: NVIDIA's Isaac Lab 3.0.0 image plus what CloudXR over USB and the episode recorder need.
+#
+# Base: nvcr.io/nvidia/isaac-lab:3.0.0, on Isaac Sim 6.2.0. It already has:
+# - Python 3.12 in the uv venv at /opt/isaaclab-venv (`python` on PATH; `uv pip install` adds packages);
+# - the `teleop` extra: isaacteleop 1.4.145 with the pip CloudXR runtime, so no CloudXR container;
+# - pin 3.9.0 (Pinocchio, used by kosha/ik.py), scipy, numpy 2.5 and torch;
+# - runs as the non-root user uid 1000, HOME=/root. The /workspace/x bind mount stays owned by the host user.
+ARG ISAACLAB_IMAGE=nvcr.io/nvidia/isaac-lab:3.0.0
+FROM ${ISAACLAB_IMAGE}
+
+USER root
+
+# The CloudXR runtime links Vulkan and libbsd at runtime (Isaac Lab docs, cloudxr_teleoperation). CloudXR over the
+# Quest's USB cable (`isaacteleop.cloudxr --usb-local`) also runs adb (adb reverse), coturn (the WebRTC relay) and
+# `ss` from iproute2 (its port checks).
+RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 libbsd0 adb coturn iproute2 \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# rosbags writes each episode as a rosbag2 MCAP without a ROS install (kosha/recorder.py). ruff lints this repo.
+ARG ROSBAGS_VERSION=0.11.11
+ARG RUFF_VERSION=0.17.7
+RUN uv pip install --no-cache "rosbags==${ROSBAGS_VERSION}" "ruff==${RUFF_VERSION}" && \
+    find ${VIRTUAL_ENV} \! -user 1000 -exec chown 1000:1000 {} +
+
+# Isaac Teleop's web client, which `--usb-local` serves to the Quest on https://localhost:8080. isaacteleop 1.4
+# downloads it from nvidia.github.io/IsaacTeleop/..., a 404 since the project was renamed Isaac Capture, so the same
+# release is baked in from the new URL. The hashes are that release's: update them with the version.
+ARG ISAACTELEOP_CLIENT_VERSION=1.4.145
+RUN installed="$(${VIRTUAL_ENV}/bin/python -c 'import importlib.metadata as m; print(m.version("isaacteleop"))')" && \
+    { [ "${installed}" = "${ISAACTELEOP_CLIENT_VERSION}" ] || \
+      { echo "isaacteleop is ${installed}: update ISAACTELEOP_CLIENT_VERSION and the hashes" >&2; exit 1; }; } && \
+    mkdir -p /opt/isaacteleop-client && cd /opt/isaacteleop-client && \
+    for f in index.html bundle.js bundle.emulator.js; do \
+        curl -fsSL -o "$f" "https://nvidia.github.io/IsaacCapture/client/v${ISAACTELEOP_CLIENT_VERSION}/$f" || exit 1; \
+    done && \
+    printf '%s\n' \
+        "3c85813404a84eadab71f84a2332bd92cd1494cee9d206fc2e1cf3bf309aca52  index.html" \
+        "a691f545016ac900a17fffb6f3d356ef608a38367a69559c0f56261eb7146fc2  bundle.js" \
+        "58fc2f1e81e2a439d0c496e691bb430944482d2104a2cf9ec21f51977f1d716b  bundle.emulator.js" | sha256sum -c -
+
+# Mount points of the compose volumes for adb's key (so the Quest's "allow USB debugging" sticks) and ~/.cloudxr
+# (CloudXR's EULA marker, TLS cert and logs). A new named volume copies the owner, so uid 1000 can write them.
+RUN mkdir -p /root/.android /root/.cloudxr && chown 1000:1000 /root/.android /root/.cloudxr
+
+# `isaacpy script.py`: run a script with Isaac Lab's Python and environment.
+RUN printf '#!/bin/sh\nexec /workspace/isaaclab/isaaclab.sh -p "$@"\n' > /usr/local/bin/isaacpy && \
+    chmod 755 /usr/local/bin/isaacpy
+
+ENV ACCEPT_EULA=Y \
+    PRIVACY_CONSENT=Y \
+    PYTHONPATH=/workspace/x \
+    TELEOP_WEB_CLIENT_STATIC_DIR=/opt/isaacteleop-client
+
+USER 1000
+WORKDIR /workspace/x

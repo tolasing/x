@@ -138,6 +138,48 @@ services:
     stdin_open: true
     tty: true
 
+  # Kosha (branch kosha): Isaac Lab 3.0.0 on Isaac Sim 6.2.0 with CloudXR over the Quest's USB cable.
+  # Its own image and volumes: the shader caches of Isaac Sim 6.0.1 (x-base) and 6.2.0 must not mix.
+  #   docker compose -f docker/docker-compose.yaml --profile kosha up -d kosha
+  #   docker exec -it kosha bash
+  kosha:
+    profiles: [ "kosha" ]
+    build:
+      context: ../
+      dockerfile: docker/Dockerfile.kosha
+    image: x-kosha
+    container_name: kosha
+    network_mode: host
+    ipc: host
+    environment:
+      - DISPLAY=${DISPLAY:-:1}
+      - QT_X11_NO_MITSHM=1
+      - NV_CXR_ENABLE_PUSH_DEVICES=0   # Quest controllers, not gloves
+    volumes:
+      - ../:/workspace/x
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      # Shader and kit caches: without them every start recompiles shaders for minutes.
+      - kosha-kit-cache:/isaac-sim/kit/cache
+      - kosha-ov-cache:/root/.cache/ov
+      - kosha-gl-cache:/root/.cache/nvidia/GLCache
+      - kosha-compute-cache:/root/.nv/ComputeCache
+      - kosha-ov-data:/root/.local/share/ov/data
+      - kosha-logs:/root/.nvidia-omniverse/logs
+      # CloudXR over the Quest's USB cable: the USB bus for adb (hot-plug) plus udev, adb's key (the Quest's "allow
+      # USB debugging" sticks), and ~/.cloudxr (EULA marker, TLS cert, logs).
+      - /dev/bus/usb:/dev/bus/usb
+      - /run/udev:/run/udev:ro
+      - kosha-adb:/root/.android
+      - kosha-cloudxr:/root/.cloudxr
+    device_cgroup_rules:
+      - "c 189:* rmw"   # USB devices, for adb
+      - "c 195:* rmw"   # /dev/nvidia*: keeps the GPU across a host `systemctl daemon-reload`
+      - "c 506:* rmw"   # /dev/nvidia-uvm, which CloudXR's CUDA needs. Its major is dynamic: grep nvidia-uvm /proc/devices
+    deploy: *default-x-deploy
+    entrypoint: bash
+    stdin_open: true
+    tty: true
+
 volumes:
   isaac-cache-kit:
   isaac-cache-ov:
@@ -148,3 +190,11 @@ volumes:
   isaac-carb-logs:
   isaac-data:
   isaac-docs:
+  kosha-kit-cache:
+  kosha-ov-cache:
+  kosha-gl-cache:
+  kosha-compute-cache:
+  kosha-ov-data:
+  kosha-logs:
+  kosha-adb:
+  kosha-cloudxr:
