@@ -1,6 +1,7 @@
 # CLAUDE.md
 
-The only doc in this repo besides `SPEC.md`. Branch `kosha`; there is one robot here and nothing else.
+One of three docs in this repo, with `SPEC.md` and `README.md` (the BOM priced in India, at Robokits and Robu). Branch
+`kosha`; there is one robot here and nothing else.
 
 ## What this is
 
@@ -182,6 +183,7 @@ docker exec -it kosha bash                                                     #
 | path | what |
 |---|---|
 | `SPEC.md` | the design, the BOM and cost, and the sim's measurements |
+| `README.md` | the BOM priced in India (₹ incl. GST, Robokits and Robu links) and where it departs from SPEC §10 |
 | `kosha/piper_x.py` | pinned fetch of AgileX's PiPER-X URDF and meshes |
 | `kosha/robot.py` | every dimension and mass (citing SPEC); writes `kosha.urdf`; poses; sensor frames |
 | `kosha/usd.py` | the importer, then drives, springs, friction, finger hulls, solver settings; read back |
