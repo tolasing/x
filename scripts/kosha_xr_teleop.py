@@ -33,14 +33,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from kosha.scene import WORLDS  # noqa: E402
+from kosha.scene import WORLD_NAMES  # noqa: E402
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--check", action="store_true", help="assert the hand/stick/button mapping with no headset")
 mode.add_argument("--feasibility", action="store_true", help="scripted operator, sensors on, one episode; Hz, VRAM")
 parser.add_argument("--record", action="store_true", help="live: sensors on; A/B/X start/save/discard episodes")
-parser.add_argument("--world", default="grid", choices=["grid", *WORLDS])
+parser.add_argument("--world", default="grid", choices=WORLD_NAMES)
 parser.add_argument("--view", default="chase", choices=["chase", "head"])
 parser.add_argument("--window", action="store_true", help="open the Kit window (default: headless)")
 parser.add_argument("--seconds", type=float, default=40.0, help="--feasibility: how long the scripted run lasts")

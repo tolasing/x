@@ -16,7 +16,7 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument("--headless", action="store_true")
 parser.add_argument("--frames", type=int, default=0, help="stop after this many frames (0: until closed)")
 parser.add_argument("--pose", choices=sorted(POSES), default="stow")
-parser.add_argument("--world", default="grid", help="grid, warehouse, office or hospital")
+parser.add_argument("--world", default="grid", help="grid, warehouse, office, hospital or hotel")
 parser.add_argument("--screenshot", type=Path, help="save the last frame as a PNG")
 parser.add_argument("--eye", type=float, nargs=3, default=[2.2, -1.8, 1.6], help="camera position, m")
 parser.add_argument("--target", type=float, nargs=3, default=[0.0, 0.0, 0.7], help="camera target, m")

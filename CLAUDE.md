@@ -25,7 +25,8 @@ Pinned:
 - Isaac Lab **3.0.0** on Isaac Sim **6.2.0**, Python 3.12, PhysX, isaacteleop **1.4.145** (`docker/Dockerfile.kosha`).
 - AgileX `agx_arm_urdf` at `680fa92`, each file by sha256 (`robots/kosha/SOURCE.md`, `kosha/piper_x.py`).
 - The blue grid is vendored byte-identical (`assets/Grid/SOURCE.md`). The driving worlds are NVIDIA's, fetched by
-  URL and checked by md5 and size (`kosha/scene.py` `WORLDS`).
+  URL and checked by md5 and size (`kosha/scene.py` `WORLDS`). `--world hotel` is a lobby built in `kosha/scene.py`
+  from NVIDIA's ArchVis props, pinned the same way (`HOTEL_PROPS`); the build checks each prop's measured size.
 
 **20 DOFs**, always resolved by name:
 
@@ -99,7 +100,7 @@ Then, every time:
 
 ```bash
 adb devices                                            # the Quest is `device`, not `unauthorized`
-scripts/launch_kosha_xr.sh --world warehouse --record  # CloudXR over USB, opens the page, runs the teleop
+scripts/launch_kosha_xr.sh --world hotel --record      # CloudXR over USB, opens the page, runs the teleop
 isaacpy scripts/bag_check.py                           # the newest episode under datasets/kosha/
 ```
 
@@ -184,7 +185,7 @@ docker exec -it kosha bash                                                     #
 | `kosha/piper_x.py` | pinned fetch of AgileX's PiPER-X URDF and meshes |
 | `kosha/robot.py` | every dimension and mass (citing SPEC); writes `kosha.urdf`; poses; sensor frames |
 | `kosha/usd.py` | the importer, then drives, springs, friction, finger hulls, solver settings; read back |
-| `kosha/scene.py` | the grid, the base check's ramps and step, NVIDIA's warehouse, office and hospital |
+| `kosha/scene.py` | the grid, the base check's ramps and step, NVIDIA's warehouse, office and hospital, a hotel lobby |
 | `kosha/app.py` | `start`, `build` (stage, Fabric, World, `KoshaSim`), `run` (exit codes) |
 | `kosha/sim.py` | `KoshaSim`: named DOFs, wheel drives and encoders, loads, CoM, poses, teleports |
 | `kosha/drive.py` | sticks → v/ω → wheel speeds; wheel odometry from quantized counts |
