@@ -1,5 +1,5 @@
 """kosha.urdf -> kosha.usda: Isaac Lab's URDF importer (Isaac Sim 6.2's importer 3.0), then Kosha's physics authored
-into the same file and read back. Needs a running Kit app (isaacpy -m kosha.robot --usd, or any script that calls
+into the same file and read back. Needs a running Kit app (isaacpy scripts/kosha_build.py, or any script that calls
 build_usd() after launching the app).
 
 The importer writes one flat USD (run_asset_transformer off): links nest under /kosha/Geometry, joints sit under

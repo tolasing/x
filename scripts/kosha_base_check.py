@@ -1,15 +1,16 @@
 """Does Kosha's base do what SPEC §5 and §9 say? Every check asserts from measured PhysX state; exit 1 on any FAIL.
 
-    isaacpy scripts/kosha_base_check.py --headless             # ~10 min
+    isaacpy scripts/kosha_base_check.py --headless             # ~1 min
     DISPLAY=:1 isaacpy scripts/kosha_base_check.py             # watch it
 
 1. mass, and the floor's push on each drive wheel at rest (the springs' preload, §5.3);
 2. flat: the speed cap reached at rated torque (§5.2);
 3. ramps: 6 deg at rated torque, 10 deg at rated torque (§5.4);
 4. door thresholds: 10 and 20 mm at peak torque (§5.4);
-5. tipping: the CoM's margin inside the support polygon, arms stowed, ready, and both reaching out sideways
-   holding 1.5 kg (§9.2); braking from the 1.2 m/s cap at 2 m/s^2 (§6.4's controlled stop);
-6. wheel odometry from quantized encoder counts against ground truth, round a 4 m square at teleop speed (§11.3).
+5. tipping: the CoM's margin inside the support polygon, arms stowed, at ready, and reaching 0.60 m forward or
+   to one side holding 1.5 kg (§5.4, §9); braking from the 1.2 m/s cap at 2 m/s^2 (§6.4's controlled stop);
+6. wheel odometry from quantized encoder counts against ground truth, round a 4 m square at teleop speed, with the
+   track calibrated by one spin in place first, as the real robot's is (§7.8, §11.3).
 """
 
 import argparse
@@ -147,14 +148,20 @@ def main() -> int:
         for deg, lane_y in RAMP_LANES_Y.items():
             settle(1.0, x=RAMP_FOOT_X - 1.2, y=lane_y)
             top = ramp_top_m(deg)
-            drive_for(CLIMB_SPEED_M_S, 25.0, WHEEL_RATED_NM, until=lambda top=top: sim.base_pose()[0][2] > top - 0.005)
+            nose_up = [0.0]
+
+            def climbed(top=top, nose_up=nose_up) -> bool:
+                nose_up[0] = max(nose_up[0], -sim.pitch_roll_deg()[0])
+                return sim.base_pose()[0][2] > top - 0.005
+
+            drive_for(CLIMB_SPEED_M_S, 25.0, WHEEL_RATED_NM, until=climbed)
             z = sim.base_pose()[0][2]
-            pitch, _ = sim.pitch_roll_deg()
             loads = sim.wheel_loads()
             check(
                 z > top - 0.01,
-                f"{deg:g} deg ramp at rated torque: base rose {z:.3f} m of {top:.3f} m "
-                f"(pitch {pitch:.1f} deg, wheels {loads['left']:.0f}/{loads['right']:.0f} N)",
+                f"{deg:g} deg ramp at rated torque: base rose {z:.3f} m of {top:.3f} m; nose up at most "
+                f"{nose_up[0]:.1f} deg, {nose_up[0] - deg:+.1f} over the ramp (beyond 0: front casters off it); "
+                f"wheels {loads['left']:.0f}/{loads['right']:.0f} N at the top",
             )
             drive_for(0.0, 3.0, WHEEL_PEAK_NM)
 
@@ -185,19 +192,24 @@ def main() -> int:
                 [CASTER_X_M, -CASTER_Y_M],
             ]
         )
-        reach_out = {s: np.radians([90.0 * (1 if s == "left" else -1), 90.0, -10.0, -80.0, 0.0, 0.0]) for s in SIDES}
+        # Grasp 0.60 m straight out from the arm base at its own height, approach level: kosha/ik.py's answer.
+        reach = np.radians([0.0, 145.7, -70.0, -70.7, 0.0, 0.0])
+        reach_left = reach + np.radians([90.0, 0, 0, 0, 0, 0])
         cases = [
-            ("stowed", "stow", None, 0.0),
-            ("ready", "ready", None, 0.0),
-            ("ready + 1.5 kg each", "ready", None, PAYLOAD_KG),
-            ("both reaching out sideways + 1.5 kg each", "ready", reach_out, PAYLOAD_KG),
+            ("stowed", "stow", {}, 0.0),
+            ("ready", "ready", {}, 0.0),
+            ("ready + 1.5 kg each", "ready", {}, PAYLOAD_KG),
+            ("both reaching 0.60 m forward + 1.5 kg each", "ready", {"left": reach, "right": reach}, PAYLOAD_KG),
+            ("left arm 0.60 m out to the left + 1.5 kg, right stowed", "stow", {"left": reach_left}, PAYLOAD_KG),
         ]
         gripper_kg = {s: float(sim.link_masses()[sim.link_names.index(f"{s}_gripper_base")]) for s in SIDES}
         for label, pose, override, payload in cases:
             settle(0.5, pose=pose, y=-1.5)
             for s in SIDES:
-                sim.set_link_mass(f"{s}_gripper_base", gripper_kg[s] + payload)
-                if override is not None:
+                sim.set_link_mass(
+                    f"{s}_gripper_base", gripper_kg[s] + (payload if pose == "ready" or s in override else 0)
+                )
+                if s in override:
                     sim.arm_targets(s, override[s])
             sim.apply_targets()
             sim.step(seconds(3.0))
@@ -235,17 +247,45 @@ def main() -> int:
             f"worst pitch {worst_pitch:.2f} deg",
         )
 
-    # 6. odometry round a square ---------------------------------------------------------------------------------
+    # 6. odometry: calibrate the track with one spin, then round a square -----------------------------------------
     if "odom" in wanted:
         settle(1.0, x=-3.0, y=-1.5)
-        odom = drive.WheelOdometry()
+        a0 = np.array(sim.wheel_angles())
+        cmd = drive.DiffDrive()
+        turned, last = 0.0, sim.base_yaw()
+        spin_s = 2.0 * math.pi / drive.TELEOP_TURN_RAD_S
+        for k in range(seconds(spin_s + 2.0)):
+            sim.drive_body(*cmd.step(0.0, drive.TELEOP_TURN_RAD_S if k * PHYSICS_DT < spin_s else 0.0, PHYSICS_DT))
+            sim.step()
+            yaw = sim.base_yaw()
+            turned += math.remainder(yaw - last, 2.0 * math.pi)
+            last = yaw
+        da = np.array(sim.wheel_angles()) - a0
+        track = WHEEL_RADIUS_M * (da[1] - da[0]) / turned
+        check(
+            abs(track - drive.SIM_EFFECTIVE_TRACK_M) <= 0.01 * drive.SIM_EFFECTIVE_TRACK_M,
+            f"spinning in place at {drive.TELEOP_TURN_RAD_S} rad/s the base turns {math.degrees(turned):.1f} deg as if "
+            f"its track were {track:.4f} m ({100 * (track / drive.TRACK_M - 1):+.1f}% over {drive.TRACK_M} m); "
+            f"drive.SIM_EFFECTIVE_TRACK_M is {drive.SIM_EFFECTIVE_TRACK_M}",
+        )
+
+        settle(1.0, x=-3.0, y=-1.5)
+        odometries = {"geometric": drive.WheelOdometry(), "calibrated": drive.WheelOdometry(track_m=track)}
         p0, r0 = sim.base_pose()
         yaw0 = math.atan2(r0[1, 0], r0[0, 0])
-        odom.reset(*sim.encoder_counts(), x=float(p0[0]), y=float(p0[1]), yaw=yaw0)
+        for odom in odometries.values():
+            odom.reset(*sim.encoder_counts(), x=float(p0[0]), y=float(p0[1]), yaw=yaw0)
         corners = [p0[:2] + SQUARE_M * np.array(c) for c in ([1, 0], [1, 1], [0, 1], [0, 0])]
         cmd = drive.DiffDrive()
         travelled, last = 0.0, p0[:2].copy()
         control_every = 4  # 60 Hz control, as teleop
+
+        def step_and_count() -> None:
+            sim.step()
+            ticks = sim.encoder_counts()
+            for odom in odometries.values():
+                odom.update(*ticks, PHYSICS_DT)
+
         for corner in corners:
             for k in range(seconds(40.0)):
                 p, r = sim.base_pose()
@@ -259,24 +299,27 @@ def main() -> int:
                     v_t = 0.0 if abs(err) > 0.3 else min(drive.TELEOP_SPEED_M_S, 1.2 * float(np.linalg.norm(to_go)))
                     v, w = cmd.step(v_t, 2.5 * err, PHYSICS_DT * control_every)
                     sim.drive_body(v, w, WHEEL_PEAK_NM)
-                sim.step()
-                odom.update(*sim.encoder_counts(), PHYSICS_DT)
+                step_and_count()
                 travelled += float(np.linalg.norm(p[:2] - last))
                 last = p[:2].copy()
         for _ in range(seconds(2.0)):
             v, w = cmd.step(0.0, 0.0, PHYSICS_DT)
             sim.drive_body(v, w, WHEEL_PEAK_NM)
-            sim.step()
-            odom.update(*sim.encoder_counts(), PHYSICS_DT)
+            step_and_count()
         p, r = sim.base_pose()
         yaw = math.atan2(r[1, 0], r[0, 0])
-        err = float(np.hypot(odom.state.x - p[0], odom.state.y - p[1]))
-        yaw_err = math.degrees(abs(math.atan2(math.sin(odom.state.yaw - yaw), math.cos(odom.state.yaw - yaw))))
-        check(
-            err / travelled <= REQUIRED["odom_drift"] and yaw_err <= REQUIRED["odom_yaw_deg"],
-            f"wheel odometry round a {SQUARE_M:g} m square ({travelled:.1f} m at <= {drive.TELEOP_SPEED_M_S} m/s): "
-            f"ends {100 * err:.1f} cm ({100 * err / travelled:.2f}%/m) and {yaw_err:.2f} deg off ground truth",
-        )
+        for name, odom in odometries.items():
+            err = float(np.hypot(odom.state.x - p[0], odom.state.y - p[1]))
+            yaw_err = math.degrees(abs(math.atan2(math.sin(odom.state.yaw - yaw), math.cos(odom.state.yaw - yaw))))
+            msg = (
+                f"wheel odometry, {name} track {odom.track:.4f} m, round a {SQUARE_M:g} m square ({travelled:.1f} m "
+                f"at <= {drive.TELEOP_SPEED_M_S} m/s): ends {100 * err:.1f} cm ({100 * err / travelled:.2f}%/m) and "
+                f"{yaw_err:.2f} deg off ground truth"
+            )
+            if name == "calibrated":
+                check(err / travelled <= REQUIRED["odom_drift"] and yaw_err <= REQUIRED["odom_yaw_deg"], msg)
+            else:
+                print(f"       {msg}")
 
     print(f"[kosha] base check: {'FAIL' if failures else 'PASS'} ({len(failures)} failed)")
     return 1 if failures else 0

@@ -1,276 +1,199 @@
 # CLAUDE.md
 
-The only doc in this repo. Branch `xplus`; there is one robot here and nothing else.
+The only doc in this repo besides `SPEC.md`. Branch `kosha`; there is one robot here and nothing else.
 
 ## What this is
 
-The **SO-101 Plus** in NVIDIA Isaac Sim, built from the user's design spec
-(*SO-101 Plus — modified LeRobot follower arm*, kept outside the repo). It is a
-two-arm mobile manipulator:
-- two SO-101 arms whose J2/J3 servos are upgraded, with J2/J3 gravity springs;
-- a torso lift and a 5 kg tray;
-- two Waveshare DDSM115 hub wheels and two casters (spec §10).
+**Kosha**: a DIY mobile base with two AgileX PiPER-X arms, for collecting real-world navigation data. No
+off-the-shelf AMR: two ZLTECH 8" hub motors on sprung trailing arms, four casters, a 4040 frame, a 24 V LiFePO4
+pack, a mast with a sensor head (Livox Mid-360 upside down, Orbbec Gemini 335L, three global-shutter cameras), an
+MTi-3 on the chassis, and a Jetson AGX Thor.
 
-It stands alone on Isaac Sim's default blue grid. There is no kitchen, no home and
-no other robot.
+- **`SPEC.md` is the design:** the research, the choices and why, sensor placement, power, the arm mount, the
+  bill of materials and cost, the data format, and every number the sim measured (the **MEASURED** cells).
+- **The code cites SPEC by section** (`§5.2`) for every number it takes from it. A sim-only guess is `ASSUMED_*`.
+- **There is no hardware yet.** The sim is a design check: it moved the shoulder plate, moved the lidar on the head
+  plate and found the odometry's effective track. It does not predict the real robot.
+- **Personal project.** It lives in `tolasing/x` and nowhere else. Commit as the repo's local identity
+  (`tolasing`); push with the `tolasing` gh account.
 
-**There is no physical hardware.** Treat all sim behaviour as illustrative.
+Pinned:
+- Isaac Lab **3.0.0** on Isaac Sim **6.2.0**, Python 3.12, PhysX, isaacteleop **1.4.145** (`docker/Dockerfile.kosha`).
+- AgileX `agx_arm_urdf` at `680fa92`, each file by sha256 (`robots/kosha/SOURCE.md`, `kosha/piper_x.py`).
+- The blue grid is vendored byte-identical (`assets/Grid/SOURCE.md`). The driving worlds are NVIDIA's, fetched by
+  URL and checked by md5 and size (`kosha/scene.py` `WORLDS`).
 
-Pinned: Isaac Sim **6.0.1**, Python **3.12**, PhysX, CPU dynamics.
-- The SO-101 URDF is pinned at `a758567` and by sha256 (`robots/xplus/SOURCE.md`).
-- The grid is vendored byte-identical to Isaac 6.0's (`assets/Grid/SOURCE.md`).
-
-**17 DOFs**, always resolved by name:
+**20 DOFs**, always resolved by name:
 
 | group | joints |
 |---|---|
-| base | `left_wheel`, `right_wheel` (continuous, velocity drives); `front_caster`, `rear_caster` (sprung slides) |
-| torso | `torso_lift` (prismatic, 0–0.40 m) |
-| each arm | `{right,left}_` + LeRobot's `shoulder_pan`, `shoulder_lift`, `elbow_flex`, `wrist_flex`, `wrist_roll`, `gripper` |
+| base | `left_wheel_joint`, `right_wheel_joint` (continuous, velocity drives); `left_suspension`, `right_suspension` (sprung vertical slides) |
+| each arm | `{left,right}_joint1` … `_joint6` (PD drives) |
+| each gripper | `{left,right}_gripper_joint1`, `_gripper_joint2`: each one finger's travel [m]; both are driven |
 
-The spec calls them J1..J5 and Gripper. The right arm sits at −y, with the robot
-facing +x. The arms are the same arm translated, not mirrored, as on a LeRobot
-bimanual. The base is a floating articulation rooted at `chassis`.
+Left is +y and the robot faces +x. `base_link` is on the floor under the drive axle's midpoint. `{side}_grasp` is
+0.12 m out from `{side}_gripper_base`. The sensor frames are SPEC §7.7's. The casters are frictionless balls in the
+base's collision, not joints.
 
-## The servo configurations (`xplus/servos.py`)
+## Build chain
 
-- Seven configs: §7.1's `stock` (all STS3215-C001, no springs) and §7.2's six.
-- **The default is `j3rsbl85_j4sts3250`:** the screenshot's fourth row, with J2
-  and J3 RSBL85-24 and J4 STS3250.
-- Each config carries its spring fraction: 0.9 for §7.2 and 0 for `stock`.
-  `--spring` overrides it.
-- `SPEC_RESULTS` holds the spec's own numbers, for comparison only.
-- The servo loop is §7's: `kp = stall / 3°`.
-  - Damping gives ζ = 0.7 against the joint's own inertia at full extension with
-    an empty hand. With a payload, ζ is lower.
-  - `maxForce` is the stall torque by default. The checks clamp to the rated
-    torque for "continuous" and to stall for "brief".
-- The RSBL rated torques (15 and 28 kg·cm) are the spec's estimates.
-- Dynamixel rated is stall ÷ 3, also the spec's estimate.
+```
+isaacpy -m kosha.piper_x          AgileX URDF + meshes, pinned, into robots/kosha/agx_arm_urdf/   (pure Python)
+isaacpy -m kosha.robot            robots/kosha/derived/kosha.urdf: base, mast, head, two prefixed arms
+isaacpy scripts/kosha_build.py    that URDF through Isaac Lab's importer, Kosha's physics on top, read back
+```
 
-## Two geometries (`xplus/arm.py`), one robot (`xplus/robot.py`)
-
-The Plus brackets have no CAD yet, so the arm is built from boxes. Each servo is a
-box at its datasheet size, and each printed link is a bar.
-
-**`so101` (default).**
-- The kinematics and joint limits are the pinned URDF's exactly.
-- Each link's inertial is the URDF's plus (new servo − 55 g) at the STS3215's
-  centre.
-  - `ASSUMED_URDF_SERVO_MASS_KG`: each URDF link lumps one stock servo.
-  - The STL bounding box was measured centred 0.4 mm from its origin, so a visual
-    origin is the servo centre.
-- The URDF's zero is the calibration pose: upper arm up, forearm forward.
-  `arm.extended` solves the straight, level pose: shoulder +76.0°, elbow −73.8°,
-  wrist −5.0°.
-- Full reach is **0.410 m**. The levers from J2/J3/J4 to the TCP are 41.1, 29.5
-  and 15.9 cm; the spec has 40, 25 and 10.
-
-**`spec`.**
-- The spec's §7 model: J2 → 0.15 → 0.15 → 0.10 m, printed parts 60/50/25/60 g, and
-  the sweep ranges as limits.
-- Beyond the wrist the spec places nothing, so the `ASSUMED_SPEC_*` spots are
-  chosen to reproduce its three hand checks. As measured in PhysX:
-  - J2 holds 11.41 kg·cm of `current` arm (spec: 11.4);
-  - `stock` holds 10.74 (spec: 10.7);
-  - at 500 g, J3 needs 13.0 and J4 5.8 kg·cm (spec: 13.0 and 5.8).
-
-**The robot.**
-- §10.3 gives masses, not dimensions, so every dimension is `ASSUMED_*` in
-  `robot.py`:
-  - chassis 3 kg, battery 0.8, compute 0.3, camera 0.3, column + NEMA 2.0;
-  - lift carriage 1.0;
-  - tray 5.0;
-  - wheels 2 × 0.765.
-- PhysX mass with config 4: 15.875 kg (`so101`) or 15.935 kg (`spec`). With
-  0.5 kg in each hand that is 16.87 kg, against §10.3's ~16.7.
-- **The axle sits under the loaded CoM at ready** (tray full, 0.5 kg in each
-  hand), as §10.4 asks: x = +28 mm (`so101`) or +22 mm (`spec`) from the chassis
-  centre. `build_robot` works it out.
-- **The casters are frictionless balls on sprung slides:** 3000 N/m, 15 N
-  preload, −8/+25 mm travel. §10.4 offers "spring-loaded or height-matched"; this
-  is both. Each simpler version failed a measurement:
-  - **rigid and height-matched:** the four supports are statically
-    indeterminate, and PhysX put 15 N on each drive wheel and ~126 N on the
-    casters;
-  - **a stiff compliant contact** (2×10⁴ N/m, no travel): at the foot of the 8°
-    ramp the front caster lifted the drive wheels off the floor. They spun free
-    at zero torque and the robot stalled 0.51 m up;
-  - **with drive damping:** a PhysX drive's damping eats its spring's static
-    force, by about c × 0.03 m/s. At 500 N·s/m a caster pushed 9.4 N where its
-    spring said 21.7; at 0 the two agree exactly. So the slides are undamped,
-    and the base check ramps every drive command at §10.2's 0.5 m/s².
-- **Chassis clearance is 40 mm.** At 30 mm, the rear edge's 7.5° departure angle
-  dragged at the foot of the 8° ramp.
-- **The arm plates sit 6 cm forward of the crossbar.** Flush with it, the left
-  forearm hit the torso column at +103° of pan, inside the ±110° range
-  (measured).
-- Self-collision is on. `write_robot_usd` filters only box pairs that
-  interpenetrate by construction, tested at q = 0 and at ready. Measured: there
-  are none.
+- On a fresh clone, fetch the arm once (`kosha.piper_x`). `kosha_build.py` writes the URDF itself.
+- **Rerun `kosha_build.py` after pulling and after any change to `kosha/robot.py` or `kosha/usd.py`.** Every other
+  script loads the USD it wrote (`robots/kosha/derived/usd/usd_path.txt`).
+- The USD is not byte-reproducible: the importer writes its temp paths and numbers flattened prototypes in a
+  different order each run. The URDF is.
 
 ## The checks
 
-**`scripts/xplus_check.py`: arms, limits, payload.** It asserts, on config 4:
+Each asserts from measured PhysX state, prints `PASS:`/`FAIL:` lines and exits 1 on any FAIL. The current results
+are in SPEC §5.4, §7.10, §9, §11.3 and §11.4.
 
-| | `so101` | `spec` | spec says |
-|---|---|---|---|
-| continuous (rated, springs 90%) | **0.655 kg, J2** | 0.665 kg, J2 | 0.67, J2 |
-| brief (stall) | **2.04 kg, J2** | 2.09 kg, J2 | 2.09 |
-| 500 g: J2 / J3 / J4 % of rated | 76 / 53 / 56 | 76 / 46 / 36 | 76 / 46 / 36 |
-| TCP sag holding 500 g | 10.4 mm | 8.2 mm | 7.9 mm |
-
-- **Payload sweep.**
-  - It runs on PhysX's own gravity terms: shoulder × elbow × wrist at the spec's
-    10/10/20° steps, ~4,100 poses, plus the extended pose.
-  - The reading is taken once with 1 g in the hand and once with 1.001 kg.
-  - It agrees with the hand model (`Arm.holding_torques`) to 6 mN·m.
-  - **The base is placed level first,** as it is before every hold. On sprung
-    casters the joint-end trials leave the chassis tilted 2.3°. Not re-placed,
-    the sweep disagreed by 158 mN·m and J2 saturated at 0.97×.
-- **Isaac's `get_dof_gravity_compensation_forces` is wrong for a floating base.**
-  It slices the first D columns, but PhysX puts the root's 6 terms first.
-  `RobotSim.gravity` reads the physics view and takes the last D.
-- **Dynamic hold.**
-  - Torque-clamped servos are loaded gradually. They hold 0.97× the limit, and at
-    1.03× the limiting joint alone saturates.
-  - Loaded all at once, the transient alone saturated J2 at 0.97× (measured).
-    The spec's figure is a static capacity, hence the ramp.
-- **Servo torque is PhysX's joint force less the spring.** It is not kp × error.
-  - A held joint's error runs 2–9% above load/kp at 240 Hz. This is the same
-    damping artefact as the casters': PhysX reports a steady joint velocity of
-    about −0.045 rad/s that the damping term sees.
-  - At 960 Hz the error is 2% above load/kp. The sag numbers carry this.
-- **Isaac's `set_dof_positions` also overwrites every position target** with the
-  new positions. Measured: it zeroed the casters' preload. `RobotSim._teleport`
-  puts the targets back.
-- **Joint ends.**
-  - PhysX's limits match the model.
-  - Every joint reaches both ends from ready, with the other arm stowed straight
-    out sideways, and stops there when overdriven by 0.2 rad.
-  - Where every path to an end makes the boxes meet (`robot.limit_trial_start`),
-    the joint must stop where they meet instead. **`so101` elbow +97° stops at
-    ~91.5°**: the folded forearm meets the shoulder bracket. The `stock` config
-    blocks at 93° too, so this is the boxes, not the Plus.
-- **The springs are ideal.** They cancel 90% of the arm's own weight at J2/J3 in
-  every pose, computed from the arm model at the measured pose each step. That is
-  the spec's own assumption; real springs compensate less away from their design
-  pose.
-
-**`scripts/xplus_base_check.py`: §10.2 at §10.3's 16.9 kg.** It asserts:
-
-| | measured | spec (§10.2) |
+| script | what it asserts | time |
 |---|---|---|
-| wheel load at rest | 7.55 / 6.35 kg (right / left); casters 2.97 kg, their preload | 10 kg/wheel rating |
-| flat, rated torque | 0.606 m/s, the rated speed | 0.61 m/s |
-| 8° ramp, rated torque | 16.9 kg climbs; 33.5 kg (1.2× the 27.9 kg torque limit) rolls back | 24.5 kg limit with Crr 0.02 |
-| threshold, peak torque, 16.9 kg | climbs **13.8 mm**, not 14.1 | ~6.2 mm; "10 mm fails" |
-
-- **The wheel load is the force each axle carries plus the wheel's own weight.**
-  It is measured off `get_link_incoming_joint_force`, perpendicular to the axle.
-- **The left/right split is not the model's.** The model puts 6.91 kg on each
-  wheel, and its CoM sits 0.1 mm off centre.
-  - The measured split fits both cylinder contacts sitting ~16 mm toward −y.
-  - That is a contact artefact, not the robot.
-- **PhysX has no rolling resistance.** So its ramp limit is the torque's own
-  (27.9 kg). §10.2's 24.5 kg includes Crr 0.02.
-- **The threshold beats §10.2's estimate by more than 2×.** §10.2 puts all the
-  weight on the wheels and ignores the casters.
-  - Here the sprung front caster climbs first and takes load. The robot also
-    meets the edge moving at 0.15 m/s, not from a standstill.
-  - The measured wheel load alone predicts 7.8 mm. Read 13.8 mm as optimistic.
-- **The step is a kinematic box,** moved to each height in turn.
-- **The ramp and the step sit 4 m to either side,** so the default view shows
-  only the robot.
-
-**`scripts/xplus_view.py`:** only the robot, on the blue grid, physics running.
-- `--pose extended --payload 0.5` holds both arms out.
-- `--headless --frames N` is a smoke run.
-
-## Running it
+| `scripts/kosha_base_check.py --headless [--only mass flat ramp step tip brake odom]` | mass, wheel loads, speed, 6° and 10° ramps, 10 and 20 mm thresholds, tip margins in five arm cases, braking, odometry round a 4 m square | 1 min |
+| `scripts/kosha_sensor_check.py --headless` | lidar self-hits, the floor ring, the blind radius ahead; writes `build/kosha_coverage.png` | 40 s |
+| `scripts/kosha_xr_teleop.py --check` | no headset: recentre gesture, views, each hand moves only its arm, roll, trigger, both sticks, Y park, A/B/X episodes | 40 s |
+| `scripts/kosha_xr_teleop.py --feasibility [--world warehouse]` | a scripted operator, every sensor on, 40 s: control ≥ 30 Hz, peak VRAM ≤ 7 GB; records one episode | ~2 min |
+| `scripts/bag_check.py [episode ...]` | an episode against SPEC §11: topics, rates, stamps, nothing dropped, `/odom` recomputed from the ticks, drift against `/gt/odom` (needs rosbags only) | seconds |
+| `scripts/kosha_view.py --headless --frames 240 --pose ready --screenshot build/kosha_ready.png` | nothing: a smoke run and a picture | 35 s |
 
 ```bash
-cd /workspace/x
-/isaac-sim/python.sh scripts/xplus_check.py --headless --no-render                 # config 4, SO-101 geometry (~6 min)
-/isaac-sim/python.sh scripts/xplus_check.py --headless --no-render --geometry spec # the spec's own model: 0.67 / J2 / 2.09
-/isaac-sim/python.sh scripts/xplus_check.py --headless --no-render --payload-only --config current   # any config, ~2 min
-/isaac-sim/python.sh scripts/xplus_base_check.py --headless --no-render
-DISPLAY=:1 /isaac-sim/python.sh scripts/xplus_view.py --pose extended --payload 0.5   # look at it, in a window
-/isaac-sim/python.sh scripts/xplus_view.py --headless --frames 120 --pose extended --payload 0.5 --screenshot out.png
-/isaac-sim/python.sh -m ruff check . && /isaac-sim/python.sh -m ruff format --check .
+isaacpy -m ruff check . && isaacpy -m ruff format --check .
 ```
 
-Drop `--headless --no-render` to watch a check run in the window.
+## Live in the Quest
+
+Once on the host: a udev rule so the container's adb can open the Quest (Meta's USB vendor id is 2833).
+
+```bash
+echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="2833", MODE="0666"' | sudo tee /etc/udev/rules.d/51-meta-quest.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
+Once on the Quest:
+- turn on developer mode and join Wi-Fi (the browser's WebRTC wants a network interface, though every byte goes
+  over the cable);
+- plug in the cable and accept **Allow USB debugging**, ticking **Always allow**. The key lives in the `kosha-adb`
+  volume, so it sticks.
+
+Once in the container, run CloudXR by hand and accept the Omniverse EULA it asks for in the terminal, then Ctrl-C.
+The marker lives in the `kosha-cloudxr` volume. `launch_kosha_xr.sh` never accepts it for you.
+
+```bash
+isaacpy -m isaacteleop.cloudxr --setup-oob --usb-local \
+    --cloudxr-env-config /workspace/isaaclab/source/isaaclab_teleop/isaaclab_teleop/cloudxrjs-cloudxr.env
+```
+
+Then, every time:
+
+```bash
+adb devices                                            # the Quest is `device`, not `unauthorized`
+scripts/launch_kosha_xr.sh --world warehouse --record  # CloudXR over USB, opens the page, runs the teleop
+isaacpy scripts/bag_check.py                           # the newest episode under datasets/kosha/
+```
+
+- **Put the headset on before CONNECT.** If it is asleep or off your head, the Quest refuses the session.
+- Look ahead and **squeeze both grips** to recentre. The hands move the arms, the trigger closes the gripper, the
+  left stick drives, the right stick turns, Y parks the arms, and A/B/X start/save/discard an episode
+  (`scripts/kosha_xr_teleop.py`'s docstring).
+- Killing the sim mid-stream loses CloudXR's Vulkan device: restart both with `--restart-cloudxr`.
+- If the page won't load, or the sim logs `OpenXR unavailable`, the USB port forwards are stale. Check from the
+  Quest's side with `adb shell "nc -w 2 127.0.0.1 8080 </dev/null && echo ok"`, then run `adb reverse --remove-all`
+  and restart with `--restart-cloudxr`.
+- **Not done yet: a live session in the headset on this branch.** `--check` and `--feasibility` pass, but the
+  stereo stream's own VRAM and frame rate are unmeasured (SPEC §11.4).
 
 ## Docker
 
-Everything here runs in **`x-base`** (Isaac Sim 6.0.1, tagged `x-base-601`).
-- The `x-isaaclab` and `x-curobo` profiles and `docker/verify_curobo.py` were
-  inherited from parol6 and are unused. Their comments still name PAROL6.
-- Devcontainers need the X11 block, or a GUI launch hangs in
-  `omni.kit.renderer.core`.
-- **The GPU (RTX 5050 Laptop, 8 GB) was invisible to Isaac at first.** It
-  logged `CUDA error 100` and NVML 999. Later in the same session it appeared.
-  Every number above is CPU PhysX, which `World()` uses either way. The GPU only
-  renders.
-- **The container's `DISPLAY` said `:0`, but the host's X server was on `:1`**
-  (only `/tmp/.X11-unix/X1` existed). With the wrong display, GLFW fails, Kit
-  runs windowless, and you see nothing. Check `/tmp/.X11-unix` and set
-  `DISPLAY` to match.
-- **One Isaac Sim at a time.** Two at once stalled: the base check sat at
-  12.7 GB RSS on this 22 GB machine while an arm check made no progress.
-- **The Kit GUI logs import errors** from `omni.kit.property.physics` and
-  `omni.physics.physxui`. They come from this container's Isaac install, not
-  the robot, and the viewer runs regardless.
+```bash
+docker build --network host -f docker/Dockerfile.kosha -t x-kosha docker      # or let the devcontainer do it
+docker compose -f docker/docker-compose.yaml --profile kosha up -d kosha
+docker exec -it kosha bash                                                     # WORKDIR /workspace/x
+```
+
+- Or open `.devcontainer/kosha/` in VS Code.
+- `isaacpy` is `isaaclab.sh -p`: the Isaac Lab venv's Python with Kit on its path. Use it for everything.
+- The container runs as uid 1000 with `HOME=/root`, so what it writes on the bind mount belongs to the host user.
+- **A host reboot stops the container** (`Exited (255)`). Bring it back with the `up -d` line above.
+- **The first Isaac Sim 6.2 start compiles RTX shaders.** With empty caches the headless viewer hung there. The
+  `kosha-*-cache` volumes keep the caches. If a fresh volume hangs the same way, seed it from a working Isaac
+  Sim 6.2 cache (kit cache, `ComputeCache`, `GLCache`) rather than wait.
+- **One Isaac process at a time** on this 8 GB GPU.
+- The startup log's `ROS2 Bridge startup failed` and `omni.kit.profiler.window` permission errors are harmless.
+  The recorder writes bags with rosbags and needs no ROS.
+- The `x-isaaclab` and `x-curobo` profiles and `docker/verify_curobo.py` are inherited from older branches and
+  unused here.
+
+## Traps (each was measured)
+
+- **Fabric is on by default** (`kosha.app.build(fabric=True)`). PhysX writes poses to Fabric, which the renderer
+  reads: one physics step took 3.27 ms writing USD and 0.89 ms writing Fabric. USD attributes of moving prims then
+  go stale. Read poses through the articulation (`KoshaSim`), never off the USD prims.
+- **PhysX wraps a continuous joint's position to ±π.** `KoshaSim.wheel_angles()` unwraps it, so it must be read at
+  least every 0.14 s at full speed. `KoshaSim.step()` reads it every physics step. If you step the world yourself
+  (`world.step`), call `sim.wheel_angles()` after each step or the encoder counts alias. A spin read only at its end
+  measured a 0.10 m track.
+- **The effective track is 0.530 m, not the 0.50 m tread** (`drive.SIM_EFFECTIVE_TRACK_M`).
+  - The rigid tyres scrub when the robot pivots, and how much depends on the turn rate: 0.544 m at 0.3 rad/s,
+    0.530 m at 1.0 rad/s.
+  - Round the square, the odometry ended 85 cm and 13.7° off with the tread, and 15 cm and 2.2° off with 0.530.
+  - `drive_body` and the teleop odometry both use it. Wheel-only heading is good to about 3% of the turning, and
+    `bag_check.py` allows that much.
+- **The importer drops `<mimic>`**, so `kosha/usd.py` drives both fingers and the teleop commands both. It also
+  makes one hull per collision mesh, which fills the finger's jaw, so the fingers get a convex decomposition.
+- **Isaac's URDF importer writes angular drive gains per degree.** `kosha/usd.py` converts them, and `_verify` reads
+  every authored value back off the composed file.
+- **Physics sensors go in before `World()`:** pass them to `kosha.app.build(before_reset=...)`.
+- **The lidar is swept.** `kosha.sensors.Lidar` casts each physics step only the rays due in it
+  (`ray_time_offsets`) and gathers a frame over 0.1 s. A static pattern casts all 20,000 rays every step, ~3.5 ms.
+  Toggling the raycast sensor's `enabled` attribute had no effect.
+- **`simulation_app.close()` discards the exit code.** `kosha.app.run` flushes and calls `os._exit(code)`.
 
 ## Conventions
 
-- **Do not write tests unless they are asked for.** A headless check that asserts
-  is an entrypoint mode, not a pytest module.
+- **Do not write tests unless asked.** A headless check that asserts is an entrypoint mode, not a pytest module.
 - **Never commit or push unless asked in the current conversation.**
-- **Resolve DOFs and links by name, never by index.** PhysX orders them
-  breadth-first.
-- **Author everything physics-related before `World()`/`world.reset()`.** That
-  includes every `RigidPrim` probe (`RobotSim` makes them in `__init__`).
-- **Read every authored property back off the composed file** (`robot._verify`).
-- **A change to the robot needs a measured FAIL behind it.** Each `ASSUMED_*`
-  that was changed says what it fixed.
-- **`simulation_app.close()` discards the exit code.** Flush, then
-  `os._exit(code)` instead.
-- **Pin every external dependency**: the commit and sha256 of the URDF, and the
-  vendored grid's hashes.
-- **Measure; do not guess.** Name assumptions `ASSUMED_*`; cite the spec's
-  section for every figure taken from it.
+- **A change to the robot needs a measured FAIL behind it,** and SPEC says what the check found (§7.10 has two).
+- **Resolve DOFs and links by name**, never by index.
+- **Measure, don't guess.** Every figure in SPEC is a datasheet value, a calculation shown in place, an estimate
+  marked as one, or **MEASURED**.
+- **Pin every external dependency** by commit and hash.
+- Throwaway probes go in `build/` (gitignored), which the container can see. Episodes go in `datasets/kosha/`
+  (gitignored), at ~25 MB/s with the sim's cameras.
 
 ## Layout
 
 | path | what |
 |---|---|
-| `xplus/so101.py` | pinned fetch of the SO-101 URDF; joints, inertials, servo spots |
-| `xplus/servos.py` | servo datasheets, the seven configs, the spec's numbers |
-| `xplus/arm.py` | one arm in either geometry: links, joints, mass items, boxes; FK and hand gravity |
-| `xplus/robot.py` | the whole robot as one USD articulation; box-overlap tests; limit-trial starts |
-| `xplus/scene.py` | the stage: the vendored grid, a light, the robot; the base check's ramp and step |
-| `xplus/sim.py` | `RobotSim`: named DOFs, springs every step, payload/clamps at runtime, PhysX gravity |
-| `scripts/xplus_*.py` | the arm check, the base check, the viewer |
-| `assets/Grid/` | Isaac Sim's default blue grid, vendored |
+| `SPEC.md` | the design, the BOM and cost, and the sim's measurements |
+| `kosha/piper_x.py` | pinned fetch of AgileX's PiPER-X URDF and meshes |
+| `kosha/robot.py` | every dimension and mass (citing SPEC); writes `kosha.urdf`; poses; sensor frames |
+| `kosha/usd.py` | the importer, then drives, springs, friction, finger hulls, solver settings; read back |
+| `kosha/scene.py` | the grid, the base check's ramps and step, NVIDIA's warehouse, office and hospital |
+| `kosha/app.py` | `start`, `build` (stage, Fabric, World, `KoshaSim`), `run` (exit codes) |
+| `kosha/sim.py` | `KoshaSim`: named DOFs, wheel drives and encoders, loads, CoM, poses, teleports |
+| `kosha/drive.py` | sticks → v/ω → wheel speeds; wheel odometry from quantized counts |
+| `kosha/ik.py` | Pinocchio CLIK for one arm, base frame to grasp frame |
+| `kosha/xr.py` | Quest controllers and head, recentring, hand following, the XR anchor (from the `xlerobot` branch) |
+| `kosha/sensors.py` | the swept lidar, two IMUs, four cameras |
+| `kosha/recorder.py` | episodes as rosbag2 MCAP with Jazzy types, plus `calibration.yaml` |
+| `kosha/snapshot.py` | headless PNGs through a render product |
+| `scripts/kosha_*.py`, `scripts/bag_check.py` | the build, the checks, the viewer, the teleop |
+| `scripts/launch_kosha_xr.sh` | CloudXR over the USB cable, then the teleop |
+| `docker/Dockerfile.kosha`, `.devcontainer/kosha/` | the image and the devcontainer |
 
-## Known unfinished
+## Not done
 
-- **The Plus brackets are boxes.** Servo boxes are centred where the STS3215 sat.
-  Collisions found with them, such as the elbow's last ~5°, say little about a
-  real bracket.
-- **Backlash is not simulated.** Spec §2.3's geometric tip play is not in the
-  dynamics.
-- **The springs are ideal**, not `k·a·b` springs at 70–80%. Run `--spring 0.75`
-  to see the build target.
-- **The config table is unfinished.** Only config 4 has been run in both
-  geometries. `--payload-only --config X` runs the rest, ~2 min each.
-- **The viewer survives Stop then Play in the GUI** only since its last change.
-  It crashed once on a stopped timeline; the restart path is untested in the
-  window.
-- CI's `pytest` step collects no tests on this branch and exits 5. Ruff flags one
-  long line in the inherited `docker/verify_curobo.py`.
-- **The base's pitch mode is undamped.** On the ramp the robot rocks ±2.5° on
-  its rear caster. Drive damping cannot be used (see the casters), so a real
-  damper is unmodelled.
+- **A live session in the Quest.** Everything before it passes headless; see "Live in the Quest".
+- **Real drivers** (ZLAC8015D ros2_control, `agx_arm_ros`, `livox_ros_driver2`, Orbbec) wait until parts are
+  bought. The recorder already writes their topics.
+- **Nav2, LIO and conversion to a training format** are not on this branch.
+- **The sim's sensors are ideal:** no noise, no rolling shutter, a lidar that hits colliders only and repeats its
+  pattern each frame.
+- CI's `pytest` step collects no tests and exits 5. CI runs only on pushes to `main` and on pull requests.

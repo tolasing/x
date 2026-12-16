@@ -1,7 +1,9 @@
 """Kosha's sensors in the sim, at the SPEC §7 poses (the URDF frames under base_link):
 - a Mid-360-like lidar: a PhysX raycast sensor (isaacsim.sensors.experimental.physics) with 20,000 rays spread over
-  the Mid-360's -7..+52 deg field, mounted upside down like the real one. It hits colliders only, and its pattern is
-  fixed, where the real one never repeats;
+  the Mid-360's -7..+52 deg field, mounted upside down like the real one. Each ray has a time in the 0.1 s frame, so
+  each physics step casts only its own ~1/24 of them (measured: 833 of 20,000 at 240 Hz) and a frame is gathered
+  step by step, with motion in it, as the real one's is. It hits colliders only, and its pattern repeats each frame,
+  where the real one never repeats. Cast all at once, 20,000 rays cost ~3.5 ms a physics step (measured);
 - IMUs at the lidar (the Mid-360's own) and on the chassis (the MTi-3);
 - the four cameras as Replicator render products: RGB everywhere, depth on the front (Gemini 335L).
 Physics sensors must be authored before world.reset(); call Sensors(...) between build_stage and World().
@@ -54,6 +56,12 @@ def mid360_directions(n: int = LIDAR_POINTS_PER_FRAME, fov_deg=LIDAR_FOV_DEG) ->
     return np.stack([r * np.cos(azimuth), r * np.sin(azimuth), z], axis=1)
 
 
+def mid360_time_offsets(n: int = LIDAR_POINTS_PER_FRAME, seed: int = 0) -> np.ndarray:
+    """Each ray's time within a frame [s]. A fixed shuffle, so every physics step casts a sparse sample of the whole
+    field, as the Mid-360's non-repetitive pattern covers its field fast and then fills it in."""
+    return np.random.default_rng(seed).permutation(n) / n / LIDAR_RATE_HZ
+
+
 def camera_rays(spec: CameraSpec, step: int = 8) -> np.ndarray:
     """Unit rays through every ``step``-th pixel of a pinhole camera in its frame (+x ahead, +z up)."""
     width, height = spec.resolution
@@ -63,14 +71,18 @@ def camera_rays(spec: CameraSpec, step: int = 8) -> np.ndarray:
     return rays / np.linalg.norm(rays, axis=1, keepdims=True)
 
 
-def raycaster(path: str, directions: np.ndarray, *, min_range: float, max_range: float, hit_paths: bool):
-    """A PhysX raycast sensor at ``path`` (its parent must be a rigid body or a frame under one)."""
+def raycaster(
+    path: str, directions: np.ndarray, *, min_range: float, max_range: float, hit_paths: bool, time_offsets=None
+):
+    """A PhysX raycast sensor at ``path`` (its parent must be a rigid body or a frame under one). Without
+    ``time_offsets`` every ray is cast every physics step."""
     from isaacsim.sensors.experimental.physics import Raycast, RaycastSensor
 
     authored = Raycast.create(
         path,
         ray_origins=np.zeros_like(directions),
         ray_directions=directions,
+        ray_time_offsets=time_offsets,
         min_range=min_range,
         max_range=max_range,
         output_frame="SENSOR",
@@ -81,19 +93,44 @@ def raycaster(path: str, directions: np.ndarray, *, min_range: float, max_range:
     return RaycastSensor(authored)
 
 
+class Lidar:
+    """The swept Mid-360: collect() after every physics step, take() once a frame."""
+
+    def __init__(self, path: str) -> None:
+        self.sensor = raycaster(
+            path,
+            mid360_directions(),
+            min_range=LIDAR_RANGE_M[0],
+            max_range=LIDAR_RANGE_M[1],
+            hit_paths=False,
+            time_offsets=mid360_time_offsets(),
+        )
+        self._points: list[np.ndarray] = []
+        self._times: list[np.ndarray] = []
+
+    def collect(self, t: float) -> None:
+        """This step's returns, in lidar_link, stamped ``t``."""
+        data = self.sensor.get_data()
+        depths = np.asarray(data["depths"], dtype=np.float32)
+        hit = np.isfinite(depths) & (depths > LIDAR_RANGE_M[0]) & (depths < LIDAR_RANGE_M[1])
+        if hit.any():
+            self._points.append(np.asarray(data["hit_positions"], dtype=np.float32).reshape(-1, 3)[hit])
+            self._times.append(np.full(int(hit.sum()), t))
+
+    def take(self) -> tuple[np.ndarray, np.ndarray]:
+        """Every return since the last take(): (N, 3) points in lidar_link and their times [s]."""
+        if not self._points:
+            return np.zeros((0, 3), np.float32), np.zeros(0)
+        points, times = np.concatenate(self._points), np.concatenate(self._times)
+        self._points, self._times = [], []
+        return points, times
+
+
 class Sensors:
     """Create after build_stage and before World(): physics sensors are authored into the stage."""
 
-    def __init__(self, *, lidar: bool = True, imus: bool = True, cameras=tuple(CAMERAS), hit_paths: bool = False):
-        self.lidar = None
-        if lidar:
-            self.lidar = raycaster(
-                f"{BASE_PRIM}/{LIDAR_FRAME}/mid360",
-                mid360_directions(),
-                min_range=LIDAR_RANGE_M[0],
-                max_range=LIDAR_RANGE_M[1],
-                hit_paths=hit_paths,
-            )
+    def __init__(self, *, lidar: bool = True, imus: bool = True, cameras=tuple(CAMERAS)):
+        self.lidar = Lidar(f"{BASE_PRIM}/{LIDAR_FRAME}/mid360") if lidar else None
         self.imus = {}
         if imus:
             from isaacsim.sensors.experimental.physics import IMU, IMUSensor
@@ -107,17 +144,6 @@ class Sensors:
                     )
                 )
         self.cameras = {name: _Camera(name, CAMERAS[name]) for name in cameras}
-
-    def lidar_points(self) -> tuple[np.ndarray, list[str]]:
-        """The latest scan in lidar_link: (N, 3) hit points of the rays that hit, and their prim paths."""
-        data = self.lidar.get_data()
-        depths = np.asarray(data["depths"], dtype=np.float64)
-        hits = np.asarray(data["hit_positions"], dtype=np.float64).reshape(-1, 3)
-        valid = np.isfinite(depths) & (depths > LIDAR_RANGE_M[0]) & (depths < LIDAR_RANGE_M[1])
-        paths = list(data["hit_prim_paths"]) if data["hit_prim_paths"] is not None else []
-        if paths:
-            paths = [p for p, ok in zip(paths, valid) if ok]
-        return hits[valid], paths
 
     def imu(self, name: str) -> dict:
         return self.imus[name].get_data()

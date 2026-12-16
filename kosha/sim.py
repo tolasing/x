@@ -57,6 +57,9 @@ class KoshaSim:
         self.wheel_idx = {s: self.index[f"{s}_wheel_joint"] for s in SIDES}
         self.suspension_idx = {s: self.index[f"{s}_suspension"] for s in SIDES}
         self.suspension_target = float(self.targets[self.suspension_idx["left"]])
+        q = self.q()
+        self._wheel_raw = {s: float(q[self.wheel_idx[s]]) for s in SIDES}
+        self._wheel_total = dict(self._wheel_raw)
 
     # -- state -------------------------------------------------------------------------------------------------
     def q(self) -> np.ndarray:
@@ -88,8 +91,15 @@ class KoshaSim:
         return pitch, roll
 
     def wheel_angles(self) -> tuple[float, float]:
+        """Each wheel's angle since start, unwrapped. PhysX reports an unlimited revolute joint wrapped to +-pi
+        (the base check measured the odometry 28% off round a square before this), so each read adds the wrapped
+        change since the last one. Read it at least every 0.14 s: half a turn at the motors' 205 rpm."""
         q = self.q()
-        return float(q[self.wheel_idx["left"]]), float(q[self.wheel_idx["right"]])
+        for s in SIDES:
+            raw = float(q[self.wheel_idx[s]])
+            self._wheel_total[s] += math.remainder(raw - self._wheel_raw[s], 2.0 * math.pi)
+            self._wheel_raw[s] = raw
+        return self._wheel_total["left"], self._wheel_total["right"]
 
     def encoder_counts(self) -> tuple[int, int]:
         left, right = self.wheel_angles()
@@ -171,7 +181,9 @@ class KoshaSim:
         self.articulation.set_dof_max_efforts(self.max_efforts)
 
     def drive_body(self, v: float, w: float, max_torque: float = WHEEL_PEAK_NM) -> None:
-        self.drive_wheels(*drive.wheel_speeds(v, w), max_torque=max_torque)
+        """Body speed and yaw rate through the sim's calibrated track: with the geometric one, the teleop check
+        measured the base turning 106 deg where the sticks asked for 115 (the tyres scrub; drive.py)."""
+        self.drive_wheels(*drive.wheel_speeds(v, w, drive.SIM_EFFECTIVE_TRACK_M), max_torque=max_torque)
 
     def place(self, x: float, y: float, yaw: float = 0.0, *, z: float = 0.0, pose: str = "stow") -> None:
         """The whole robot at rest on the floor at (x, y) facing ``yaw``, arms at ``pose``, springs at q = 0."""
@@ -210,6 +222,7 @@ class KoshaSim:
     def step(self, count: int = 1) -> None:
         for _ in range(count):
             self.world.step(render=self.render)
+            self.wheel_angles()  # keep the unwrapped wheel angles current, however long the caller waits
 
 
 # Static load the springs should carry at q = 0 (SPEC §5.3), and what the floor then sees under each wheel.

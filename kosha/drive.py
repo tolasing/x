@@ -15,6 +15,14 @@ TELEOP_TURN_RAD_S = 1.0
 ACCEL_M_S2 = 0.5  # (§5.2)
 ANGULAR_ACCEL_RAD_S2 = 2.0
 STICK_DEADZONE = 0.12
+# The track the odometry must use in the sim, MEASURED by scripts/kosha_base_check.py (odom): spinning in place at
+# TELEOP_TURN_RAD_S, the robot turns as if its wheels were this far apart, not TRACK_M. A rigid 50 mm tyre touches
+# the floor across its width and scrubs when it pivots, so the outer edge sets the turn. Real diff drives show the
+# same, less: the real robot calibrates its own track by driving a measured square (SPEC §7.8).
+# The scrub depends on the turn rate: spun in place the sim turns as if the track were 0.544 m at 0.3 rad/s, 0.539 at
+# 0.5, 0.534 at 0.77 and 0.530 at 1.0, stowed or ready alike (within 0.1%). One track is therefore good to about 3% of
+# the turning, which is the heading budget scripts/bag_check.py allows (SPEC §11.3).
+SIM_EFFECTIVE_TRACK_M = 0.530
 
 
 def stick_to_unit(value: float, deadzone: float = STICK_DEADZONE) -> float:
@@ -26,9 +34,10 @@ def stick_to_unit(value: float, deadzone: float = STICK_DEADZONE) -> float:
     return math.copysign(scaled * scaled, value)
 
 
-def wheel_speeds(v: float, w: float) -> tuple[float, float]:
-    """(left, right) wheel speeds [rad/s] for body speed v [m/s] and yaw rate w [rad/s]. Left is at +y."""
-    half = TRACK_M / 2.0
+def wheel_speeds(v: float, w: float, track_m: float = TRACK_M) -> tuple[float, float]:
+    """(left, right) wheel speeds [rad/s] for body speed v [m/s] and yaw rate w [rad/s]. Left is at +y. Pass the
+    calibrated track, as ros2's diff_drive_controller uses one wheel separation both ways."""
+    half = track_m / 2.0
     return (v - w * half) / WHEEL_RADIUS_M, (v + w * half) / WHEEL_RADIUS_M
 
 
@@ -79,10 +88,22 @@ class WheelOdometry:
     """Dead reckoning from the two encoder counts, as the real driver will: midpoint integration of each count
     delta. Velocities are the deltas over the update interval."""
 
-    def __init__(self, counts_per_rev: int = ENCODER_COUNTS_PER_REV) -> None:
-        self.per_count = 2.0 * math.pi * WHEEL_RADIUS_M / counts_per_rev
+    def __init__(
+        self, counts_per_rev: int = ENCODER_COUNTS_PER_REV, track_m: float = TRACK_M, radius_m: float = WHEEL_RADIUS_M
+    ) -> None:
+        self.counts_per_rev, self.track, self.radius = counts_per_rev, track_m, radius_m
+        self.per_count = 2.0 * math.pi * radius_m / counts_per_rev
         self.state = OdometryState()
         self._last: tuple[int, int] | None = None
+
+    def calibration(self) -> dict:
+        """What recomputing this odometry from the logged ticks needs, for an episode's calibration.yaml (§11.3)."""
+        return {
+            "wheel_radius_m": self.radius,
+            "track_m": self.track,
+            "counts_per_rev": self.counts_per_rev,
+            "start_ticks": list(self._last) if self._last is not None else None,
+        }
 
     def reset(self, left_counts: int, right_counts: int, x: float = 0.0, y: float = 0.0, yaw: float = 0.0) -> None:
         self.state = OdometryState(x, y, yaw)
@@ -95,7 +116,7 @@ class WheelOdometry:
         dl = (left_counts - self._last[0]) * self.per_count
         dr = (right_counts - self._last[1]) * self.per_count
         self._last = (left_counts, right_counts)
-        ds, dyaw = (dl + dr) / 2.0, (dr - dl) / TRACK_M
+        ds, dyaw = (dl + dr) / 2.0, (dr - dl) / self.track
         s = self.state
         mid = s.yaw + dyaw / 2.0
         s.x += ds * math.cos(mid)
