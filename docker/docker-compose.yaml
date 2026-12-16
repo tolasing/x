@@ -174,7 +174,10 @@ services:
     device_cgroup_rules:
       - "c 189:* rmw"   # USB devices, for adb
       - "c 195:* rmw"   # /dev/nvidia*: keeps the GPU across a host `systemctl daemon-reload`
-      - "c 506:* rmw"   # /dev/nvidia-uvm, which CloudXR's CUDA needs. Its major is dynamic: grep nvidia-uvm /proc/devices
+      # /dev/nvidia-uvm, which CloudXR's CUDA needs. Its major is dynamic and differs between hosts: if
+      # `grep nvidia-uvm /proc/devices` is not 506, export NVIDIA_UVM_MAJOR=<it> before `up` (or put it in a .env
+      # next to the compose file you run).
+      - "c ${NVIDIA_UVM_MAJOR:-506}:* rmw"
     deploy: *default-x-deploy
     entrypoint: bash
     stdin_open: true

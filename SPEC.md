@@ -522,11 +522,14 @@ Lidar ~5 MB/s, front RGB-D ~14 MB/s with PNG depth, three JPEG cameras ~12 MB/s:
 - The lidar sweeps as the Mid-360 does: each of a frame's 20,000 rays has a fixed time in the 0.1 s frame, and each
   physics step casts only the rays due in it (~830). Each point keeps its time offset, so a moving robot smears the
   cloud as the real one does, and LIO has to deskew it.
-- Cameras render at 640 × 400 (the real ones 1280 × 800) to leave room for CloudXR on an 8 GB GPU.
+- Cameras render at 640 × 400 (the real ones 1280 × 800) to leave room for CloudXR on an 8 GB GPU. On a bigger GPU,
+  `--camera-res 1280x800` renders the real size and `--xr-resolution 1.0` streams the full stereo render (default
+  ×0.5). Neither is measured yet.
 
 **MEASURED** on an RTX 5050 Laptop GPU (8 GB): with all four cameras and the lidar, the grid world holds **36.6 Hz** of
 control (target ≥ 30) at **2.3 GB** peak VRAM (target ≤ 7 GB). The 40 s episode was 0.95 GB (25 MB/s), with
-nothing dropped. The CloudXR stream to the Quest comes on top of that and has not been measured yet.
+nothing dropped. The CloudXR stream to the Quest comes on top of that and has not been measured yet. The VRAM
+target is the GPU's total less 1.15 GB for that stream (an estimate: 7.0 GB on this card).
 
 ## §12 Risks and open items
 
@@ -544,5 +547,6 @@ nothing dropped. The CloudXR stream to the Quest comes on top of that and has no
 | caster shimmy | 4" casters flutter at speed | ball-bearing swivels, 1.2 m/s cap, a damped swivel if needed |
 | suspension tuning | the 5 kN/m rate and 150 N preload are calculated, not tested | adjustable preload collars on the coil-overs |
 | Isaac sim fidelity | PhysX has no rolling resistance; cylinder contacts; ideal sensors; casters are frictionless balls | treat sim numbers as design checks, not predictions |
-| CloudXR on 8 GB | the sensors leave 5 GB, but the stereo stream is not measured yet (§11.4) | drop camera resolution or the side cameras in the sim if it stutters |
+| CloudXR on 8 GB | the sensors leave 5 GB, but the stereo stream is not measured yet (§11.4) | drop camera resolution or the side cameras in the sim if it stutters; or a GPU over 8 GB |
+| cameras at the real size | at 1280 × 800 the recorder's one writer thread JPEG-encodes 4× the pixels (§11.4) | run `--feasibility --camera-res 1280x800` and `bag_check.py`; if it drops, encode on more threads |
 | encoder resolution | "4096 lines" may be 4096 or 16384 counts/rev | read it off the driver |

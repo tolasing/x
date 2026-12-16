@@ -12,7 +12,7 @@ Physics sensors must be authored before world.reset(); call Sensors(...) between
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -43,6 +43,15 @@ CAMERAS = {
     "rear": CameraSpec("cam_rear_link", 100.0, (640, 400), False),
 }
 HORIZONTAL_APERTURE_MM = 20.955
+
+
+def camera_specs(resolution: tuple[int, int] | None = None) -> dict[str, CameraSpec]:
+    """CAMERAS, each rendered at ``resolution`` (width, height) instead if given. The horizontal field stays; the
+    vertical one follows the aspect, so keep it 16:10."""
+    if resolution is None:
+        return dict(CAMERAS)
+    width, height = (int(v) for v in resolution)
+    return {name: replace(spec, resolution=(width, height)) for name, spec in CAMERAS.items()}
 
 
 def mid360_directions(n: int = LIDAR_POINTS_PER_FRAME, fov_deg=LIDAR_FOV_DEG) -> np.ndarray:
@@ -127,9 +136,11 @@ class Lidar:
 
 
 class Sensors:
-    """Create after build_stage and before World(): physics sensors are authored into the stage."""
+    """Create after build_stage and before World(): physics sensors are authored into the stage. ``cameras`` are
+    names in ``specs`` (default CAMERAS; camera_specs() for another resolution)."""
 
-    def __init__(self, *, lidar: bool = True, imus: bool = True, cameras=tuple(CAMERAS)):
+    def __init__(self, *, lidar: bool = True, imus: bool = True, cameras=tuple(CAMERAS), specs=None):
+        specs = CAMERAS if specs is None else specs
         self.lidar = Lidar(f"{BASE_PRIM}/{LIDAR_FRAME}/mid360") if lidar else None
         self.imus = {}
         if imus:
@@ -143,7 +154,7 @@ class Sensors:
                         orientations=[[1.0, 0.0, 0.0, 0.0]],
                     )
                 )
-        self.cameras = {name: _Camera(name, CAMERAS[name]) for name in cameras}
+        self.cameras = {name: _Camera(name, specs[name]) for name in cameras}
 
     def imu(self, name: str) -> dict:
         return self.imus[name].get_data()

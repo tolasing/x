@@ -5,6 +5,9 @@
                                                              # records one episode; reports Hz and peak VRAM
     scripts/launch_kosha_xr.sh --world warehouse --record    # CloudXR over the USB cable, then this, headless
 
+On a GPU over 8 GB, add `--camera-res 1280x800` (the real cameras' size) and `--xr-resolution 1.0` (the full stereo
+render): the defaults are what fits the 8 GB RTX 5050 (SPEC §11.4). Run --feasibility with them first.
+
 In the headset:
 - look ahead and **squeeze both grips together** to recentre (`kill -USR1 <pid>` does it too);
 - each hand moves the grasp point on its side; turning the hand turns the gripper; the trigger closes it;
@@ -45,6 +48,18 @@ parser.add_argument(
     "--cameras", default="front,left,right,rear", help="with --record or --feasibility: the cameras to render, or none"
 )
 parser.add_argument("--no-lidar", action="store_true", help="with --record or --feasibility: no lidar")
+parser.add_argument(
+    "--camera-res",
+    default="640x400",
+    choices=["640x400", "1280x800"],
+    help="with --record or --feasibility: the cameras' render size; 1280x800 is the real one's, for a GPU over 8 GB",
+)
+parser.add_argument(
+    "--xr-resolution",
+    type=float,
+    default=0.5,  # XLeRobot measured x0.5 usable on the 8 GB RTX 5050
+    help="live: the XR render's resolution multiplier (default 0.5, for 8 GB; 1.0 is the headset's full size)",
+)
 ARGS = parser.parse_args()
 
 from kosha import app  # noqa: E402
@@ -91,7 +106,6 @@ SUBSTEPS = round(CONTROL_DT / PHYSICS_DT)
 CAMERA_EVERY = 2  # control ticks: 30 Hz
 LIDAR_EVERY = 6  # 10 Hz
 RENDER_QUALITY = "performance"  # omni.kit.xr.core preset
-XR_RESOLUTION = 0.5  # XR render resolution multiplier; XLeRobot measured x0.5 usable on the 8 GB RTX 5050
 EYE_FRAME = "cam_front_link"
 VIEWS = {"head": (0.0, 0.0, 0.0), "chase": (-1.0, 0.0, 0.25)}  # off EYE_FRAME, in base_link's axes
 POSITION_SCALE = 1.0  # grasp travel per hand travel
@@ -108,7 +122,10 @@ MAX_JUMP_M = 0.15  # a hand that jumps this far in one tick lost tracking: hold 
 FLOOR_MIN_EYE_M = 0.5  # below this the client is in "local", not "local-floor", space
 CONNECT_RETRY_UPDATES = 120
 REPORT_S = 2.0
-FEASIBILITY = {"min_hz": 30.0, "max_vram_mib": 7000.0}
+FEASIBILITY = {"min_hz": 30.0}
+# --feasibility's peak VRAM must leave this much of the GPU free for CloudXR's stereo encoder, which it does not run.
+# The stream is unmeasured (SPEC §11.4). On the 8 GB RTX 5050 (8151 MiB) this is the 7.0 GB budget measured against.
+ASSUMED_CLOUDXR_HEADROOM_MIB = 1150.0
 CHECK = {
     "head_stage": (0.4, 1.70, -0.3),  # the operator's head in STAGE space, off the play-area centre
     "head_yaw_deg": 35.0,  # and turned, so the recentre has something to undo
@@ -360,8 +377,8 @@ def run_live(teleop: Teleop) -> int:
         for _ in range(CONNECT_RETRY_UPDATES):
             simulation_app.update()
     log(f"XR connect: {message}")
-    session.start_display(RENDER_QUALITY, XR_RESOLUTION)
-    log(f"XR display requested: {RENDER_QUALITY}, resolution x{XR_RESOLUTION}, view {ARGS.view}")
+    session.start_display(RENDER_QUALITY, ARGS.xr_resolution)
+    log(f"XR display requested: {RENDER_QUALITY}, resolution x{ARGS.xr_resolution}, view {ARGS.view}")
 
     gesture, buttons = RecentreGesture(PRESSED), Buttons()
     requested = threading.Event()
@@ -659,8 +676,8 @@ def run_check(teleop: Teleop) -> int:
 # ------------------------------------------------------------------- --feasibility: a scripted operator, sensors on
 def run_feasibility(teleop: Teleop) -> int:
     """Two hands circling and a stick script driving a square of turns, with every sensor recording, rendered at
-    the XR tick. Pass: the control loop holds FEASIBILITY['min_hz'] wall-clock, and VRAM peaks under max_vram_mib
-    (headroom for CloudXR's encoder, which does not run here)."""
+    the XR tick. Pass: the control loop holds FEASIBILITY['min_hz'] wall-clock, and VRAM peaks at least
+    ASSUMED_CLOUDXR_HEADROOM_MIB under the GPU's total (room for CloudXR's encoder, which does not run here)."""
     import torch
 
     head = np.array(CHECK["head_stage"], float)
@@ -700,11 +717,12 @@ def run_feasibility(teleop: Teleop) -> int:
     hz = (ticks - warmup) / (time.monotonic() - t_start)
     saved = teleop.recorder.save(teleop.t)
     peak = max(used)
-    ok = hz >= FEASIBILITY["min_hz"] and peak <= FEASIBILITY["max_vram_mib"]
+    max_vram = total / 2**20 - ASSUMED_CLOUDXR_HEADROOM_MIB
+    ok = hz >= FEASIBILITY["min_hz"] and peak <= max_vram
     print(
         f"{'PASS' if ok else 'FAIL'}: {hz:.1f} Hz control (want >= {FEASIBILITY['min_hz']:g}), peak VRAM "
-        f"{peak:.0f} MiB of {total / 2**20:.0f} (want <= {FEASIBILITY['max_vram_mib']:.0f}), world {ARGS.world}, "
-        f"cameras {list(teleop.sensors.cameras)}, lidar {'on' if teleop.sensors.lidar else 'off'}"
+        f"{peak:.0f} MiB of {total / 2**20:.0f} (want <= {max_vram:.0f}), world {ARGS.world}, "
+        f"cameras {list(teleop.sensors.cameras)} at {ARGS.camera_res}, lidar {'on' if teleop.sensors.lidar else 'off'}"
     )
     print(f"[kosha_xr] episode {saved}: {teleop.recorder.counts}, dropped {teleop.recorder.dropped}")
     print(f"[kosha_xr] feasibility: {'PASS' if ok else 'FAIL'}")
@@ -713,10 +731,11 @@ def run_feasibility(teleop: Teleop) -> int:
 
 def main() -> int:
     from kosha.recorder import Recorder
-    from kosha.sensors import CAMERAS, Sensors
+    from kosha.sensors import CAMERAS, Sensors, camera_specs
 
     sensors = {}
     want_sensors = ARGS.feasibility or (LIVE and ARGS.record)
+    specs = camera_specs(tuple(int(v) for v in ARGS.camera_res.split("x")))
 
     def make_sensors(_stage) -> None:
         if want_sensors:
@@ -724,7 +743,7 @@ def main() -> int:
             unknown = sorted(set(names) - set(CAMERAS))
             if unknown:
                 raise SystemExit(f"--cameras: no camera {unknown}; there are {list(CAMERAS)}")
-            sensors["all"] = Sensors(lidar=not ARGS.no_lidar, cameras=names)
+            sensors["all"] = Sensors(lidar=not ARGS.no_lidar, cameras=names, specs=specs)
 
     world, _stage, sim = app.build(
         simulation_app,
@@ -739,7 +758,7 @@ def main() -> int:
         static = {}
         for frame, (x, y, z, roll, pitch, yaw) in SENSOR_FRAMES.items():
             static[frame] = ("base_link", (x, y, z), Rotation.from_euler("xyz", [roll, pitch, yaw]).as_quat())
-        recorder = Recorder(CAMERAS, static, URDF_PATH.read_text())
+        recorder = Recorder(specs, static, URDF_PATH.read_text())
     teleop = Teleop(world, sim, sensors.get("all"), recorder)
     sim.place(0.0, 0.0, pose="ready")
     teleop.reset()

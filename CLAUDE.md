@@ -59,7 +59,7 @@ are in SPEC §5.4, §7.10, §9, §11.3 and §11.4.
 | `scripts/kosha_base_check.py --headless [--only mass flat ramp step tip brake odom]` | mass, wheel loads, speed, 6° and 10° ramps, 10 and 20 mm thresholds, tip margins in five arm cases, braking, odometry round a 4 m square | 1 min |
 | `scripts/kosha_sensor_check.py --headless` | lidar self-hits, the floor ring, the blind radius ahead; writes `build/kosha_coverage.png` | 40 s |
 | `scripts/kosha_xr_teleop.py --check` | no headset: recentre gesture, views, each hand moves only its arm, roll, trigger, both sticks, Y park, A/B/X episodes | 40 s |
-| `scripts/kosha_xr_teleop.py --feasibility [--world warehouse]` | a scripted operator, every sensor on, 40 s: control ≥ 30 Hz, peak VRAM ≤ 7 GB; records one episode | ~2 min |
+| `scripts/kosha_xr_teleop.py --feasibility [--world warehouse] [--camera-res 1280x800]` | a scripted operator, every sensor on, 40 s: control ≥ 30 Hz, peak VRAM leaves 1.15 GB free for CloudXR (7 GB on the 8 GB card); records one episode | ~2 min |
 | `scripts/bag_check.py [episode ...]` | an episode against SPEC §11: topics, rates, stamps, nothing dropped, `/odom` recomputed from the ticks, drift against `/gt/odom` (needs rosbags only) | seconds |
 | `scripts/kosha_view.py --headless --frames 240 --pose ready --screenshot build/kosha_ready.png` | nothing: a smoke run and a picture | 35 s |
 
@@ -106,6 +106,9 @@ isaacpy scripts/bag_check.py                           # the newest episode unde
 - If the page won't load, or the sim logs `OpenXR unavailable`, the USB port forwards are stale. Check from the
   Quest's side with `adb shell "nc -w 2 127.0.0.1 8080 </dev/null && echo ok"`, then run `adb reverse --remove-all`
   and restart with `--restart-cloudxr`.
+- **On a GPU over 8 GB** the defaults (cameras at 640 × 400, XR render ×0.5) are only what fits the 8 GB card. Run
+  `--feasibility --camera-res 1280x800` there first, then launch with `--camera-res 1280x800 --xr-resolution 1.0`.
+  Neither is measured yet: put what `--feasibility` and `bag_check.py` report in SPEC §11.4.
 - **Not done yet: a live session in the headset on this branch.** `--check` and `--feasibility` pass, but the
   stereo stream's own VRAM and frame rate are unmeasured (SPEC §11.4).
 
@@ -125,6 +128,8 @@ docker exec -it kosha bash                                                     #
   `kosha-*-cache` volumes keep the caches. If a fresh volume hangs the same way, seed it from a working Isaac
   Sim 6.2 cache (kit cache, `ComputeCache`, `GLCache`) rather than wait.
 - **One Isaac process at a time** on this 8 GB GPU.
+- **On another host**, check `grep nvidia-uvm /proc/devices`. Its major is dynamic; if it is not 506, export
+  `NVIDIA_UVM_MAJOR` before `up`, or CloudXR's CUDA can lose `/dev/nvidia-uvm` after a host `systemctl daemon-reload`.
 - The startup log's `ROS2 Bridge startup failed` and `omni.kit.profiler.window` permission errors are harmless.
   The recorder writes bags with rosbags and needs no ROS.
 - The `x-isaaclab` and `x-curobo` profiles and `docker/verify_curobo.py` are inherited from older branches and
