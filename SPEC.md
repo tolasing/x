@@ -6,7 +6,8 @@ is a datasheet figure, a calculation shown in place, or an estimate marked as on
 (`§5.2`) for every number it takes from here.
 
 Kosha is built from parts: two hub motors, a 4040 aluminium frame, a 24 V LiFePO4 pack, a sensor head on a mast,
-two AgileX PiPER-X arms and a Jetson AGX Thor. No off-the-shelf AMR base.
+two AgileX PiPER-X arms and an Intel NUC. No off-the-shelf AMR base. It is a data-collection rig, driven by a person
+(R9).
 
 ```
             side view (x forward)                          top view (x up the page)
@@ -20,7 +21,7 @@ two AgileX PiPER-X arms and a Jetson AGX Thor. No off-the-shelf AMR base.
      0.70  ═╬═══ shoulder plate, two arms upright              │   ┌──────────┐   │
             ║╲ brace                                           │   │ battery  │   │
      0.405 ┌╨──────────────┐ upper deck                        │ ○ └──────────┘ ○ │
-           │ batt  pwr  Thor│ electronics bay                  └───────────────────┘ -0.32
+           │ batt  pwr  NUC │ electronics bay                  └───────────────────┘ -0.32
      0.14  └─○──────█─────○─┘ lower deck = ground clearance        0.42 frame, 0.55 over the wheels
            caster  wheel  caster   (wheel axle at x = 0)
 ```
@@ -31,7 +32,7 @@ two AgileX PiPER-X arms and a Jetson AGX Thor. No off-the-shelf AMR base.
 |---|---|---|
 | R1 | Record indoor navigation data under teleop: forward RGB-D, 360° RGB, wheel odometry, chassis IMU, the operator's command, all time-stamped and calibrated | what SCAND, GND, CODa and MuSoHu log (§2.2), less their lidar (R9) |
 | R2 | Carry two 6-DOF arms (PiPER-X class, 4.5 kg each, 1.5 kg payload) for mobile manipulation | the brief |
-| R3 | Jetson AGX Thor onboard | the brief |
+| R3 | An x86 mini PC onboard (Intel NUC class) that records, runs the drivers and streams the cameras to the operator; nothing runs a model on board | the brief (2026-12-16): a data-collection rig. Was a Jetson AGX Thor (§4) |
 | R4 | Fit a 0.6 m aisle and any door; turn in place | Mobile ALOHA's 0.9 m footprint blocked paths (§2.1) |
 | R5 | Teleop at 0.8 m/s, cap 1.2 m/s (walking pace) | nav data at human speeds |
 | R6 | Climb 1:12 ramps (4.8°) at rated torque with margin; cross 20 mm thresholds | buildings |
@@ -54,7 +55,7 @@ two AgileX PiPER-X arms and a Jetson AGX Thor. No off-the-shelf AMR base.
 | [I2RT FLOW](https://i2rt.com/products/flow-holonomic-base) (off the shelf) | powered casters | not included | Raspberry Pi | — | YAM | $4,999 base; LinearBot from $18,999 | — |
 | [Galaxea R1 / BRS](https://arxiv.org/html/2503.05652v2) (off the shelf) | 3 steered wheels | 48 V 1.68 kWh | Orin | ZED 2, 5 chassis cameras, Mid-360 | torso | — | added a T265 for 200 Hz base velocity |
 
-No published build combines PiPER-X or YAM arms, a home-built base and Jetson Thor.
+None of these pairs PiPER-class arms with a home-built differential-drive base.
 
 ### §2.2 Navigation data rigs
 
@@ -114,24 +115,28 @@ Sources: [PiPER-X](https://www.roboticscenter.ai/store/product/agilex-piper-x),
 
 ## §4 Compute
 
-**Jetson AGX Thor developer kit**, $5,499 since NVIDIA's July 2026 price rise (was $3,499)
-([NVIDIA FAQ](https://developer.nvidia.com/embedded/faq),
-[CNX](https://www.cnx-software.com/2026/07/22/nvidia-increases-the-price-of-jetson-modules-and-devkits-by-up-to-101/)).
+**ASUS NUC 14 Pro**, Core Ultra 5 125H, slim barebone RNUC14RVKU5 (Intel's NUC line, built by ASUS since 2023),
+~$660 ([Newegg](https://www.newegg.com/asus-barebone-systems-mini-pc-intel-core-ultra-5-rnuc14rvku500000i/p/2SW-000N-00091)),
+with 32 GB of DDR5 and a 2 TB NVMe.
 
-- T5000: 14-core Neoverse-V3AE, 128 GB LPDDR5X, 2070 FP4 TFLOPS sparse, **40–130 W**
-  ([NVIDIA](https://www.nvidia.com/en-us/autonomous-machines/embedded-systems/jetson-thor/)).
-- Power in: Micro-Fit DC **9–28 V, ≤ 8 A**, or two USB-C PD 140 W
-  ([user guide](https://docs.nvidia.com/jetson/agx-thor-devkit/user-guide/latest/hardware_layout.html)). A full 8S
-  LiFePO4 pack is 29.2 V, above 28 V, so Thor runs from a regulated 24 V rail (§6.2).
-- I/O: 2× USB-A 3.2 Gen2, 2× USB-C 5 Gbps, one 5GbE RJ45, one QSFP28, a CAN header. **No CSI or GMSL**: cameras
-  must be USB or Ethernet
-  ([Stereolabs](https://support.stereolabs.com/hc/en-us/articles/36125536933015-Can-I-use-the-ZED-X-GMSL2-cameras-with-the-NVIDIA-Jetson-AGX-Thor-development-kit)).
-- Software: JetPack 7.2.2 (Ubuntu 24.04), ROS 2 Jazzy from apt. **Stay on Isaac ROS 4.6**: 5.0 moved to ROS 2
-  Lyrical ([releases](https://nvidia-isaac-ros.github.io/releases/index.html)).
+Kosha is a data-collection rig under teleop (R3, R9): the computer records, runs the drivers and streams the cameras to
+the operator. Nothing runs a model on board, so a GPU computer buys nothing.
+- Core Ultra 5 125H: 14 cores, Intel Arc graphics with Quick Sync to encode the operator's video; cTDP 40 W
+  ([ASUS](https://www.asus.com/us/displays-desktops/nucs/nuc-mini-pcs/asus-nuc-14-pro/techspec/)).
+- Power in: **19 V DC** (its adapter is 19 V, 120 W); ASUS states no wider range. A 24 → 19 V step-down on the compute
+  rail feeds it (§6.2).
+- I/O: front 1× USB 3.2 Gen2x2 Type-C, 2× USB 3.2 Gen2 Type-A; rear 2× Thunderbolt 4, 1× USB 3.2 Gen2 Type-A,
+  1× USB 2.0; one 2.5GbE RJ45. With the powered hub that is room for the Gemini 335L, three UVC cameras, the MTi-3
+  and three USB-CAN adapters (the base's, and one in each arm's box). **No CAN and no GPIO**: CAN goes through those
+  adapters, and the e-stop's state through a Raspberry Pi Pico on USB (§6.4).
+- Software: Ubuntu 24.04 and ROS 2 Jazzy from apt, on x86.
+- Size and weight: 117 × 112 × 37 mm, 0.50 kg (the tall version, 54 mm, adds a 2.5" bay Kosha does not need).
 - Storage: a 2 TB NVMe. The data rate (§11.2) is ~25–40 MB/s, ~90–145 GB per hour: 14–22 h per drive.
-- **Cheaper:** teleop only (R9) asks of the computer just recording, the camera drivers and the stream to the
-  operator. The AGX Orin 64GB developer kit ($3,499) runs the same Jazzy stack for that. The T4000 module ($2,999 at
-  1k units) has no NVIDIA developer kit. Thor stays because the brief names it (R3).
+- The **NUC 15 Pro** (Core Ultra 200H) is the same box, ports and 19 V input
+  ([ASUS](https://www.asus.com/us/displays-desktops/nucs/nuc-mini-pcs/asus-nuc-15-pro/techspec/)): buy whichever is
+  cheaper. Barebone prices vary widely by retailer (€300 in Germany, $660–760 in the US in late 2026).
+- **Was a Jetson AGX Thor** developer kit ($5,499): it pays off only when models run on board, which a teleop rig
+  never does.
 
 ## §5 Chassis and drive
 
@@ -141,7 +146,7 @@ All coordinates are in `base_link`: on the floor under the midpoint of the drive
 
 | part | where | |
 |---|---|---|
-| frame | 4040 extrusion, 0.64 × 0.42 m outer; 5 mm aluminium lower deck at z 0.140–0.145; four 4040 posts; 3 mm upper deck at 0.405 | the bay holds the battery, power and Thor |
+| frame | 4040 extrusion, 0.64 × 0.42 m outer; 5 mm aluminium lower deck at z 0.140–0.145; four 4040 posts; 3 mm upper deck at 0.405 | the bay holds the battery, power and the NUC |
 | drive wheels | ZLTECH 8" hub motors, axle at x = 0, tread y = ±0.25 (track 0.50 m) | **0.55 m wide** over the tyres |
 | casters | four 4" × 2" polyurethane swivel casters, swivel axes at x ±0.26, y ±0.15 | bolted under the lower deck; ground clearance **0.140 m** |
 | mast | 4040 at x = −0.10, from the lower frame to 1.25 m, two diagonal braces to the rear frame | |
@@ -162,18 +167,19 @@ All coordinates are in `base_link`: on the floor under the midpoint of the drive
 198 mm tyre, 4096-line encoder ([aifitlab](https://aifitlab.com/products/zhongling-zllg80-asm250-4096-v2-02-motor)).
 **1× ZLAC8015D** dual driver: 24–48 V, 15 A continuous / 30 A peak per channel, CANopen (500 kbit/s default) and
 RS485 ([manual](https://fabacademy.org/2025/labs/rwanda/students/reginald-itiseng/Final_Project/motor%20driver%20data%20sheets/ZLAC8015D_help.pdf)).
-On CAN to Thor; a ros2_control interface exists in [zlac_ros2](https://github.com/JosefGst/zlac_ros2).
+On CAN to the NUC through a USB-CAN adapter; a ros2_control interface exists in
+[zlac_ros2](https://github.com/JosefGst/zlac_ros2).
 
-With r = 0.099 m and the robot at 58.2 kg (§9), 61.2 kg with 1.5 kg in each hand:
+With r = 0.099 m and the robot at 57.2 kg (§9), 60.2 kg with 1.5 kg in each hand:
 
 | | calculation | result |
 |---|---|---|
 | top speed | 205 rpm × 2π × 0.099 / 60 | 2.13 m/s (1.66 at rated rpm) |
 | software cap / teleop | | **1.2 m/s / 0.8 m/s** |
 | thrust at rated torque | 2 × 6 / 0.099 | 121 N |
-| steepest climb at rated torque, Crr 0.02 | sin θ = (121 − 0.02 W) / W, W = 61.2 × 9.81 | **10.5°** (11.1° empty) |
+| steepest climb at rated torque, Crr 0.02 | sin θ = (121 − 0.02 W) / W, W = 60.2 × 9.81 | **10.7°** (11.3° empty) |
 | thrust at peak torque | 2 × 18 / 0.099 | 364 N: traction-limited (§5.3) |
-| acceleration at rated torque | 121 / 58.2 | 2.1 m/s²; commanded 0.5 |
+| acceleration at rated torque | 121 / 57.2 | 2.1 m/s²; commanded 0.5 |
 | encoder | 2π × 0.099 / 4096 | 0.15 mm per count. At 50 Hz and 0.1 m/s, 13 counts a sample (AhaRobot's 64 CPR gave 0.2) |
 
 "4096 lines" may mean 16,384 counts per rev after quadrature; the sim and this table take the coarser reading.
@@ -190,7 +196,7 @@ press on the floor with the springs' force, whatever the floor does, and the cas
 | wheel rate | 5,000 N/m at the wheel | e.g. a 20 N/mm coil-over at a 0.5 motion ratio |
 | preload at ride height | 150 N per wheel (30 mm pre-compression) | |
 | travel | 25 mm droop, 20 mm bump | |
-| floor load per drive wheel | 150 N + wheel and arm (5.1 kg) = **200 N**; 400 of 571 N on the drive wheels | traction 0.75 × 400 = 300 N > the 121 N rated thrust |
+| floor load per drive wheel | 150 N + wheel and arm (5.1 kg) = **200 N**; 400 of 561 N on the drive wheels | traction 0.75 × 400 = 300 N > the 121 N rated thrust |
 | over a 10 mm bump under one caster | the axle drops ≲ 5 mm: load −25 N | still 175 N |
 | damping | ζ ≈ 0.3 on the 5.1 kg unsprung mass, 90 N·s/m | the coil-over's damper |
 
@@ -198,12 +204,13 @@ The sim models each trailing arm as a vertical slide with a PD drive whose targe
 
 ### §5.4 Checks in the sim (`scripts/kosha_base_check.py`)
 
-Measured with the Mid-360 still on the head: 0.265 kg at 1.38 m, 0.5% of the mass. Dropping it (§7.2) moves the CoM
-5 mm down (§9) and changes no collider, so the margins below should hardly move; rerun the check to confirm.
+Measured with a Mid-360 on the head and a Jetson Thor in the bay. Since then the robot is 1.3 kg lighter (§4, §7.2)
+and its CoM 5 mm further back and 2 mm lower (§9). No collider changed, so the margins below should hardly move;
+rerun the check to confirm.
 
 | check | target | **MEASURED** |
 |---|---|---|
-| mass in PhysX | 58.16 kg (§9) | **58.42 kg** with the lidar; rerun |
+| mass in PhysX | 57.16 kg (§9) | **58.42 kg** with the lidar and Thor; rerun |
 | floor load per drive wheel at rest | 200 N ± 10% | **200 / 200 N**; the casters carry 174 of 573 N (70% on the drive wheels) |
 | flat, rated torque | 1.2 m/s cap ± 3% | **1.200 m/s** (116 rpm) |
 | 6° ramp, rated torque | climbs | **climbs**; nose up 7.2° at most (+1.2° over the ramp) |
@@ -231,8 +238,8 @@ Measured with the Mid-360 still on the head: 0.265 kg at 1.38 m, 0.5% of the mas
 ### §6.1 Battery
 
 **24 V (8S) LiFePO4, 50 Ah, 1.28 kWh**, ~11 kg, across the rear of the bay as the counterweight.
-- 24 V rather than 48 V: the ZLAC8015D, the arms (24 V) and Thor's regulated input all sit on one 24 V system; one
-  converter type serves every rail.
+- 24 V rather than 48 V: the ZLAC8015D and the arms (24 V) sit on one 24 V system; one converter type serves every
+  rail, and the NUC's 19 V comes off the compute rail through a step-down.
 - **BMS ≥ 60 A continuous, ≥ 100 A for 5 s.** Many retail 24 V 50 Ah packs ship with a 30–50 A BMS (the VEVOR one
   is 30 A); check before buying, or build an 8S pack on a JBD 100 A BMS.
 - **Victron SmartShunt 500 A** for state of charge over VE.Direct (the retail packs only report over Bluetooth).
@@ -244,13 +251,13 @@ Measured with the Mid-360 still on the head: 0.265 kg at 1.38 m, 0.5% of the mas
  battery 20–29.2 V ── ANL 80 A ── SmartShunt ── key switch ─┬─ precharge 50 Ω / 10 W ─┐
                                                             └─ contactor SW80 (NO) ───┴── 30 A ── ZLAC8015D ── hub motors
                                                             │       coil ← e-stop chain (NC) via 1 s time-delay relay
-                                                            ├─ 10 A ── DDR-240B-24 ─ 24 V 10 A ─ Thor, USB hub, router
+                                                            ├─ 10 A ── DDR-240B-24 ─ 24 V 10 A ─ 24→19 V ─ NUC; USB hub, router
                                                             ├─ 10 A ── DDR-240B-24 ─ 24 V 10 A ─ left PiPER-X
                                                             └─ 10 A ── DDR-240B-24 ─ 24 V 10 A ─ right PiPER-X
 ```
 
 - **Three regulated rails** (Mean Well DDR-240B-24, 16.8–33.6 V in, 24 V 10 A out,
-  [$101](https://bravoelectro.com/ddr-240b-24.html)): Thor and the sensors on one, each arm on its own. Motor
+  [$101](https://bravoelectro.com/ddr-240b-24.html)): the NUC and the sensors on one, each arm on its own. Motor
   transients never reach the compute, and a stalled arm cannot brown out the other.
 - **The drive runs on the raw pack** behind a contactor
   ([Albright SW80, $55](https://liftsplus.com/products/contactor-24v-al-sw80-24)), with a precharge resistor across it
@@ -260,22 +267,24 @@ Measured with the Mid-360 still on the head: 0.265 kg at 1.38 m, 0.5% of the mas
 
 | load | average W | peak W |
 |---|---|---|
-| Jetson AGX Thor | 60 | 130 |
+| ASUS NUC 14 Pro, recording and encoding (average an estimate) | 25 | 120 (its adapter) |
 | Gemini 335L, 3 USB cameras, MTi-3, USB hub, router, NVMe | 20 | 30 |
 | two PiPER-X | 80 | 240 |
 | drive (stop-and-go at ≤ 0.8 m/s, a session average; estimate) | 50 | 1,440 (2 × 30 A × 24 V) |
 | converter losses (~8%) | 15 | |
-| **total** | **~225** | **~1,840 (77 A)** |
+| **total** | **~190** | **~1,830 (76 A)** |
 
-Usable energy 1.28 kWh × 0.9 = 1.15 kWh: **~5.1 h at 225 W, 3.8 h at a conservative 300 W** (R7).
+Usable energy 1.28 kWh × 0.9 = 1.15 kWh: **~6 h at 190 W, 3.8 h at a conservative 300 W** (R7).
 
 ### §6.4 Safety
 
 - **E-stop:** two Schneider XB5AS8442 mushrooms (top deck and operator side,
   [€25](https://www.buerklin.com/en/p/schneider-electric/emergency-stop/xb5as8442/05P3304)) in one NC chain. It is a
-  **controlled stop** (IEC 60204-1 category 1): the chain also goes to a Thor GPIO and the ZLAC's enable input, the
-  driver ramps the wheels down at 2 m/s² (§5.4 checks this), and a 1 s time-delay relay then drops the contactor. The
-  hub motors have no brakes: cutting their power at speed would let the robot coast.
+  **controlled stop** (IEC 60204-1 category 1): the chain also goes to the ZLAC's enable input, the driver ramps the
+  wheels down at 2 m/s² (§5.4 checks this), and a 1 s time-delay relay then drops the contactor. The hub motors have
+  no brakes: cutting their power at speed would let the robot coast.
+- The NUC has no GPIO, so a Raspberry Pi Pico on USB reads the chain and tells the software, which stops the arms
+  and marks the episode.
 - Compute stays powered on e-stop, so the bag is closed cleanly.
 - **The arms keep power on e-stop** and are stopped by software (PiPER-X has no published brakes: unpowered, they fall
   onto whatever they hold). Open item §12.
@@ -311,7 +320,7 @@ plate came down to 0.70 m (§7.10). Cheaper: Unitree L2 ($419).
 ### §7.3 Front RGB-D: Orbbec Gemini 335L on the plate's front edge, 25° down
 
 [Gemini 335L](https://store.orbbec.com/products/gemini-335l): global-shutter stereo depth and RGB, depth 90° × 65°,
-USB 3, $359. OrbbecSDK_v2 lists Jetson Thor as tested; OrbbecSDK_ROS2 supports Jazzy.
+USB 3, $359. OrbbecSDK_v2 runs on x86 Linux; OrbbecSDK_ROS2 supports Jazzy.
 - At z = 1.445 m pitched 25° down, its view spans 57.5° below the horizon to 7.5° above: the floor from **0.92 m**
   ahead of the camera (1.0 m from the axle), to the horizon. That is the forward image nav models use, the operator's
   main view, and with no lidar (§7.2) the robot's only depth.
@@ -354,7 +363,7 @@ Camera frames look along +x with +z up (positive pitch is down); the recorder ad
 
 ### §7.8 Time sync and calibration
 
-- Every sensor is on USB or CAN and stamped by its driver on Thor's clock; with no lidar there is no PTP to run.
+- Every sensor is on USB or CAN and stamped by its driver on the NUC's clock; with no lidar there is no PTP to run.
   Every message also gets its **arrival time**, as Pixel does, so the offset of each stream can be measured
   afterwards.
 - Calibration: camera intrinsics and camera–IMU extrinsics (Kalibr), wheel radius and effective track by driving a
@@ -421,7 +430,7 @@ Drive with the arms stowed.
 |---|---|---|
 | frame, decks, posts, mounts, wiring | 13.0 | across the bay |
 | battery | 11.0 | −0.21, 0.25 |
-| Thor | 1.6 | +0.20, 0.17 |
+| ASUS NUC 14 Pro (slim) and its 19 V converter | 0.6 | +0.20, 0.16 |
 | power electronics | 4.0 | +0.03, 0.20 |
 | casters (4) | 2.8 | corners |
 | mast, braces, post | 2.65 | −0.10 |
@@ -429,12 +438,12 @@ Drive with the arms stowed.
 | shoulder plate and clamps | 1.8 | 0.70 |
 | hub motors (2) and trailing arms (2) | 10.2 | 0, 0.10 |
 | PiPER-X with gripper (2) | 9.7 | |
-| **total** | **58.2** (58.16) | CoM at rest, stowed: **MEASURED** with the lidar x −0.048, y 0.000, z 0.359 m; without it x −0.048, z 0.354 (calculated) |
+| **total** | **57.2** (57.16) | CoM at rest, stowed: **MEASURED** with the lidar and Thor x −0.048, y 0.000, z 0.359 m; now x −0.053, z 0.357 (calculated) |
 
-Masses are estimates from datasheets where they exist (battery, Thor, arms, motors, the Mid-360) and from the
-material otherwise. The CoM sits 48 mm behind the axle with the arms stowed (the battery's counterweight), and, as
-measured with the lidar, moves to −0.032 at ready, −0.019 with 1.5 kg in each hand and +0.019 with both arms reaching
-0.60 m forward (§5.4).
+Masses are estimates from datasheets where they exist (battery, NUC, arms, motors, the Mid-360) and from the
+material otherwise. The CoM sits ~50 mm behind the axle with the arms stowed (the battery's counterweight), and, as
+measured with the lidar and Thor, moves to −0.032 at ready, −0.019 with 1.5 kg in each hand and +0.019 with both arms
+reaching 0.60 m forward (§5.4).
 
 ## §10 Bill of materials
 
@@ -463,23 +472,25 @@ measured with the lidar, moves to −0.032 at ready, −0.019 with 1.5 kg in eac
 | Xsens MTi-3 dev kit (chassis IMU) | 1 | $417 | $417 | [Arrow](https://www.arrow.com/en/products/mti-3-5a-dk/xsens-technologies-bv) |
 | powered USB 3 hub, cables, printed mounts | | | $80 | estimate |
 | **sensors** (no lidar: teleop only, §7.2; it was a $979 Mid-360) | | | **$1,141** | |
-| Jetson AGX Thor developer kit | 1 | $5,499 | $5,499 | [NVIDIA](https://developer.nvidia.com/embedded/faq) |
+| ASUS NUC 14 Pro, Core Ultra 5 125H, slim barebone | 1 | $660 | $660 | [Newegg](https://www.newegg.com/asus-barebone-systems-mini-pc-intel-core-ultra-5-rnuc14rvku500000i/p/2SW-000N-00091) |
+| 32 GB DDR5-5600 SO-DIMM (2 × 16 GB) | 1 | $150 | $150 | estimate |
 | 2 TB NVMe | 1 | $150 | $150 | estimate |
+| 24 → 19 V step-down, ≥ 8 A, for the NUC | 1 | $25 | $25 | estimate |
+| Raspberry Pi Pico: the e-stop chain's state on USB | 1 | $5 | $5 | estimate |
 | travel router for the teleop link | 1 | $60 | $60 | estimate |
-| **compute** | | | **$5,709** | |
+| **compute** (it was a $5,499 Jetson AGX Thor, §4) | | | **$1,050** | |
 | AgileX PiPER-X with gripper | 2 | $1,999 list / $4,250 | $3,998 / $8,500 | [AgileX](https://global.agilex.ai/collections/all), [distributor](https://www.roboticscenter.ai/store/product/agilex-piper-x) |
-| **total** | | | **$13,160 at list / $17,662 from a distributor** | |
+| **total** | | | **$8,501 at list / $13,003 from a distributor** | |
 
 | tier | what | cost |
 |---|---|---|
-| nav-data rig, Orin | base, sensors, AGX Orin 64GB dev kit ($3,499, §4), no arms | **$7,162** |
-| nav-data rig, Thor | base, sensors, Thor, no arms | $9,162 |
-| Kosha | + 2× PiPER-X at list (or PiPER) | **$13,160** |
-| Kosha, arms from a distributor | | $17,662 |
+| nav-data rig | base, sensors, NUC, no arms | **$4,503** |
+| Kosha | + 2× PiPER-X at list (or PiPER) | **$8,501** |
+| Kosha, arms from a distributor | | $13,003 |
 
 For comparison: YOR $9,207 (with a Raspberry Pi as compute), Pixel < $15k, I2RT FLOW base alone $4,999 (no battery)
-and LinearBot from $18,999, Mobile ALOHA $31.8k. Thor is 42% of Kosha's cost; the base itself is $2.3k and the
-sensors $1.1k. Teleop only (R9), Thor is the largest saving left: the Orin tier does the same job (§4).
+and LinearBot from $18,999, Mobile ALOHA $31.8k. The arms are now 47% of Kosha's cost; the base is $2.3k, the sensors
+$1.1k and the computer $1.1k.
 
 ## §11 Data format
 
@@ -507,7 +518,8 @@ Front RGB-D ~14 MB/s with PNG depth, three JPEG cameras ~12 MB/s: ~25–40 MB/s,
 
 ### §11.3 Stamps and odometry
 
-- `header.stamp` is the sensor's time, from its driver; the bag's log time is the arrival time on Thor. Both are kept.
+- `header.stamp` is the sensor's time, from its driver; the bag's log time is the arrival time on the NUC. Both are
+  kept.
 - `/odom` integrates the logged ticks with the calibrated radius and track. The episode's `calibration.yaml` keeps
   the radius, track, counts per rev and the ticks at the start, so `/odom` can be recomputed offline, or with a
   better track later. `scripts/bag_check.py` reruns it and requires an exact match (**MEASURED**: 4e-16 m worst over
@@ -544,6 +556,7 @@ is the GPU's total less 1.15 GB for that stream (an estimate: 7.0 GB on this car
 | battery BMS | 30–50 A BMS trips on drive peaks | choose ≥ 60 A, or limit the ZLAC current |
 | side camera lens | stock 70° leaves gaps | wide M12 lens; or a fourth side camera |
 | near-field blind zone | no camera sees the floor within 1.03 m ahead of the axle (§7.10), nor close beside and behind it: the operator drives blind there | stowed arms keep the front clear; drive slowly near people; phase-2 $80 bumper lidar (§7.9) |
+| a consumer mini PC on a robot | the NUC's SO-DIMMs and fan take the floor's vibration, in a closed bay | rubber mounts, NVMe only, a vent in the bay; check `bag_check.py` for dropped messages after the first rough floor |
 | no ground-truth trajectory | with no lidar there is no LIO; wheels + IMU drift (§7.2, §11.3) | MTi-3 yaw rate in the EKF; VIO offline from the front camera; the Mid-360 back if a dataset needs it |
 | front camera and the hands | the head camera does not see the hands at ready (§7.10) | phase-2 wrist cameras before recording manipulation |
 | 10° ramps | the front casters lift under drive torque (§5.4) | drive ramps slowly; check the trailing arm's anti-squat on the real one |

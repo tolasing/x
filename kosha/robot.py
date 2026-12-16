@@ -100,7 +100,8 @@ CHASSIS_ITEMS = [
     ("frame_posts", 1.30, (0.64, 0.42, 0.217), (0.0, 0.0, 0.2935)),  # 4 corner posts
     ("deck_upper", 2.18, (0.64, 0.42, 0.003), (0.0, 0.0, 0.4035)),  # 3 mm aluminium
     ("battery", 11.0, (0.172, 0.33, 0.215), (-0.214, 0.0, 0.2525)),  # 24 V 50 Ah LiFePO4, across the rear (§6)
-    ("thor", 1.60, (0.112, 0.243, 0.057), (0.20, 0.0, 0.1735)),  # Jetson AGX Thor dev kit (§4)
+    # ASUS NUC 14 Pro, slim: 0.50 kg, 117 x 112 x 37 mm (§4); with its 24 -> 19 V converter, ~0.1 kg (estimate)
+    ("nuc", 0.60, (0.117, 0.112, 0.037), (0.20, 0.0, 0.1635)),
     ("power", 4.00, (0.15, 0.30, 0.10), (0.03, 0.0, 0.195)),  # ZLAC8015D, 3x DDR-240B-24, contactor, fuses (§6)
     ("suspension_mounts", 1.00, (0.30, 0.42, 0.05), (0.0, 0.0, 0.16)),  # pivots and shock towers
     ("casters", 2.80, (0.52, 0.30, 0.10), (0.0, 0.0, 0.07)),  # 4x 0.7 kg

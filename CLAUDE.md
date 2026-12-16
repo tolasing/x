@@ -7,16 +7,17 @@ The only doc in this repo besides `SPEC.md`. Branch `kosha`; there is one robot 
 **Kosha**: a DIY mobile base with two AgileX PiPER-X arms, for collecting real-world navigation data under
 **teleop only**: no autonomy, so no lidar (SPEC R9, §7.2). No off-the-shelf AMR: two ZLTECH 8" hub motors on sprung
 trailing arms, four casters, a 4040 frame, a 24 V LiFePO4 pack, a mast with a camera head (Orbbec Gemini 335L
-RGB-D ahead, three monocular global-shutter cameras left, right and rear), an MTi-3 on the chassis, and a Jetson
-AGX Thor.
+RGB-D ahead, three monocular global-shutter cameras left, right and rear), an MTi-3 on the chassis, and an Intel
+NUC (ASUS NUC 14 Pro) that records and streams. It is a data-collection rig: nothing runs a model on board.
 
 - **`SPEC.md` is the design:** the research, the choices and why, sensor placement, power, the arm mount, the
   bill of materials and cost, the data format, and every number the sim measured (the **MEASURED** cells).
 - **The code cites SPEC by section** (`§5.2`) for every number it takes from it. A sim-only guess is `ASSUMED_*`.
 - **There is no hardware yet.** The sim is a design check: it moved the shoulder plate and the lidar while the
   robot had one, and found the odometry's effective track. It does not predict the real robot.
-- **Rerun pending:** the lidar came off on 2026-12-16 (0.265 kg off the head). SPEC's base, sensor and feasibility
-  figures were measured with it; rerun those three checks and update §5.4, §7.10, §9 and §11.4.
+- **Rerun pending:** on 2026-12-16 the lidar came off (0.265 kg off the head) and a NUC replaced the Jetson Thor
+  (1.0 kg less in the bay). SPEC's base, sensor and feasibility figures were measured before; rerun those three
+  checks and update §5.4, §7.10, §9 and §11.4.
 - **Personal project.** It lives in `tolasing/x` and nowhere else. Commit as the repo's local identity
   (`tolasing`); push with the `tolasing` gh account.
 
