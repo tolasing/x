@@ -32,8 +32,9 @@ Pinned:
 | each gripper | `{left,right}_gripper_joint1`, `_gripper_joint2`: each one finger's travel [m]; both are driven |
 
 Left is +y and the robot faces +x. `base_link` is on the floor under the drive axle's midpoint. `{side}_grasp` is
-0.12 m out from `{side}_gripper_base`. The sensor frames are SPEC §7.7's. The casters are frictionless balls in the
-base's collision, not joints.
+0.12 m out from `{side}_gripper_base`. The sensor frames are SPEC §7.7's. The casters are drawn as swivel casters
+(plate, fork, a wheel trailing the swivel axis) but are frictionless balls in the base's collision, under the swivel
+axes, not joints.
 
 ## Build chain
 

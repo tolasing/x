@@ -51,6 +51,12 @@ ASSUMED_CARRIER_MASS_KG = 0.6  # the moving half of the trailing arm and shock
 CASTER_X_M = 0.26  # swivel axes (§5.1)
 CASTER_Y_M = 0.15
 CASTER_RADIUS_M = 0.0508  # 4 in polyurethane wheel; frictionless balls in the sim (§5.1)
+CASTER_WIDTH_M = 0.0508  # 2 in tread (§5.1)
+# How a caster is drawn: top plate under the lower deck, swivel, fork, and the wheel trailing the swivel axis as it
+# does driving forward. Drawn only: the sim's caster is still the frictionless ball under the swivel axis, which
+# neither swivels nor rolls, so the drawn wheel touches the floor ASSUMED_CASTER_TRAIL_M behind where the ball does.
+ASSUMED_CASTER_TRAIL_M = 0.035  # swivel offset, as on common 4 in casters
+ASSUMED_CASTER_PLATE_M = (0.10, 0.09, 0.006)  # top plate
 ASSUMED_RUBBER_FRICTION = (0.9, 0.8)  # tyre, static/dynamic
 
 # ---------------------------------------------------------------------------------------- §8 mast and arm mount
@@ -279,6 +285,42 @@ def chassis_inertial() -> Inertial:
     return Inertial.boxes(CHASSIS_ITEMS)
 
 
+def _add_caster(base: ET.Element, name: str, x: float, y: float) -> None:
+    """A 4 x 2 in swivel caster with its swivel axis at (x, y), bolted under the lower deck (§5.1). Drawn as a plate,
+    a swivel, a fork and the trailing wheel; its collider is the sim's frictionless ball under the swivel axis."""
+    r, w = CASTER_RADIUS_M, CASTER_WIDTH_M
+    axle = np.array([x - ASSUMED_CASTER_TRAIL_M, r])  # (x, z) of the wheel's axle
+    across = (math.pi / 2, 0.0, 0.0)  # URDF cylinders run along z; the axle runs along y
+    # The wheel's visual keeps the caster's name, which the ball shares, as the old sphere visual did: kosha/usd.py
+    # finds the imported collider as f"{name}_1" to bind the frictionless material.
+    _shape(base, "visual", name, "cylinder", (r, w), (axle[0], y, axle[1]), across, DARK)
+    _shape(base, "collision", name, "sphere", (r,), (x, y, r))
+    _shape(base, "visual", f"{name}_hub", "cylinder", (0.4 * r, w + 0.02), (axle[0], y, axle[1]), across, GREY)
+    plate = ASSUMED_CASTER_PLATE_M
+    _shape(base, "visual", f"{name}_plate", "box", plate, (x, y, DECK_BOTTOM_Z_M - plate[2] / 2), rgba=GREY)
+    swivel_bottom = DECK_BOTTOM_Z_M - plate[2] - 0.012  # a 12 mm swivel race under the plate
+    _shape(base, "visual", f"{name}_swivel", "cylinder", (0.032, 0.012), (x, y, swivel_bottom + 0.006), rgba=GREY)
+    leg_y = w / 2 + 0.006  # fork legs 5 mm thick, 3.5 mm clear of the tread
+    crown = np.array([x, swivel_bottom - 0.003])  # (x, z) of the fork's 6 mm crown
+    _shape(base, "visual", f"{name}_crown", "box", (0.05, 2 * leg_y + 0.005, 0.006), (x, y, crown[1]), rgba=GREY)
+    # Each leg runs from the crown down and back to the axle, and 12 mm past it round the hub.
+    along = crown - axle
+    length = float(np.hypot(*along))
+    centre = (crown + axle) / 2 - 0.006 * along / length
+    pitch = math.atan2(along[0], along[1])  # tilts the box's z from vertical towards +x
+    for side, sign in (("l", 1.0), ("r", -1.0)):
+        _shape(
+            base,
+            "visual",
+            f"{name}_fork_{side}",
+            "box",
+            (0.03, 0.005, length + 0.012),
+            (centre[0], y + sign * leg_y, centre[1]),
+            (0.0, pitch, 0.0),
+            GREY,
+        )
+
+
 def _add_base(robot: ET.Element) -> None:
     base = ET.SubElement(robot, "link", name="base_link")
     _inertial(base, chassis_inertial())
@@ -290,9 +332,7 @@ def _add_base(robot: ET.Element) -> None:
     for sx in (1, -1):
         for sy in (1, -1):
             name = f"caster_{'f' if sx > 0 else 'r'}{'l' if sy > 0 else 'r'}"
-            centre = (sx * CASTER_X_M, sy * CASTER_Y_M, CASTER_RADIUS_M)
-            _shape(base, "visual", name, "sphere", (CASTER_RADIUS_M,), centre, rgba=GREY)
-            _shape(base, "collision", name, "sphere", (CASTER_RADIUS_M,), centre)
+            _add_caster(base, name, sx * CASTER_X_M, sy * CASTER_Y_M)
     for name, (x, y, z, roll, pitch, yaw) in SENSOR_FRAMES.items():
         if name in SENSOR_VISUALS:
             kind, dims, offset = SENSOR_VISUALS[name]
