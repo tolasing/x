@@ -4,16 +4,19 @@ The only doc in this repo besides `SPEC.md`. Branch `kosha`; there is one robot 
 
 ## What this is
 
-**Kosha**: a DIY mobile base with two AgileX PiPER-X arms, for collecting real-world navigation data. No
-off-the-shelf AMR: two ZLTECH 8" hub motors on sprung trailing arms, four casters, a 4040 frame, a 24 V LiFePO4
-pack, a mast with a sensor head (Livox Mid-360 upside down, Orbbec Gemini 335L, three global-shutter cameras), an
-MTi-3 on the chassis, and a Jetson AGX Thor.
+**Kosha**: a DIY mobile base with two AgileX PiPER-X arms, for collecting real-world navigation data under
+**teleop only**: no autonomy, so no lidar (SPEC R9, §7.2). No off-the-shelf AMR: two ZLTECH 8" hub motors on sprung
+trailing arms, four casters, a 4040 frame, a 24 V LiFePO4 pack, a mast with a camera head (Orbbec Gemini 335L
+RGB-D ahead, three monocular global-shutter cameras left, right and rear), an MTi-3 on the chassis, and a Jetson
+AGX Thor.
 
 - **`SPEC.md` is the design:** the research, the choices and why, sensor placement, power, the arm mount, the
   bill of materials and cost, the data format, and every number the sim measured (the **MEASURED** cells).
 - **The code cites SPEC by section** (`§5.2`) for every number it takes from it. A sim-only guess is `ASSUMED_*`.
-- **There is no hardware yet.** The sim is a design check: it moved the shoulder plate, moved the lidar on the head
-  plate and found the odometry's effective track. It does not predict the real robot.
+- **There is no hardware yet.** The sim is a design check: it moved the shoulder plate and the lidar while the
+  robot had one, and found the odometry's effective track. It does not predict the real robot.
+- **Rerun pending:** the lidar came off on 2026-12-16 (0.265 kg off the head). SPEC's base, sensor and feasibility
+  figures were measured with it; rerun those three checks and update §5.4, §7.10, §9 and §11.4.
 - **Personal project.** It lives in `tolasing/x` and nowhere else. Commit as the repo's local identity
   (`tolasing`); push with the `tolasing` gh account.
 
@@ -58,7 +61,7 @@ are in SPEC §5.4, §7.10, §9, §11.3 and §11.4.
 | script | what it asserts | time |
 |---|---|---|
 | `scripts/kosha_base_check.py --headless [--only mass flat ramp step tip brake odom]` | mass, wheel loads, speed, 6° and 10° ramps, 10 and 20 mm thresholds, tip margins in five arm cases, braking, odometry round a 4 m square | 1 min |
-| `scripts/kosha_sensor_check.py --headless` | lidar self-hits, the floor ring, the blind radius ahead; writes `build/kosha_coverage.png` | 40 s |
+| `scripts/kosha_sensor_check.py --headless` | the cameras' blind radius ahead, their floor ring and pixels on the robot; writes `build/kosha_coverage.png` | 40 s |
 | `scripts/kosha_xr_teleop.py --check` | no headset: recentre gesture, views, each hand moves only its arm, roll, trigger, both sticks, Y park, A/B/X episodes | 40 s |
 | `scripts/kosha_xr_teleop.py --feasibility [--world warehouse] [--camera-res 1280x800]` | a scripted operator, every sensor on, 40 s: control ≥ 30 Hz, peak VRAM leaves 1.15 GB free for CloudXR (7 GB on the 8 GB card); records one episode | ~2 min |
 | `scripts/bag_check.py [episode ...]` | an episode against SPEC §11: topics, rates, stamps, nothing dropped, `/odom` recomputed from the ticks, drift against `/gt/odom` (needs rosbags only) | seconds |
@@ -156,9 +159,8 @@ docker exec -it kosha bash                                                     #
 - **Isaac's URDF importer writes angular drive gains per degree.** `kosha/usd.py` converts them, and `_verify` reads
   every authored value back off the composed file.
 - **Physics sensors go in before `World()`:** pass them to `kosha.app.build(before_reset=...)`.
-- **The lidar is swept.** `kosha.sensors.Lidar` casts each physics step only the rays due in it
-  (`ray_time_offsets`) and gathers a frame over 0.1 s. A static pattern casts all 20,000 rays every step, ~3.5 ms.
-  Toggling the raycast sensor's `enabled` attribute had no effect.
+- **Raycast sensors cast every ray every physics step** unless given `ray_time_offsets`. When the robot had a lidar,
+  20,000 rays cost ~3.5 ms a step, and toggling the sensor's `enabled` attribute had no effect.
 - **`simulation_app.close()` discards the exit code.** `kosha.app.run` flushes and calls `os._exit(code)`.
 
 ## Conventions
@@ -187,7 +189,7 @@ docker exec -it kosha bash                                                     #
 | `kosha/drive.py` | sticks → v/ω → wheel speeds; wheel odometry from quantized counts |
 | `kosha/ik.py` | Pinocchio CLIK for one arm, base frame to grasp frame |
 | `kosha/xr.py` | Quest controllers and head, recentring, hand following, the XR anchor (from the `xlerobot` branch) |
-| `kosha/sensors.py` | the swept lidar, two IMUs, four cameras |
+| `kosha/sensors.py` | the chassis IMU, four cameras, the raycaster the sensor check uses |
 | `kosha/recorder.py` | episodes as rosbag2 MCAP with Jazzy types, plus `calibration.yaml` |
 | `kosha/snapshot.py` | headless PNGs through a render product |
 | `scripts/kosha_*.py`, `scripts/bag_check.py` | the build, the checks, the viewer, the teleop |
@@ -197,9 +199,8 @@ docker exec -it kosha bash                                                     #
 ## Not done
 
 - **A live session in the Quest.** Everything before it passes headless; see "Live in the Quest".
-- **Real drivers** (ZLAC8015D ros2_control, `agx_arm_ros`, `livox_ros_driver2`, Orbbec) wait until parts are
-  bought. The recorder already writes their topics.
-- **Nav2, LIO and conversion to a training format** are not on this branch.
-- **The sim's sensors are ideal:** no noise, no rolling shutter, a lidar that hits colliders only and repeats its
-  pattern each frame.
+- **Real drivers** (ZLAC8015D ros2_control, `agx_arm_ros`, Orbbec, UVC, MTi) wait until parts are bought. The
+  recorder already writes their topics.
+- **Nav2 and LIO are out of scope** (teleop only, SPEC R9). Conversion to a training format is not on this branch.
+- **The sim's sensors are ideal:** no noise, no motion blur, no IMU bias.
 - CI's `pytest` step collects no tests and exits 5. CI runs only on pushes to `main` and on pull requests.

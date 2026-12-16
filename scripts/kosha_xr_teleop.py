@@ -47,7 +47,6 @@ parser.add_argument("--seconds", type=float, default=40.0, help="--feasibility: 
 parser.add_argument(
     "--cameras", default="front,left,right,rear", help="with --record or --feasibility: the cameras to render, or none"
 )
-parser.add_argument("--no-lidar", action="store_true", help="with --record or --feasibility: no lidar")
 parser.add_argument(
     "--camera-res",
     default="640x400",
@@ -88,6 +87,7 @@ from kosha.drive import (  # noqa: E402
 )
 from kosha.ik import ArmIK  # noqa: E402
 from kosha.robot import FINGER_OPEN_M, POSES, SENSOR_FRAMES, SIDES, URDF_PATH  # noqa: E402
+from kosha.sensors import IMU_FRAMES  # noqa: E402
 from kosha.xr import (  # noqa: E402
     KIT_XR_YAW_OFFSET_RAD,
     OXR_TO_ISS,
@@ -104,7 +104,6 @@ PHYSICS_DT = 1.0 / 240.0  # the IMUs log at the physics rate: >= 200 Hz as the r
 CONTROL_DT = 1.0 / 60.0  # one control tick per XR frame
 SUBSTEPS = round(CONTROL_DT / PHYSICS_DT)
 CAMERA_EVERY = 2  # control ticks: 30 Hz
-LIDAR_EVERY = 6  # 10 Hz
 RENDER_QUALITY = "performance"  # omni.kit.xr.core preset
 EYE_FRAME = "cam_front_link"
 VIEWS = {"head": (0.0, 0.0, 0.0), "chase": (-1.0, 0.0, 0.25)}  # off EYE_FRAME, in base_link's axes
@@ -255,14 +254,11 @@ class Teleop:
             self._record(render)
 
     def _on_physics_step(self, _dt: float) -> None:
-        """Every physics step: the sim clock, and the IMUs at the physics rate while an episode records."""
+        """Every physics step: the sim clock, and the IMU at the physics rate while an episode records."""
         self.physics_steps += 1
         if self.recorder is not None and self.recorder.active and self.sensors is not None:
-            for name, frame in (("livox", "lidar_link"), ("base", "imu_link")):
-                if name in self.sensors.imus:
-                    self.recorder.imu(name, self.t, self.sensors.imu(name), frame)
-            if self.sensors.lidar is not None:
-                self.sensors.lidar.collect(self.t)
+            for name in self.sensors.imus:
+                self.recorder.imu(name, self.t, self.sensors.imu(name), IMU_FRAMES[name])
 
     def _record(self, render: bool) -> None:
         t, sim = self.t, self.sim
@@ -280,10 +276,6 @@ class Teleop:
         )
         if self.sensors is None:
             return
-        if self.sensors.lidar is not None and self.ticks % LIDAR_EVERY == 0:
-            points, times = self.sensors.lidar.take()
-            if len(times):  # stamped at its first return, as livox_ros_driver2 stamps a frame
-                self.recorder.lidar(float(times.min()), points, "lidar_link", times)
         if render and self.ticks % CAMERA_EVERY == 0:
             for name, camera in self.sensors.cameras.items():
                 self.recorder.camera(name, t, camera.image(), camera.depth_m() if camera.depth is not None else None)
@@ -291,11 +283,8 @@ class Teleop:
     def start_episode(self, meta: dict) -> Path:
         """Odometry starts at zero, as on the robot; bag_check.py compares it with ground truth from the start."""
         self.odometry.reset(*self.sim.encoder_counts())
-        if self.sensors is not None and self.sensors.lidar is not None:
-            self.sensors.lidar.take()  # drop returns from before the episode
         on = self.sensors
         sensors = {
-            "lidar": on is not None and on.lidar is not None,
             "imus": sorted(on.imus) if on is not None else [],
             "cameras": list(on.cameras) if on is not None else [],
         }
@@ -643,7 +632,7 @@ def run_check(teleop: Teleop) -> int:
         f"Y again: arms back under the hands, commanded {miss:.1f} mm off GRIP_POS_AT_RECENTRE",
     )
 
-    # 7. A starts an episode, B saves it, X throws one away (no cameras or lidar here: the joints, odometry, tf).
+    # 7. A starts an episode, B saves it, X throws one away (no cameras here: the joints, odometry, tf).
     with tempfile.TemporaryDirectory() as tmp:
         teleop.recorder = Recorder({}, {}, URDF_PATH.read_text(), Path(tmp))
         press("right", "primary")
@@ -722,7 +711,7 @@ def run_feasibility(teleop: Teleop) -> int:
     print(
         f"{'PASS' if ok else 'FAIL'}: {hz:.1f} Hz control (want >= {FEASIBILITY['min_hz']:g}), peak VRAM "
         f"{peak:.0f} MiB of {total / 2**20:.0f} (want <= {max_vram:.0f}), world {ARGS.world}, "
-        f"cameras {list(teleop.sensors.cameras)} at {ARGS.camera_res}, lidar {'on' if teleop.sensors.lidar else 'off'}"
+        f"cameras {list(teleop.sensors.cameras)} at {ARGS.camera_res}, IMUs {sorted(teleop.sensors.imus)}"
     )
     print(f"[kosha_xr] episode {saved}: {teleop.recorder.counts}, dropped {teleop.recorder.dropped}")
     print(f"[kosha_xr] feasibility: {'PASS' if ok else 'FAIL'}")
@@ -743,7 +732,7 @@ def main() -> int:
             unknown = sorted(set(names) - set(CAMERAS))
             if unknown:
                 raise SystemExit(f"--cameras: no camera {unknown}; there are {list(CAMERAS)}")
-            sensors["all"] = Sensors(lidar=not ARGS.no_lidar, cameras=names, specs=specs)
+            sensors["all"] = Sensors(cameras=names, specs=specs)
 
     world, _stage, sim = app.build(
         simulation_app,

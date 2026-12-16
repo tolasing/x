@@ -11,9 +11,9 @@ two AgileX PiPER-X arms and a Jetson AGX Thor. No off-the-shelf AMR base.
 ```
             side view (x forward)                          top view (x up the page)
                                                                      front
-     1.445 ─ ▣ Gemini 335L, 25° down                           ┌───────────────────┐  0.32
+     1.445 ─ ▣ Gemini 335L 25° down; 3 cameras 15° down        ┌───────────────────┐  0.32
      1.42  ═══════ head plate                                  │ ○             ○  │  casters ±0.26
-     1.384    ◖ Mid-360, upside down                           │   ┌──┐     ┌──┐  │
+            ║                                                  │   ┌──┐     ┌──┐  │
             ║ post                                             │   │L │     │R │  │  arm bases x 0, y ±0.20
      1.25   ║                                                  ██  └──┘  ▪  └──┘  ██ drive wheels y ±0.25, x 0
             ║ mast (4040)                                      │         mast     │
@@ -29,7 +29,7 @@ two AgileX PiPER-X arms and a Jetson AGX Thor. No off-the-shelf AMR base.
 
 | | requirement | why |
 |---|---|---|
-| R1 | Record indoor navigation data: 360° lidar + IMU, forward RGB-D, 360° RGB, wheel odometry, chassis IMU, the operator's command, all time-stamped and calibrated | what SCAND, GND, CODa and MuSoHu log (§2.2) |
+| R1 | Record indoor navigation data under teleop: forward RGB-D, 360° RGB, wheel odometry, chassis IMU, the operator's command, all time-stamped and calibrated | what SCAND, GND, CODa and MuSoHu log (§2.2), less their lidar (R9) |
 | R2 | Carry two 6-DOF arms (PiPER-X class, 4.5 kg each, 1.5 kg payload) for mobile manipulation | the brief |
 | R3 | Jetson AGX Thor onboard | the brief |
 | R4 | Fit a 0.6 m aisle and any door; turn in place | Mobile ALOHA's 0.9 m footprint blocked paths (§2.1) |
@@ -37,6 +37,7 @@ two AgileX PiPER-X arms and a Jetson AGX Thor. No off-the-shelf AMR base.
 | R6 | Climb 1:12 ramps (4.8°) at rated torque with margin; cross 20 mm thresholds | buildings |
 | R7 | ≥ 3 h of recording per charge | a session |
 | R8 | Build it ourselves from parts; low cost | the brief |
+| R9 | **Teleoperated only**: no onboard autonomy, so no sensor bought only for localisation or obstacle avoidance | the brief (2026-12-16): no lidar (§7.2) |
 
 ## §2 Reference designs and lessons
 
@@ -74,13 +75,13 @@ No published build combines PiPER-X or YAM arms, a home-built base and Jetson Th
 | Motor transients crash compute on a shared bus (XLeRobot Pro) | three separate regulated 24 V rails, drive on the raw pack behind a contactor (§6.2) |
 | Bought bases hide their encoders (Mobile ALOHA); coarse encoders give noisy velocity (AhaRobot) | hub motors with 4096-line encoders read by our own driver at ≥ 50 Hz, raw counts logged (§5.2, §11) |
 | Nav models train on v/ω (SCAND, GND) | differential drive; the command and the odometry both logged (§5, §11) |
-| Camera-only odometry fails when blocked or dark (YOR, EgoWalk) | lidar + its IMU for LIO, fused with wheels and a chassis IMU (§7) |
-| Global shutter; sync or at least two stamps per message (Pixel, CODa) | global-shutter cameras; PTP to the lidar; header and arrival stamps kept (§7.8) |
+| Camera-only odometry fails when blocked or dark (YOR, EgoWalk) | the logged trajectory is wheels fused with the chassis IMU, which need no light (§7.5, §11.3); camera VIO is an offline extra. No lidar, so no LIO (§7.2) |
+| Global shutter; sync or at least two stamps per message (Pixel, CODa) | global-shutter cameras; header and arrival stamps kept (§7.8) |
 | Heavy parts low and at the rear (Mobile ALOHA, TidyBot++, YOR) | battery low across the rear (§9) |
 | Calibration with every run (SCAND, CODa) | `/tf_static` in every bag plus a calibration YAML (§11) |
 | Doorway width (Mobile ALOHA) | 0.55 m wide (§5.1) |
 | Four rigid supports lift a drive wheel on uneven floors (the xplus branch of this repo: a caster lifted the drive wheels at the foot of a ramp) | sprung drive wheels with a set preload (§5.3) |
-| A front-axle base swings its rear 0.7 m in a turn and tips nose-first; a 2D lidar at 15 cm sees ramps as walls and is blind at the sides (a previous diff-drive robot's Nav2 tuning) | drive axle at the centre (turns in its own footprint); a 3D lidar high on the mast (§5.1, §7.2) |
+| A front-axle base swings its rear 0.7 m in a turn and tips nose-first; a 2D lidar at 15 cm sees ramps as walls and is blind at the sides (a previous diff-drive robot's Nav2 tuning) | drive axle at the centre (turns in its own footprint, §5.1). Teleoperated, so no lidar for Nav2 (R9) |
 
 ## §3 Arms
 
@@ -127,9 +128,10 @@ Sources: [PiPER-X](https://www.roboticscenter.ai/store/product/agilex-piper-x),
   ([Stereolabs](https://support.stereolabs.com/hc/en-us/articles/36125536933015-Can-I-use-the-ZED-X-GMSL2-cameras-with-the-NVIDIA-Jetson-AGX-Thor-development-kit)).
 - Software: JetPack 7.2.2 (Ubuntu 24.04), ROS 2 Jazzy from apt. **Stay on Isaac ROS 4.6**: 5.0 moved to ROS 2
   Lyrical ([releases](https://nvidia-isaac-ros.github.io/releases/index.html)).
-- Storage: a 2 TB NVMe. The data rate (§11.2) is ~30–45 MB/s, ~110–160 GB per hour: 12–18 h per drive.
-- **Cheaper:** the AGX Orin 64GB developer kit ($3,499) runs the same Jazzy stack for recording and LIO. The T4000
-  module ($2,999 at 1k units) has no NVIDIA developer kit.
+- Storage: a 2 TB NVMe. The data rate (§11.2) is ~25–40 MB/s, ~90–145 GB per hour: 14–22 h per drive.
+- **Cheaper:** teleop only (R9) asks of the computer just recording, the camera drivers and the stream to the
+  operator. The AGX Orin 64GB developer kit ($3,499) runs the same Jazzy stack for that. The T4000 module ($2,999 at
+  1k units) has no NVIDIA developer kit. Thor stays because the brief names it (R3).
 
 ## §5 Chassis and drive
 
@@ -162,16 +164,16 @@ All coordinates are in `base_link`: on the floor under the midpoint of the drive
 RS485 ([manual](https://fabacademy.org/2025/labs/rwanda/students/reginald-itiseng/Final_Project/motor%20driver%20data%20sheets/ZLAC8015D_help.pdf)).
 On CAN to Thor; a ros2_control interface exists in [zlac_ros2](https://github.com/JosefGst/zlac_ros2).
 
-With r = 0.099 m and the robot at 58.4 kg (§9), 61.4 kg with 1.5 kg in each hand:
+With r = 0.099 m and the robot at 58.2 kg (§9), 61.2 kg with 1.5 kg in each hand:
 
 | | calculation | result |
 |---|---|---|
 | top speed | 205 rpm × 2π × 0.099 / 60 | 2.13 m/s (1.66 at rated rpm) |
 | software cap / teleop | | **1.2 m/s / 0.8 m/s** |
 | thrust at rated torque | 2 × 6 / 0.099 | 121 N |
-| steepest climb at rated torque, Crr 0.02 | sin θ = (121 − 0.02 W) / W, W = 61.4 × 9.81 | **10.4°** (11.0° empty) |
+| steepest climb at rated torque, Crr 0.02 | sin θ = (121 − 0.02 W) / W, W = 61.2 × 9.81 | **10.5°** (11.1° empty) |
 | thrust at peak torque | 2 × 18 / 0.099 | 364 N: traction-limited (§5.3) |
-| acceleration at rated torque | 121 / 58.4 | 2.1 m/s²; commanded 0.5 |
+| acceleration at rated torque | 121 / 58.2 | 2.1 m/s²; commanded 0.5 |
 | encoder | 2π × 0.099 / 4096 | 0.15 mm per count. At 50 Hz and 0.1 m/s, 13 counts a sample (AhaRobot's 64 CPR gave 0.2) |
 
 "4096 lines" may mean 16,384 counts per rev after quadrature; the sim and this table take the coarser reading.
@@ -188,7 +190,7 @@ press on the floor with the springs' force, whatever the floor does, and the cas
 | wheel rate | 5,000 N/m at the wheel | e.g. a 20 N/mm coil-over at a 0.5 motion ratio |
 | preload at ride height | 150 N per wheel (30 mm pre-compression) | |
 | travel | 25 mm droop, 20 mm bump | |
-| floor load per drive wheel | 150 N + wheel and arm (5.1 kg) = **200 N**; 400 of 573 N on the drive wheels | traction 0.75 × 400 = 300 N > the 121 N rated thrust |
+| floor load per drive wheel | 150 N + wheel and arm (5.1 kg) = **200 N**; 400 of 571 N on the drive wheels | traction 0.75 × 400 = 300 N > the 121 N rated thrust |
 | over a 10 mm bump under one caster | the axle drops ≲ 5 mm: load −25 N | still 175 N |
 | damping | ζ ≈ 0.3 on the 5.1 kg unsprung mass, 90 N·s/m | the coil-over's damper |
 
@@ -196,9 +198,12 @@ The sim models each trailing arm as a vertical slide with a PD drive whose targe
 
 ### §5.4 Checks in the sim (`scripts/kosha_base_check.py`)
 
+Measured with the Mid-360 still on the head: 0.265 kg at 1.38 m, 0.5% of the mass. Dropping it (§7.2) moves the CoM
+5 mm down (§9) and changes no collider, so the margins below should hardly move; rerun the check to confirm.
+
 | check | target | **MEASURED** |
 |---|---|---|
-| mass in PhysX | 58.42 kg (§9) | **58.42 kg** |
+| mass in PhysX | 58.16 kg (§9) | **58.42 kg** with the lidar; rerun |
 | floor load per drive wheel at rest | 200 N ± 10% | **200 / 200 N**; the casters carry 174 of 573 N (70% on the drive wheels) |
 | flat, rated torque | 1.2 m/s cap ± 3% | **1.200 m/s** (116 rpm) |
 | 6° ramp, rated torque | climbs | **climbs**; nose up 7.2° at most (+1.2° over the ramp) |
@@ -226,8 +231,8 @@ The sim models each trailing arm as a vertical slide with a PD drive whose targe
 ### §6.1 Battery
 
 **24 V (8S) LiFePO4, 50 Ah, 1.28 kWh**, ~11 kg, across the rear of the bay as the counterweight.
-- 24 V rather than 48 V: the ZLAC8015D, the arms (24 V), the Mid-360 (9–27 V) and Thor's regulated input all sit on
-  one 24 V system; one converter type serves every rail.
+- 24 V rather than 48 V: the ZLAC8015D, the arms (24 V) and Thor's regulated input all sit on one 24 V system; one
+  converter type serves every rail.
 - **BMS ≥ 60 A continuous, ≥ 100 A for 5 s.** Many retail 24 V 50 Ah packs ship with a 30–50 A BMS (the VEVOR one
   is 30 A); check before buying, or build an 8S pack on a JBD 100 A BMS.
 - **Victron SmartShunt 500 A** for state of charge over VE.Direct (the retail packs only report over Bluetooth).
@@ -239,7 +244,7 @@ The sim models each trailing arm as a vertical slide with a PD drive whose targe
  battery 20–29.2 V ── ANL 80 A ── SmartShunt ── key switch ─┬─ precharge 50 Ω / 10 W ─┐
                                                             └─ contactor SW80 (NO) ───┴── 30 A ── ZLAC8015D ── hub motors
                                                             │       coil ← e-stop chain (NC) via 1 s time-delay relay
-                                                            ├─ 10 A ── DDR-240B-24 ─ 24 V 10 A ─ Thor, Mid-360, USB hub, router
+                                                            ├─ 10 A ── DDR-240B-24 ─ 24 V 10 A ─ Thor, USB hub, router
                                                             ├─ 10 A ── DDR-240B-24 ─ 24 V 10 A ─ left PiPER-X
                                                             └─ 10 A ── DDR-240B-24 ─ 24 V 10 A ─ right PiPER-X
 ```
@@ -256,14 +261,13 @@ The sim models each trailing arm as a vertical slide with a PD drive whose targe
 | load | average W | peak W |
 |---|---|---|
 | Jetson AGX Thor | 60 | 130 |
-| Mid-360 | 6.5 | 14 |
 | Gemini 335L, 3 USB cameras, MTi-3, USB hub, router, NVMe | 20 | 30 |
 | two PiPER-X | 80 | 240 |
 | drive (stop-and-go at ≤ 0.8 m/s, a session average; estimate) | 50 | 1,440 (2 × 30 A × 24 V) |
 | converter losses (~8%) | 15 | |
-| **total** | **~230** | **~1,850 (77 A)** |
+| **total** | **~225** | **~1,840 (77 A)** |
 
-Usable energy 1.28 kWh × 0.9 = 1.15 kWh: **~5 h at 230 W, 3.8 h at a conservative 300 W** (R7).
+Usable energy 1.28 kWh × 0.9 = 1.15 kWh: **~5.1 h at 225 W, 3.8 h at a conservative 300 W** (R7).
 
 ### §6.4 Safety
 
@@ -281,41 +285,43 @@ Usable energy 1.28 kWh × 0.9 = 1.15 kWh: **~5 h at 230 W, 3.8 h at a conservati
 
 ### §7.1 The sensor head
 
-Lidar and cameras share **one rigid head plate at the top of the mast**, 1.42 m up.
+The four cameras share **one rigid head plate at the top of the mast**, 1.42 m up.
 - One calibration covers them all, and it travels: the head can move to another rig as a unit.
-- Nothing on the robot rises above it, so the lidar's view of the room is unblocked except by its own post.
-- 1.4 m is close to a standing person's eye line, which suits nav data meant for robots of that height.
+- Nothing on the robot rises above it, so the cameras see the room over the arms.
+- 1.4 m is close to a standing person's eye line: the operator's view in the headset looks like their own, and the
+  data suits robots of that height.
 
-### §7.2 Lidar: Livox Mid-360, upside down under the plate
+### §7.2 No lidar
 
-[Mid-360](https://www.livoxtech.com/mid-360/specs): 360° × −7°…+52°, 40 m at 10% reflectivity, 0.1 m blind zone,
-200k points/s, built-in ICM-40609 IMU, 100BASE-TX, PTPv2, 9–27 V, 6.5 W, $979.
+Kosha is teleoperated only (R9). A lidar earns its place on a robot that localises itself or avoids obstacles on its
+own; here a person drives and sees through the cameras. The design carried a Livox Mid-360 until 2026-12-16 ($979,
+6.5 W, 0.265 kg, upside down under the head plate); dropping it saves those and PTP (§7.8).
 
-- **Mounted upside down** its field becomes −52°…+7°: it looks at the floor and the room, not the ceiling.
-  - At z = 1.384 m it sees the floor from **1.08 m** out all round (1.384 / tan 52°), a 0.3 m obstacle from 0.85 m,
-    a table top from 0.50 m. Upright at the same height it would see the floor only from 11 m.
-  - The base, the shoulder plate and the stowed arms sit under the cone (steeper than 52° from the lidar), so they
-    never show up in the scan. That is why the shoulder plate defaults to 0.70 m: at 0.78 m the stowed elbows rose
-    into the cone behind the shoulders (§7.10).
-  - It hangs at the plate's front edge, x = 0.05, so the post 0.14 m behind it blocks only a ~8° sector at the rear;
-    the rear camera covers it. A box self-filter removes those returns (2.7% of the rays, measured).
-- **Its IMU** feeds LIO (FAST-LIO2 or similar) for a ground-truth trajectory.
-- Why the Mid-360: the cheapest 360° 3D lidar with a non-repetitive pattern dense enough for LIO, PTP, and a Jazzy
-  driver (`livox_ros_driver2`). Pixel and Galaxea use it. Cheaper: Unitree L2 ($419, 64k pts/s, 0.05 m blind zone).
+What the data loses, and what stands in:
+- **A ground-truth trajectory.** LIO on the Mid-360 would have drifted far less than wheels. Now the trajectory is
+  the wheel odometry with the MTi-3's yaw rate (§7.5, §11.3), which drifts; visual-inertial odometry from the front
+  camera can be run offline on any episode that needs better.
+- **Range all round.** Only the front camera measures depth. The side and rear cameras are monocular.
+- **The floor ring.** The lidar saw the floor from 1.08 m all round; the cameras now set the blind zone (§7.10, §12).
+
+If a dataset later needs lidar, the sim measured where one fits: a Mid-360 upside down under the plate's front edge
+(x = 0.05, z = 1.384) saw the floor from 1.04–1.13 m all round with 2.8% of its rays on the robot, once the shoulder
+plate came down to 0.70 m (§7.10). Cheaper: Unitree L2 ($419).
 
 ### §7.3 Front RGB-D: Orbbec Gemini 335L on the plate's front edge, 25° down
 
 [Gemini 335L](https://store.orbbec.com/products/gemini-335l): global-shutter stereo depth and RGB, depth 90° × 65°,
 USB 3, $359. OrbbecSDK_v2 lists Jetson Thor as tested; OrbbecSDK_ROS2 supports Jazzy.
 - At z = 1.445 m pitched 25° down, its view spans 57.5° below the horizon to 7.5° above: the floor from **0.92 m**
-  ahead of the camera (1.0 m from the axle), to the horizon. That is the forward image nav models use, and it fills most of the lidar's near blind zone in
-  front.
+  ahead of the camera (1.0 m from the axle), to the horizon. That is the forward image nav models use, the operator's
+  main view, and with no lidar (§7.2) the robot's only depth.
 - The **335Le** (GigE PoE with PTP, $386) is the upgrade if USB timing proves too loose.
 
-### §7.4 Side and rear: three global-shutter USB cameras
+### §7.4 Side and rear: three monocular global-shutter USB cameras
 
 Arducam OV9782 1 MP global-shutter colour UVC cameras (~$95), on the plate's left, right and rear edges, 15° down.
-- With the front camera they give a 360° image ring, as GND's 360° camera and CODa's stereo pair do.
+- With the front camera they give a 360° image ring, as GND's 360° camera and CODa's stereo pair do, and the operator
+  a look to either side and behind before turning or reversing.
 - The stock lens is 70°: four 70–90° cameras leave ~15° gaps on the diagonals. The sim uses 100° horizontal lenses;
   buy the widest M12 lens Arducam offers for this board (open item §12).
 
@@ -323,8 +329,11 @@ Arducam OV9782 1 MP global-shutter colour UVC cameras (~$95), on the plate's lef
 
 [MTi-3](https://www.xsens.com/sensor-modules/xsens-mti-3-ahrs): 6 °/h gyro bias stability, 0.003 °/s/√Hz, dev kit
 $417. On the lower deck **directly above the midpoint of the drive axle**, the turning centre: there it sees the
-base's yaw rate with no centripetal term, and the chassis tilt on ramps for the EKF (wheels + IMU) and for tilting
-the scan. The Mid-360's own IMU sits 1.38 m up, where mast sway adds noise.
+base's yaw rate with no centripetal term, and the chassis tilt on ramps, for the EKF (wheels + IMU).
+- With no lidar it is the robot's only IMU and the trajectory's heading: the wheels' heading drifts with the tyres'
+  scrub (§11.3), a 6 °/h gyro's barely does over a session.
+- Cheaper: a consumer 9-axis breakout (BNO085 class, ~$30) gives tilt and a usable yaw rate for driving, with a gyro
+  bias an order of magnitude worse (estimate). It is enough if the logged trajectory does not matter.
 
 ### §7.6 Wheel encoders
 
@@ -335,7 +344,6 @@ computed from them (§11).
 
 | frame | x, y, z [m] | roll, pitch, yaw [°] | sensor |
 |---|---|---|---|
-| `lidar_link` | 0.050, 0, 1.384 | 180, 0, 0 | Mid-360, upside down |
 | `cam_front_link` | 0.085, 0, 1.445 | 0, 25, 0 | Gemini 335L |
 | `cam_left_link` | −0.020, 0.075, 1.445 | 0, 15, 90 | OV9782 |
 | `cam_right_link` | −0.020, −0.075, 1.445 | 0, 15, −90 | OV9782 |
@@ -346,37 +354,36 @@ Camera frames look along +x with +z up (positive pitch is down); the recorder ad
 
 ### §7.8 Time sync and calibration
 
-- Thor is the PTP grandmaster for the Mid-360 on its RJ45. Check hardware timestamping with `ethtool -T` on
-  JetPack 7.2: one report shows MGBE packet reordering with it on
-  ([forum](https://forums.developer.nvidia.com/t/agx-thor-jetpack-7-2-1-mgbe-10gbe-tx-packet-reordering/388914)).
-- USB cameras are stamped by their drivers on Thor's clock. Every message also gets its **arrival time**, as Pixel
-  does, so the offset of each stream can be measured afterwards.
-- Calibration: camera intrinsics (Kalibr), camera–lidar extrinsics (target-based), lidar–IMU (LI-Init), wheel radius
-  and effective track by driving a measured square. The results go in a YAML next to every bag and in `/tf_static`.
+- Every sensor is on USB or CAN and stamped by its driver on Thor's clock; with no lidar there is no PTP to run.
+  Every message also gets its **arrival time**, as Pixel does, so the offset of each stream can be measured
+  afterwards.
+- Calibration: camera intrinsics and camera–IMU extrinsics (Kalibr), wheel radius and effective track by driving a
+  measured square. The results go in a YAML next to every bag and in `/tf_static`.
 
 ### §7.9 Later
 
 - RTK GNSS ([ZED-F9P](https://www.sparkfun.com/sparkfun-gps-rtk2-board-zed-f9p-qwiic-gps-15136.html), $260) on the
   head for outdoor runs.
 - Two D405 wrist cameras ($325 each) for manipulation data.
-- A $80 2D lidar (RPLIDAR C1) at bumper height for a protective field near the base.
+- A $80 2D lidar (RPLIDAR C1) at bumper height for a protective field near the base, where the operator sees
+  nothing (§7.10).
+- The Mid-360 back, if a dataset needs lidar (§7.2).
 
 ### §7.10 Checks in the sim (`scripts/kosha_sensor_check.py`)
 
-Static ray patterns stand in for each sensor: the lidar's 20,000 rays of one frame, and every 4th pixel of each
-camera. A ray "hits the robot" if its first hit is a Kosha link; the floor is the nearest floor hit per 10° sector.
+Static ray patterns stand in for each camera: every 4th pixel. A ray "hits the robot" if its first hit is a Kosha
+link; the floor is the nearest floor hit per 10° sector. The cameras' rays meet the same colliders as before the
+lidar went (it was drawn, not a collider), so the figures below still hold where marked.
 
 | check | target | **MEASURED** |
 |---|---|---|
-| lidar rays that hit the robot, arms stowed | ≤ 3% (the post's wedge is 2.3% by itself) | **2.81%**: the post and head 2.69%, the arms 0.12% |
-| lidar rays that hit the robot, arms ready | report | 3.82%: the upper arms rise into the cone behind the shoulders |
-| floor seen by the lidar from, outside the rear ±15° | ≤ 1.15 m (1.08 m by geometry) | **1.04–1.13 m**; behind the post 1.03–1.05 m (rear camera) |
-| floor seen by any sensor, straight ahead | ≤ 1.05 m (the front camera's lowest ray) | **1.03 m**; 1.10 m within ±30°; 1.03–1.13 m all round |
-| front RGB-D pixels on the robot | report | 0.0% stowed, 0.0% ready: the camera does not see the hands |
+| floor seen by the cameras, straight ahead | ≤ 1.05 m (the front camera's lowest ray) | **1.03 m** (the front camera's own rays) |
+| … within ±30° of forward, and all round | report | rerun: the 1.10 m and 1.03–1.13 m measured before had the lidar in them |
+| each camera's pixels on the robot | report | front RGB-D 0.0% stowed, 0.0% ready: it does not see the hands; side and rear not yet measured |
 
-The checks moved two parts before they passed: the shoulder plate came down from 0.78 m to 0.70 m (the stowed
-elbows took 4.0% of the lidar's rays, and pushed its floor ring out to 1.25 m), and the lidar moved from x = 0.02 to
-0.05 m on the plate (the post took 3.15%). `build/kosha_coverage.png` maps each sensor's floor points.
+While the head carried the lidar, this check moved two parts: the shoulder plate came down from 0.78 m to 0.70 m
+(the stowed elbows took 4.0% of the lidar's rays, and pushed its floor ring out to 1.25 m), and the lidar moved from
+x = 0.02 to 0.05 m on the plate (the post took 3.15%). `build/kosha_coverage.png` maps each camera's floor points.
 
 The front camera not seeing the hands at the ready pose is a finding for manipulation data: it needs the phase-2
 wrist cameras (§7.9), or a second head camera pitched further down.
@@ -387,8 +394,8 @@ wrist cameras (§7.9), or a second head camera pitched further down.
 
 - A 6 mm aluminium plate, 0.54 × 0.16 m, cantilevered from the front of the mast on two T-slot clamp blocks and a
   gusset. Its height slides on the mast by hand: **0.60–1.00 m** (top face), 0.70 m by default.
-  - At 0.70 m the shoulders are at 0.82 m: the hands reach a 0.75 m table and 0.6 m ahead, and the stowed arms stay
-    under the lidar's cone (§7.2). Slide it up for higher shelves and accept the arms in the scan.
+  - At 0.70 m the shoulders are at 0.82 m: the hands reach a 0.75 m table and 0.6 m ahead. Slide it up for higher
+    shelves. (0.70 m was chosen to keep the stowed arms out of the lidar's cone, §7.10; with no lidar it still fits.)
   - The floor is out of reach at any height: kosha/ik.py (position only) gets the grasp point at most 0.40 m below
     the arm base, 0.16–0.40 m ahead of it. Just ahead of the base that is 0.30 m above the floor at 0.70 m, and
     0.20 m at 0.60 m. Floor picks would need a lower mount or a different arm; nav data does not need them.
@@ -403,7 +410,7 @@ wrist cameras (§7.9), or a second head camera pitched further down.
 
 | pose | joint1…6 [°] | where the grasp point is |
 |---|---|---|
-| stow | 0, 0, 0, 0, 0, 0 (AgileX's zero) | folded back over itself; gripper ahead of the plate at 0.93 m; inside the footprint and under the lidar's cone |
+| stow | 0, 0, 0, 0, 0, 0 (AgileX's zero) | folded back over itself; gripper ahead of the plate at 0.93 m; inside the footprint |
 | ready | 0, 68.4, −16.5, −2.0, 0, 0 | 0.30 m ahead and 0.05 m above the arm base, approach 45° down |
 
 Drive with the arms stowed.
@@ -418,15 +425,16 @@ Drive with the arms stowed.
 | power electronics | 4.0 | +0.03, 0.20 |
 | casters (4) | 2.8 | corners |
 | mast, braces, post | 2.65 | −0.10 |
-| head (plate, lidar, 4 cameras) | 1.05 | 1.41 |
+| head (plate, 4 cameras; the Mid-360's 0.265 kg gone, §7.2) | 0.79 | −0.04, 1.42 |
 | shoulder plate and clamps | 1.8 | 0.70 |
 | hub motors (2) and trailing arms (2) | 10.2 | 0, 0.10 |
 | PiPER-X with gripper (2) | 9.7 | |
-| **total** | **58.4** | CoM at rest, stowed: **MEASURED** x −0.048, y 0.000, z 0.359 m |
+| **total** | **58.2** (58.16) | CoM at rest, stowed: **MEASURED** with the lidar x −0.048, y 0.000, z 0.359 m; without it x −0.048, z 0.354 (calculated) |
 
-Masses are estimates from datasheets where they exist (battery, Thor, arms, motors) and from the material otherwise.
-The CoM sits 48 mm behind the axle with the arms stowed (the battery's counterweight), and moves to −0.032 at ready,
-−0.019 with 1.5 kg in each hand and +0.019 with both arms reaching 0.60 m forward (§5.4).
+Masses are estimates from datasheets where they exist (battery, Thor, arms, motors, the Mid-360) and from the
+material otherwise. The CoM sits 48 mm behind the axle with the arms stowed (the battery's counterweight), and, as
+measured with the lidar, moves to −0.032 at ready, −0.019 with 1.5 kg in each hand and +0.019 with both arms reaching
+0.60 m forward (§5.4).
 
 ## §10 Bill of materials
 
@@ -450,28 +458,28 @@ The CoM sits 48 mm behind the axle with the arms stowed (the battery's counterwe
 | time-delay relay, precharge resistor | | | $30 | estimate |
 | ANL and branch fuses, key switch, Anderson SB50, wire, lugs | | | $150 | estimate |
 | **power and safety** | | | **$1,093** | |
-| Livox Mid-360 | 1 | $979 | $979 | [DroneXL](https://dronexl.co/2026/09/21/livox-mid-360l-lidar-half-point-rate-robots/) |
-| Orbbec Gemini 335L | 1 | $359 | $359 | [Orbbec](https://store.orbbec.com/products/gemini-335l) |
-| Arducam OV9782 global-shutter USB | 3 | $95 | $285 | [Newegg](https://www.newegg.com/p/3C6-005Y-00866) |
-| Xsens MTi-3 dev kit | 1 | $417 | $417 | [Arrow](https://www.arrow.com/en/products/mti-3-5a-dk/xsens-technologies-bv) |
+| Orbbec Gemini 335L (front RGB-D) | 1 | $359 | $359 | [Orbbec](https://store.orbbec.com/products/gemini-335l) |
+| Arducam OV9782 global-shutter USB (left, right, rear) | 3 | $95 | $285 | [Newegg](https://www.newegg.com/p/3C6-005Y-00866) |
+| Xsens MTi-3 dev kit (chassis IMU) | 1 | $417 | $417 | [Arrow](https://www.arrow.com/en/products/mti-3-5a-dk/xsens-technologies-bv) |
 | powered USB 3 hub, cables, printed mounts | | | $80 | estimate |
-| **sensors** | | | **$2,120** | |
+| **sensors** (no lidar: teleop only, §7.2; it was a $979 Mid-360) | | | **$1,141** | |
 | Jetson AGX Thor developer kit | 1 | $5,499 | $5,499 | [NVIDIA](https://developer.nvidia.com/embedded/faq) |
 | 2 TB NVMe | 1 | $150 | $150 | estimate |
 | travel router for the teleop link | 1 | $60 | $60 | estimate |
 | **compute** | | | **$5,709** | |
 | AgileX PiPER-X with gripper | 2 | $1,999 list / $4,250 | $3,998 / $8,500 | [AgileX](https://global.agilex.ai/collections/all), [distributor](https://www.roboticscenter.ai/store/product/agilex-piper-x) |
-| **total** | | | **$14,139 at list / $18,641 from a distributor** | |
+| **total** | | | **$13,160 at list / $17,662 from a distributor** | |
 
 | tier | what | cost |
 |---|---|---|
-| nav-data rig, Orin | base, sensors, AGX Orin 64GB dev kit, no arms | **$7,641** |
-| nav-data rig, Thor | base, sensors, Thor, no arms | $10,141 |
-| Kosha | + 2× PiPER-X at list (or PiPER) | **$14,139** |
-| Kosha, arms from a distributor | | $18,641 |
+| nav-data rig, Orin | base, sensors, AGX Orin 64GB dev kit ($3,499, §4), no arms | **$7,162** |
+| nav-data rig, Thor | base, sensors, Thor, no arms | $9,162 |
+| Kosha | + 2× PiPER-X at list (or PiPER) | **$13,160** |
+| Kosha, arms from a distributor | | $17,662 |
 
 For comparison: YOR $9,207 (with a Raspberry Pi as compute), Pixel < $15k, I2RT FLOW base alone $4,999 (no battery)
-and LinearBot from $18,999, Mobile ALOHA $31.8k. Thor is 40% of Kosha's cost; the base itself is $2.3k.
+and LinearBot from $18,999, Mobile ALOHA $31.8k. Thor is 42% of Kosha's cost; the base itself is $2.3k and the
+sensors $1.1k. Teleop only (R9), Thor is the largest saving left: the Orin tier does the same job (§4).
 
 ## §11 Data format
 
@@ -482,8 +490,6 @@ real drivers will, so one converter serves both.
 
 | topic | type | rate | source on the robot |
 |---|---|---|---|
-| `/livox/lidar` | `sensor_msgs/PointCloud2` (x, y, z, intensity, t offset) | 10 Hz | livox_ros_driver2 |
-| `/livox/imu` | `sensor_msgs/Imu` | 200 Hz | Mid-360 |
 | `/imu/base` | `sensor_msgs/Imu` | 200 Hz | MTi-3 |
 | `/cam/{front,left,right,rear}/image/compressed` | `sensor_msgs/CompressedImage` (JPEG) | 30 Hz | Orbbec, UVC |
 | `/cam/front/depth` | `sensor_msgs/Image` (16UC1, mm) | 30 Hz | Orbbec |
@@ -493,15 +499,15 @@ real drivers will, so one converter serves both.
 | `/odom` | `nav_msgs/Odometry` (wheel odometry) | 50 Hz | from the ticks |
 | `/cmd_vel` | `geometry_msgs/Twist` | 50 Hz | the operator |
 | `/tf`, `/tf_static` | `tf2_msgs/TFMessage` | | robot_state_publisher |
-| `/gt/odom` | `nav_msgs/Odometry` | 50 Hz | sim only; LIO on the robot |
+| `/gt/odom` | `nav_msgs/Odometry` | 50 Hz | sim only: the robot has no ground truth (§7.2) |
 
 ### §11.2 Rates
 
-Lidar ~5 MB/s, front RGB-D ~14 MB/s with PNG depth, three JPEG cameras ~12 MB/s: ~30–45 MB/s, 110–160 GB/h.
+Front RGB-D ~14 MB/s with PNG depth, three JPEG cameras ~12 MB/s: ~25–40 MB/s, 90–145 GB/h.
 
 ### §11.3 Stamps and odometry
 
-- `header.stamp` is the sensor's time (PTP or driver); the bag's log time is the arrival time on Thor. Both are kept.
+- `header.stamp` is the sensor's time, from its driver; the bag's log time is the arrival time on Thor. Both are kept.
 - `/odom` integrates the logged ticks with the calibrated radius and track. The episode's `calibration.yaml` keeps
   the radius, track, counts per rev and the ticks at the start, so `/odom` can be recomputed offline, or with a
   better track later. `scripts/bag_check.py` reruns it and requires an exact match (**MEASURED**: 4e-16 m worst over
@@ -517,19 +523,17 @@ Lidar ~5 MB/s, front RGB-D ~14 MB/s with PNG depth, three JPEG cameras ~12 MB/s:
 ### §11.4 The sim's recorder
 
 `scripts/kosha_xr_teleop.py --record` (or `--feasibility`) writes the same episode as §11.1, in sim time:
-- IMUs at the 240 Hz physics rate; joints, ticks, odometry, ground truth and `/tf` at the 60 Hz control tick;
-  cameras and depth at 30 Hz; the lidar at 10 Hz.
-- The lidar sweeps as the Mid-360 does: each of a frame's 20,000 rays has a fixed time in the 0.1 s frame, and each
-  physics step casts only the rays due in it (~830). Each point keeps its time offset, so a moving robot smears the
-  cloud as the real one does, and LIO has to deskew it.
+- The IMU at the 240 Hz physics rate; joints, ticks, odometry, ground truth and `/tf` at the 60 Hz control tick;
+  cameras and depth at 30 Hz.
 - Cameras render at 640 × 400 (the real ones 1280 × 800) to leave room for CloudXR on an 8 GB GPU. On a bigger GPU,
   `--camera-res 1280x800` renders the real size and `--xr-resolution 1.0` streams the full stereo render (default
   ×0.5). Neither is measured yet.
 
-**MEASURED** on an RTX 5050 Laptop GPU (8 GB): with all four cameras and the lidar, the grid world holds **36.6 Hz** of
-control (target ≥ 30) at **2.3 GB** peak VRAM (target ≤ 7 GB). The 40 s episode was 0.95 GB (25 MB/s), with
-nothing dropped. The CloudXR stream to the Quest comes on top of that and has not been measured yet. The VRAM
-target is the GPU's total less 1.15 GB for that stream (an estimate: 7.0 GB on this card).
+**MEASURED** on an RTX 5050 Laptop GPU (8 GB), then with the lidar too: with all four cameras, the grid world holds
+**36.6 Hz** of control (target ≥ 30) at **2.3 GB** peak VRAM (target ≤ 7 GB). The 40 s episode was 0.95 GB
+(25 MB/s), with nothing dropped. Without the lidar's ~830 rays a physics step, the rate and the size should only
+improve; rerun. The CloudXR stream to the Quest comes on top of that and has not been measured yet. The VRAM target
+is the GPU's total less 1.15 GB for that stream (an estimate: 7.0 GB on this card).
 
 ## §12 Risks and open items
 
@@ -538,9 +542,9 @@ target is the GPU's total less 1.15 GB for that stream (an estimate: 7.0 GB on t
 | PiPER-X availability | sold out at list | PiPER fits the same mount, supply, bus and driver |
 | arm brakes | unpowered arms fall | stow before an e-stop drill; ask AgileX; consider keeping the arm rails off the e-stop (as now) |
 | battery BMS | 30–50 A BMS trips on drive peaks | choose ≥ 60 A, or limit the ZLAC current |
-| Thor PTP | MGBE timestamping issues reported | `ethtool -T`; fall back to the 335Le's PTP or to arrival stamps |
 | side camera lens | stock 70° leaves gaps | wide M12 lens; or a fourth side camera |
-| near-field blind zone | nothing sees the floor within 1.03 m of the axle (1.10 m within ±30°, §7.10) | stowed arms keep the front clear; phase-2 bumper lidar |
+| near-field blind zone | no camera sees the floor within 1.03 m ahead of the axle (§7.10), nor close beside and behind it: the operator drives blind there | stowed arms keep the front clear; drive slowly near people; phase-2 $80 bumper lidar (§7.9) |
+| no ground-truth trajectory | with no lidar there is no LIO; wheels + IMU drift (§7.2, §11.3) | MTi-3 yaw rate in the EKF; VIO offline from the front camera; the Mid-360 back if a dataset needs it |
 | front camera and the hands | the head camera does not see the hands at ready (§7.10) | phase-2 wrist cameras before recording manipulation |
 | 10° ramps | the front casters lift under drive torque (§5.4) | drive ramps slowly; check the trailing arm's anti-squat on the real one |
 | wheel odometry heading | tyres scrub by an amount that depends on the turn rate (§11.3) | fuse the MTi-3's yaw rate; calibrate the track at the usual turn rate |

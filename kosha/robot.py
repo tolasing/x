@@ -67,9 +67,8 @@ POST_SECTION_M = 0.02  # 20x20 post from the mast top to the head plate (§7.1)
 HEAD_PLATE_Z_M = 1.42  # underside of the head plate (§7.1)
 HEAD_PLATE_X_M = (-0.13, 0.09)
 HEAD_PLATE_Y_M = 0.07  # half width
-# Default height; the clamp slides 0.60-1.00 m (§8.1). At 0.78 the stowed elbows rose into the lidar's cone behind
-# the shoulders (link3 50.7 deg below it, the cone reaching 52): kosha_sensor_check measured 4.0% of the lidar's
-# rays on the robot and its floor ring pushed out to 1.25 m behind them. At 0.70 they sit 55 deg below it.
+# Default height; the clamp slides 0.60-1.00 m (§8.1). Set to 0.70 while the head carried a lidar, whose cone the
+# stowed elbows entered at 0.78 (§7.2, §7.10); it still reaches a 0.75 m table, so it stays.
 SHOULDER_PLATE_TOP_Z_M = 0.70
 SHOULDER_PLATE_X_M = (-0.08, 0.08)
 SHOULDER_PLATE_HALF_WIDTH_M = 0.27
@@ -82,9 +81,7 @@ ASSUMED_GRASP_Z_M = 0.12  # grasp point on gripper_base's approach axis, 18 mm i
 # convention); the optical frames ROS wants are derived from these by the recorder.
 DEG = math.pi / 180.0
 SENSOR_FRAMES = {
-    # Livox Mid-360, upside down under the head plate: its -7..+52 deg field becomes -52..+7 (§7.2). At x 0.02 the
-    # post behind it took 3.15% of its rays (kosha_sensor_check); at the plate's front edge it is 3 cm further off.
-    "lidar_link": (0.05, 0.0, 1.384, math.pi, 0.0, 0.0),
+    # No lidar: Kosha is teleoperated only (§1 R9, §7.2).
     # Orbbec Gemini 335L on the plate's front edge, pitched 25 deg down (§7.3)
     "cam_front_link": (0.085, 0.0, 1.445, 0.0, 25.0 * DEG, 0.0),
     # Three global-shutter USB cameras, 15 deg down (§7.4)
@@ -112,7 +109,8 @@ CHASSIS_ITEMS = [
     ("mast", 1.65, (0.04, 0.04, 1.105), (MAST_X_M, 0.0, 0.6975)),  # 4040, 0.145-1.25 m
     ("braces", 0.90, (0.20, 0.30, 0.30), (-0.16, 0.0, 0.56)),  # two diagonal 4040 braces to the rear frame
     ("post", 0.10, (0.02, 0.02, 0.17), (MAST_X_M, 0.0, 1.335)),
-    ("head", 1.05, (0.22, 0.14, 0.10), (-0.02, 0.0, 1.41)),  # plate, Mid-360, Gemini 335L, 3 cameras (§7)
+    # plate, Gemini 335L, 3 cameras (§7): 1.05 kg at (-0.02, 1.41) less the Mid-360's 0.265 kg at (0.05, 1.384) (§9)
+    ("head", 0.785, (0.22, 0.14, 0.10), (-0.044, 0.0, 1.419)),
     ("shoulder_plate", 1.80, (0.16, 0.54, 0.03), (0.0, 0.0, SHOULDER_PLATE_TOP_Z_M - 0.005)),  # plate + clamps (§8)
 ]
 
@@ -150,7 +148,6 @@ CHASSIS_BOXES = [
 BRACE_PITCH_RAD = -50.0 * DEG  # the braces rise towards the mast
 # Sensor bodies: visual only, so the rays and cameras never start inside a collider.
 SENSOR_VISUALS = {
-    "lidar_link": ("cylinder", (0.0325, 0.06), (0.0, 0.0, -0.006)),  # 65 mm Mid-360, base against the plate
     "cam_front_link": ("box", (0.026, 0.124, 0.029), (0.0, 0.0, 0.0)),
     "cam_left_link": ("box", (0.02, 0.04, 0.04), (0.0, 0.0, 0.0)),
     "cam_right_link": ("box", (0.02, 0.04, 0.04), (0.0, 0.0, 0.0)),
@@ -174,7 +171,7 @@ ASSUMED_WHEEL_SPEED_GAIN = 40.0  # N m per rad/s of velocity error; the torque c
 
 # Poses [rad], joint1..joint6, measured with kosha/ik.py (SPEC §8.2).
 # stow: AgileX's zero, the arm folded back over itself (upper arm back, forearm forward, gripper ahead at
-#   0.93 m), inside the footprint and under the lidar's cone.
+#   0.93 m), inside the footprint.
 # ready: grasp 0.30 m ahead of the arm base and 0.05 m above it, approach 45 deg down (IK, 0.0 mm).
 POSES_DEG = {
     "stow": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],

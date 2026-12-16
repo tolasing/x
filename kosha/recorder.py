@@ -27,11 +27,7 @@ JPEG_QUALITY = 90
 QUEUE_LIMIT = 2000  # messages; past this the episode is marked as having dropped some
 # A camera frame (x ahead, z up) -> its ROS optical frame (z ahead, x right, y down).
 OPTICAL_FROM_LINK = Rotation.from_matrix([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
-# livox_ros_driver2's PointCloud2 (xfer_format 0): x y z intensity float32, tag line uint8, timestamp float64 (ns).
-LIVOX_POINT_STEP = 26
 TYPES = {
-    "/livox/lidar": "sensor_msgs/msg/PointCloud2",
-    "/livox/imu": "sensor_msgs/msg/Imu",
     "/imu/base": "sensor_msgs/msg/Imu",
     "/joint_states": "sensor_msgs/msg/JointState",
     "/wheel_ticks": "std_msgs/msg/Int64MultiArray",
@@ -42,7 +38,7 @@ TYPES = {
     "/tf_static": "tf2_msgs/msg/TFMessage",
     "/robot_description": "std_msgs/msg/String",
 }
-IMU_TOPICS = {"livox": "/livox/imu", "base": "/imu/base"}
+IMU_TOPICS = {"base": "/imu/base"}
 
 
 def camera_topics(name: str, depth: bool) -> dict[str, str]:
@@ -197,54 +193,6 @@ class Recorder:
         )
         position, rotation, linear, angular = (np.array(a, dtype=np.float64) for a in gt)
         self._put("/gt/odom", t, lambda: self._ground_truth(t, position, rotation, linear, angular))
-
-    def lidar(self, t: float, points: np.ndarray, frame: str, times: np.ndarray | None = None) -> None:
-        """One frame: ``points`` in ``frame``, each return at ``times`` [s] (default: all at ``t``)."""
-        points = np.asarray(points, dtype=np.float32).copy()
-        stamps = np.round(np.asarray(times if times is not None else np.full(len(points), t)) * 1e9)
-
-        def build():
-            T = self.ts.types
-            n = len(points)
-            record = np.zeros(
-                n,
-                dtype=np.dtype(
-                    [
-                        ("x", "<f4"),
-                        ("y", "<f4"),
-                        ("z", "<f4"),
-                        ("intensity", "<f4"),
-                        ("tag", "u1"),
-                        ("line", "u1"),
-                        ("timestamp", "<f8"),
-                    ]
-                ),
-            )
-            record["x"], record["y"], record["z"] = points[:, 0], points[:, 1], points[:, 2]
-            record["timestamp"] = stamps
-            field = T["sensor_msgs/msg/PointField"]
-            fields = [
-                field(name="x", offset=0, datatype=7, count=1),
-                field(name="y", offset=4, datatype=7, count=1),
-                field(name="z", offset=8, datatype=7, count=1),
-                field(name="intensity", offset=12, datatype=7, count=1),
-                field(name="tag", offset=16, datatype=2, count=1),
-                field(name="line", offset=17, datatype=2, count=1),
-                field(name="timestamp", offset=18, datatype=8, count=1),
-            ]
-            return T["sensor_msgs/msg/PointCloud2"](
-                header=self._header(t, frame),
-                height=1,
-                width=n,
-                fields=fields,
-                is_bigendian=False,
-                point_step=LIVOX_POINT_STEP,
-                row_step=LIVOX_POINT_STEP * n,
-                data=np.frombuffer(record.tobytes(), dtype=np.uint8),
-                is_dense=True,
-            )
-
-        self._put("/livox/lidar", t, build)
 
     def camera(self, name: str, t: float, rgb: np.ndarray, depth_m: np.ndarray | None = None) -> None:
         spec = self.cameras[name]

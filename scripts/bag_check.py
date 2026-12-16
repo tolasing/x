@@ -24,8 +24,6 @@ from kosha.recorder import EPISODES_DIR  # noqa: E402
 # The least rate [Hz] each topic must hold (§11.1). The sim writes IMUs at its physics rate, the rest at fixed
 # divisions of its 60 Hz control tick, so these hold in sim time whatever the wall-clock rate was.
 MIN_RATE_HZ = {
-    "/livox/lidar": 10.0,
-    "/livox/imu": 200.0,
     "/imu/base": 200.0,
     "/cam/*/image/compressed": 30.0,
     "/cam/*/camera_info": 30.0,
@@ -39,7 +37,7 @@ MIN_RATE_HZ = {
 }
 ONCE = ("/tf_static", "/robot_description")
 ALWAYS = ("/joint_states", "/wheel_ticks", "/odom", "/gt/odom", "/cmd_vel", "/tf", *ONCE)
-ALL_SENSORS = {"lidar": True, "imus": ["base", "livox"], "cameras": ["front", "left", "right", "rear"]}  # §11.1
+ALL_SENSORS = {"imus": ["base"], "cameras": ["front", "left", "right", "rear"]}  # §11.1
 RATE_TOL = 0.03
 ODOM_DRIFT = 0.02  # end position error per metre travelled (§5.4)
 ODOM_YAW_DEG = 3.0  # end heading error round the §5.4 square ...
@@ -72,8 +70,6 @@ def relative(poses: np.ndarray) -> np.ndarray:
 def expected_topics(sensors: dict) -> set[str]:
     """What the episode must hold: §11.1's always-on topics plus those of the sensors it was recorded with."""
     topics = set(ALWAYS)
-    if sensors.get("lidar"):
-        topics.add("/livox/lidar")
     topics |= {"/imu/base" if name == "base" else f"/{name}/imu" for name in sensors.get("imus", [])}
     for name in sensors.get("cameras", []):
         topics |= {f"/cam/{name}/image/compressed", f"/cam/{name}/camera_info"}
@@ -106,7 +102,7 @@ def check_episode(episode: Path) -> list[str]:
             stamps.setdefault(topic, []).append(timestamp)
             if topic == "/wheel_ticks":
                 ticks.append(tuple(int(c) for c in reader.deserialize(raw, connection.msgtype).data))
-            if topic in ("/odom", "/gt/odom") or topic.startswith("/livox/") or topic.startswith("/cam/"):
+            if topic in ("/odom", "/gt/odom") or topic.startswith("/cam/"):
                 message = reader.deserialize(raw, connection.msgtype)
                 headers.setdefault(topic, []).append(
                     message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec

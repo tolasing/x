@@ -1,15 +1,13 @@
-"""Do Kosha's sensors see what SPEC §7.10 says? PhysX raycasts at the SPEC §7.7 poses, no rendering; exit 1 on any
-FAIL. Saves a top-down floor-coverage map, one panel per sensor, to build/kosha_coverage.png.
+"""Do Kosha's cameras see what SPEC §7.10 says? PhysX raycasts at the SPEC §7.7 poses, no rendering; exit 1 on any
+FAIL. Saves a top-down floor-coverage map, one panel per camera, to build/kosha_coverage.png.
 
     isaacpy scripts/kosha_sensor_check.py --headless
 
-1. lidar returns that hit the robot: arms stowed (<= 3%) and at ready (reported);
-2. the nearest floor the lidar sees, per 10 deg of azimuth: <= 1.15 m all round outside the rear sector its post
-   blocks;
-3. all sensors together: the nearest floor seen straight ahead (<= 1.05 m, the front camera's own geometry), and
+1. all cameras together: the nearest floor seen straight ahead (<= 1.05 m, the front camera's own geometry), and
    within 30 deg of forward and all round (reported);
-4. the front RGB-D's pixels that land on the robot, arms at ready (reported).
-Cameras are modelled as rays through every 4th pixel of their pinhole models (kosha/sensors.py CAMERAS).
+2. each camera's pixels that land on the robot, arms stowed and at ready (reported).
+Cameras are modelled as rays through every 4th pixel of their pinhole models (kosha/sensors.py CAMERAS). There is no
+lidar: Kosha is teleoperated only (SPEC §1 R9, §7.2).
 """
 
 import argparse
@@ -32,23 +30,18 @@ from scipy.spatial.transform import Rotation  # noqa: E402
 
 from kosha.robot import FRAME_LENGTH_M, SENSOR_FRAMES, WHEEL_Y_M  # noqa: E402
 from kosha.scene import WORLD_ROBOT  # noqa: E402
-from kosha.sensors import BASE_PRIM, CAMERAS, LIDAR_RANGE_M, camera_rays, raycaster  # noqa: E402
+from kosha.sensors import BASE_PRIM, CAMERAS, camera_rays, raycaster  # noqa: E402
 
 PHYSICS_DT = 1.0 / 120.0
 PIXEL_STEP = 4
 CAMERA_RANGE_M = 30.0
 FLOOR_Z_M = 0.01  # a hit below this is on the floor
 SECTOR_DEG = 10.0
-REAR_BLOCKED_DEG = 15.0  # either side of straight back: the lidar's post (§7.2); the rear camera covers it
 FRONT_DEG = 30.0  # either side of straight ahead, for the blind radius
 REQUIRED = {
-    # The post's ~8 deg wedge behind the lidar is 2.3% of its rays by itself (§7.2); nothing else may add much.
-    "lidar_self_stowed": 0.03,
-    "lidar_floor_m": 1.15,  # 1.384 m / tan 52 deg = 1.08 m from the lidar (§7.2), plus the lattice's spacing
     "front_floor_m": 1.05,  # straight ahead: the front camera's lowest ray, 1.03 m from base_link (§7.3)
 }
 SENSOR_LABELS = {
-    "lidar": "Mid-360 lidar",
     "front": "front RGB-D",
     "left": "left camera",
     "right": "right camera",
@@ -62,24 +55,11 @@ def frame_pose(name: str) -> tuple[np.ndarray, np.ndarray]:
 
 
 def main() -> int:
-    casters = {}
+    rays = {}
 
     def make_sensors(stage) -> None:
-        from kosha.sensors import mid360_directions
-
-        casters["lidar"] = (
-            "lidar_link",
-            LIDAR_RANGE_M[1],
-            raycaster(
-                f"{BASE_PRIM}/lidar_link/coverage",
-                mid360_directions(),
-                min_range=LIDAR_RANGE_M[0],
-                max_range=LIDAR_RANGE_M[1],
-                hit_paths=True,
-            ),
-        )
         for name, spec in CAMERAS.items():
-            casters[name] = (
+            rays[name] = (
                 spec.frame,
                 CAMERA_RANGE_M,
                 raycaster(
@@ -102,12 +82,12 @@ def main() -> int:
             failures.append(msg)
 
     def scan(pose: str) -> dict[str, dict]:
-        """Every caster's rays in base_link: hit points, and which hit the robot or the floor."""
+        """Every camera's rays in base_link: hit points, and which hit the robot or the floor."""
         sim.place(0.0, 0.0, pose=pose)
         sim.step(int(1.5 / PHYSICS_DT))
         base_p, base_r = sim.base_pose()
         out = {}
-        for name, (frame, max_range, caster) in casters.items():
+        for name, (frame, max_range, caster) in rays.items():
             data = caster.get_data()
             depths = np.asarray(data["depths"], dtype=np.float64)
             local = np.asarray(data["hit_positions"], dtype=np.float64).reshape(-1, 3)
@@ -136,18 +116,6 @@ def main() -> int:
 
     stowed, ready = scan("stow"), scan("ready")
 
-    # 1. lidar self-hits ---------------------------------------------------------------------------------------
-    for label, data, limit in (("stowed", stowed, REQUIRED["lidar_self_stowed"]), ("ready", ready, None)):
-        lidar = data["lidar"]
-        fraction = lidar["robot"].sum() / lidar["rays"]
-        top = ", ".join(f"{k} {100 * v / lidar['rays']:.2f}%" for k, v in list(lidar["parts"].items())[:5])
-        msg = f"lidar rays that hit the robot, arms {label}: {100 * fraction:.2f}% of {lidar['rays']} ({top})"
-        if limit is None:
-            print(f"       {msg}")
-        else:
-            check(fraction <= limit, f"{msg} (limit {100 * limit:.0f}%)")
-
-    # 2. the lidar's nearest floor, by azimuth -----------------------------------------------------------------
     def nearest_floor(data: dict, names) -> np.ndarray:
         """Per sector (centre angle from +x, CCW), the nearest floor point any of ``names`` sees [m]; inf if none."""
         sectors = np.full(int(360 / SECTOR_DEG), np.inf)
@@ -161,40 +129,28 @@ def main() -> int:
             np.minimum.at(sectors, k, r)
         return sectors
 
+    # 1. all cameras: the nearest floor seen straight ahead, and round the robot ------------------------------------
     centres = (np.arange(int(360 / SECTOR_DEG)) + 0.5) * SECTOR_DEG
-    off_back = np.abs(((centres - 180.0) + 180.0) % 360.0 - 180.0)
-    rear = off_back <= REAR_BLOCKED_DEG
-    lidar_floor = nearest_floor(stowed, ["lidar"])
-    worst = float(lidar_floor[~rear].max())
-    check(
-        worst <= REQUIRED["lidar_floor_m"],
-        f"lidar sees the floor from {lidar_floor[~rear].min():.2f}-{worst:.2f} m out, arms stowed, outside the rear "
-        f"+-{REAR_BLOCKED_DEG:g} deg (limit {REQUIRED['lidar_floor_m']} m); rear sectors: "
-        f"{np.round(lidar_floor[rear], 2).tolist()} m",
-    )
-
-    # 3. all sensors: the nearest floor seen straight ahead, and round the robot -----------------------------------
-    all_floor = nearest_floor(stowed, list(casters))
+    all_floor = nearest_floor(stowed, list(rays))
     off_front = np.abs((centres + 180.0) % 360.0 - 180.0)
     ahead = float(all_floor[off_front <= SECTOR_DEG].max())
     blind = float(all_floor[off_front <= FRONT_DEG].max())
     check(
         ahead <= REQUIRED["front_floor_m"],
-        f"all sensors see the floor straight ahead from {ahead:.2f} m (limit {REQUIRED['front_floor_m']} m); within "
+        f"the cameras see the floor straight ahead from {ahead:.2f} m (limit {REQUIRED['front_floor_m']} m); within "
         f"+-{FRONT_DEG:g} deg of forward from {blind:.2f} m; all round {all_floor.min():.2f}-{all_floor.max():.2f} m",
     )
     print(
-        f"       nearest floor seen by any sensor, per {SECTOR_DEG:g} deg from forward (CCW): "
+        f"       nearest floor seen by any camera, per {SECTOR_DEG:g} deg from forward (CCW): "
         f"{np.round(all_floor, 2).tolist()}"
     )
 
-    # 4. the front RGB-D's view of the robot ----------------------------------------------------------------------
+    # 2. each camera's view of the robot ---------------------------------------------------------------------------
     for label, data in (("stowed", stowed), ("ready", ready)):
-        front_cam = data["front"]
-        print(
-            f"       front RGB-D pixels on the robot, arms {label}: "
-            f"{100 * front_cam['robot'].sum() / front_cam['rays']:.1f}%"
+        seen = ", ".join(
+            f"{SENSOR_LABELS[name]} {100 * data[name]['robot'].sum() / data[name]['rays']:.1f}%" for name in rays
         )
+        print(f"       pixels on the robot, arms {label}: {seen}")
 
     _draw(stowed, ARGS.out, blind)
     print(f"[kosha] coverage map {ARGS.out}")
@@ -203,7 +159,7 @@ def main() -> int:
 
 
 def _draw(data: dict, path: Path, blind_m: float) -> None:
-    """Small multiples: one panel per sensor and one for all together, floor points seen, top down, forward up."""
+    """Small multiples: one panel per camera and one for all together, floor points seen, top down, forward up."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -212,6 +168,8 @@ def _draw(data: dict, path: Path, blind_m: float) -> None:
     ink, recessive, mark = "#1f1f1f", "#b4b4b4", "#257de0"
     panels = [*SENSOR_LABELS, "all"]
     fig, axes = plt.subplots(2, 3, figsize=(12, 8.4), dpi=110)
+    for ax in axes.flat[len(panels) :]:
+        ax.set_visible(False)
     half = 4.0
     for ax, name in zip(axes.flat, panels):
         names = list(SENSOR_LABELS) if name == "all" else [name]
@@ -236,14 +194,14 @@ def _draw(data: dict, path: Path, blind_m: float) -> None:
         if name == "all":
             ax.add_patch(plt.Circle((0, 0), blind_m, fill=False, color=ink, lw=1.2, ls="--"))
             ax.text(0.05, blind_m + 0.08, f"floor within ±30° from {blind_m:.2f} m", color=ink, fontsize=8)
-        ax.set_title("all sensors" if name == "all" else SENSOR_LABELS[name], color=ink, fontsize=10, loc="left")
+        ax.set_title("all cameras" if name == "all" else SENSOR_LABELS[name], color=ink, fontsize=10, loc="left")
         ax.set_xlim(-half, half)
         ax.set_ylim(-half, half)
         ax.set_aspect("equal")
         ax.tick_params(colors="#6b6b6b", labelsize=7)
         for spine in ax.spines.values():
             spine.set_color(recessive)
-    fig.suptitle("Kosha: floor seen by each sensor, arms stowed (top down, forward up, metres)", color=ink, fontsize=11)
+    fig.suptitle("Kosha: floor seen by each camera, arms stowed (top down, forward up, metres)", color=ink, fontsize=11)
     fig.tight_layout()
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path)
