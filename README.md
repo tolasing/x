@@ -1,14 +1,9 @@
 # Kosha
 
-A DIY two-arm mobile base for collecting real-world navigation and manipulation data under **teleop only**
-(no autonomy, no lidar). The design, the reasoning behind every part, and the sim's measurements are in
-[`SPEC.md`](SPEC.md); working notes for the sim and teleop are in [`CLAUDE.md`](CLAUDE.md).
+A DIY two-arm mobile base for collecting real-world navigation and manipulation data under **teleop only**.
 
 ## Bill of materials (India sourcing)
 
-Priced on 16 Dec 2026 for a build in India, with parts from **Robokits** and **Robu** where they stock them.
-All prices in ₹ **including 18% GST** (Robokits lists ex-GST; 18% added). Rows marked *Estimate* are not
-stocked by either store and are priced from other listings or SPEC §10's USD figures at ~₹90/$.
 
 | | ₹ |
 |---|---|
@@ -53,22 +48,3 @@ By section: Drive ₹11,153, Frame ₹38,391, Power ₹53,517, Sensors ₹85,018
 | Compute | Raspberry Pi Pico (e-stop state + INA226 on USB) | 1 | ₹400 | ₹400 | Robu | Estimate |  |
 | Compute | Travel router (GL.iNet class) | 1 | ₹6,000 | ₹6,000 | Local | Estimate |  |
 | Arms | AgileX PiPER-X with gripper | 2 | ₹1,80,000 | ₹3,60,000 | [AgileX (import)](https://global.agilex.ai/collections/all) | Estimate | $1,999 list at ~₹90/$; excl. import duty and freight. Sold out at list; distributor $4,250 each |
-
-### Where this BOM departs from SPEC §10
-
-- **Drive:** neither store stocks ZLTECH servo hub motors or the ZLAC8015D. This BOM uses Robokits' 8" hoverboard hub
-  motors (Hall sensors only, ~90 counts/rev against SPEC's 4096-line encoders) with one Rhino RMCS-3001 RS485 driver
-  per wheel. Fine for driving under teleop; wheel odometry will be coarser than SPEC §5.2 assumes. Import the ZLTECH
-  pair from aifitlab if the odometry matters.
-- **Chassis IMU:** WIT HWT901B (Robu) in place of the Xsens MTi-3, with a weaker gyro bias.
-- **Battery:** 25.6 V 30 Ah (768 Wh). Without the Thor and lidar the average draw is ~190 W (estimate), so
-  768 Wh × 0.9 ≈ 3.6 h, which still meets R7 (≥ 3 h).
-- **State of charge:** an INA226 and shunt read by the Pico, in place of the Victron SmartShunt.
-
-### Cheaper still (not applied)
-
-- Arms straight off the pack instead of through two DDR-240B-24s, if they accept 20–29.2 V: −₹18,200
-- 12 mm plywood decks for v1 instead of laser-cut aluminium: −~₹10,500
-- Two side cameras instead of three: −₹6,639
-- Gemini 335 (₹37,459 on Robu) instead of the 335L, with shorter depth range: −₹13,390
-- Re-check every price before ordering; the NUC 14 Pro in particular was out of stock at most Indian sellers.
