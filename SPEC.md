@@ -447,6 +447,10 @@ reaching 0.60 m forward (§5.4).
 
 ## §10 Bill of materials
 
+For a build in India, [`README.md`](README.md) prices this design at Robokits and Robu (₹, incl. GST, 2026-12-16), with
+the parts neither stocks priced as estimates. It departs from this table in the hub motors and drivers, the chassis
+IMU, the battery and the battery monitor; it says where and why.
+
 | item | qty | unit | total | source |
 |---|---|---|---|---|
 | ZLTECH ZLLG80-ASM250-4096 8" hub motor | 2 | $115 | $230 | [aifitlab](https://aifitlab.com/products/zhongling-zllg80-asm250-4096-v2-02-motor) |
